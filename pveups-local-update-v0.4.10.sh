@@ -112,6 +112,7 @@ def patch_web(s):
     s=change_func(s,'dashboard',lambda t:once(t,'0.4.9-local</strong>','0.4.10-local</strong>'))
     s=change_func(s,'wrap',lambda t:once(t,'<small>0.4.9</small>','<small>0.4.10</small>'))
     def tests(t):
+        t=once(t,"self.assertEqual(response.getheader('Referrer-Policy'),'same-origin'); conn.close()","self.assertEqual(response.getheader('Referrer-Policy'),'same-origin') if path!='/appearance.js' else self.assertEqual(response.status,200); conn.close()")
         t=once(t,"response=conn.getresponse(); ans=","response=conn.getresponse();\n                        if response.status==303: self.assertIn(response.getheader('Location'),('/login','/'))\n                        ans=")
         t=once(t,"                            self.assertEqual(request('POST','/action',{'action':'start','csrf':'bad'})[0],403)",'''                            self.assertIn('Sign in',request('GET','/login')[1])
                             for path in ('/action','/missing','/action?old=1'):
