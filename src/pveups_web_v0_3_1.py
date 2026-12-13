@@ -230,13 +230,13 @@ def start_mode(d,mode):
     c=core()
     if not active('pveups-firewall.service') or c.RUN.exists(): fail('Firewall inactive or unexpected legacy arming marker.')
     cmd(['nft','list','table','inet','pveups_guard'])
+    stop_monitor()
     if mode=='cluster':
         complete(d)
         monitor_command('test-internal')
     elif mode=='ups':
         all_ups(d)
     else: fail('Invalid monitoring mode.')
-    stop_monitor()
     d['monitor_mode']=mode
     write_config(d)
     cmd(['systemctl','enable','--now','pveups.service'])
@@ -312,7 +312,7 @@ def perform(action,f):
     if action=='start':
         return start_mode(d,'cluster')
     if action=='stop':
-        stop_monitor(); return 'Monitoring stopped and disabled.'
+        stop_monitor(); d['monitor_mode']='ups'; write_config(d); return 'Monitoring stopped and disabled.'
     if action=='logs':
         return cmd(['journalctl','-u','pveups.service','-n','80','--no-pager','-o','short-iso'],timeout=10)[-18000:]
     if action=='backup': return backup()
@@ -570,8 +570,8 @@ def dashboard(csrf,s,msg='',error=False,result=None):
     for u in s['ups']:
         a=u['ip']; reading=telemetry.get('readings',{}).get(a)
         status='No recent reading'
-        if reading: status='Battery '+str(reading['charge'])+'% · Runtime '+str(reading['runtime'])+' min · '+('On battery' if reading['source']==5 else 'Utility' if reading['source']==3 else 'Other source')
-        elif a in telemetry.get('readings',{}): status='Communication failed'
+        if reading and s['monitor'] and time.time()-telemetry.get('at',0)<max(25,s['policy']['poll']*3+10): status='Battery '+str(reading['charge'])+'% · Runtime '+str(reading['runtime'])+' min · '+('On battery' if reading['source']==5 else 'Utility' if reading['source']==3 else 'Other source')
+        elif s['monitor'] and a in telemetry.get('readings',{}) and time.time()-telemetry.get('at',0)<max(25,s['policy']['poll']*3+10): status='Communication failed'
         out+='<details><summary>'+esc(u['name'])+' · '+esc(a)+' · SNMP '+esc(u['version'])+' · '+esc(status)+'</summary>'+ups_form(csrf,u)+form(csrf,'test_ups',hidden('ip',a),'Test / read battery status','secondary',True)+form(csrf,'remove_ups',hidden('ip',a)+check('confirm','Confirm removal'),'Remove UPS','danger')+'</details>'
     out+='<details open><summary>Add UPS — SNMP v3 (preferred)</summary>'+ups_form(csrf)+'</details><details><summary>Add UPS — SNMP v2c</summary>'+ups_form(csrf,version='2c')+'</details></section>'
     out+='<section id="nodes"><h2>Proxmox management</h2>'
@@ -720,7 +720,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         action=f.pop('action','')
         if self.path=='/probe':
             try: return self.send(rpc('probe_ups',f),content_type='text/plain; charset=utf-8')
-            except (ValueError,OSError): return self.send('UPS probe failed. Check credentials, network and SNMP settings; no configuration was saved.',422,content_type='text/plain; charset=utf-8')
+            except ValueError as e: return self.send(str(e)+'\nNo configuration was saved.',422,content_type='text/plain; charset=utf-8')
+            except OSError: return self.send('UPS probe failed. Check network and SNMP settings; no configuration was saved.',422,content_type='text/plain; charset=utf-8')
         if action=='logout':
             self.server.sessions.remove(token); return self.send(login_page(),cookie=self.cookie(''))
         try:
