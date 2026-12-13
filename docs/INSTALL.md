@@ -1,9 +1,5 @@
 # PVEUPS fresh install — v0.5.4
 
-## Fresh installer candidate — v0.5.4
-
-A single `pveups-install.sh` downloads hash-pinned build inputs from GitHub, reconstructs the local v0.5.4 core and web source before any application installation, executes the existing migration and self-tests without sudo, and installs the final source once on a fresh Debian VM. It refuses existing installations. The earlier local baseline was not checked into GitHub; the fresh build implements the documented network policy with default-deny, SSH enabled initially, editable allowlist/SSH access, and management address changes reserved for console maintenance. No live poweroff path. This candidate is distinct from the already verified local-update release and needs physical fresh-install acceptance.
-
 ## Fresh installation — copy and paste
 
 Run the entire block in a fresh Debian 13 VM console as a normal sudo-capable administrator (not root and not on the Proxmox host). Temporary Internet access is required. This downloads the pinned v0.5.4 installer, checks its GitHub regression result and SHA-256, then automatically runs it. It stops if CI has not passed. Physical fresh-install acceptance is still required.
@@ -41,6 +37,10 @@ clear
 ```
 
 Follow the prompts for management interface and permitted browser networks. SSH stays enabled by default, restricted to the authorized management network; disable it later in Settings → Network → SSH settings. Save the initial administrator password and verify the printed TLS certificate fingerprint before signing in. The updater is installed automatically for future releases.
+
+## Fresh installer candidate — v0.5.4
+
+A single `pveups-install.sh` downloads hash-pinned build inputs from GitHub, reconstructs the local v0.5.4 core and web source before any application installation, executes the existing migration and self-tests without sudo, and installs the final source once on a fresh Debian VM. It refuses existing installations. The earlier local baseline was not checked into GitHub; the fresh build implements the documented network policy with default-deny, SSH enabled initially, editable allowlist/SSH access, and management address changes reserved for console maintenance. No live poweroff path. This candidate is distinct from the already verified local-update release and needs physical fresh-install acceptance.
 
 ## Start here
 
