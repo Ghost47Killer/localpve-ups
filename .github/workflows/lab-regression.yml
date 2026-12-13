@@ -204,7 +204,7 @@ jobs:
               for url,code in scripts.items():
                   # Defer execution until the DOM is ready, just as external defer does.
                   import re
-                  page=re.sub(r'<script src="'+re.escape(url)+r'"(?: defer)?></script>',lambda _: '<script>document.addEventListener("DOMContentLoaded",()=>{'+code+'});</script>',page)
+                  page=re.sub(r'<script src="'+re.escape(url)+r'"(?: defer)?></script>',lambda _: '<script>'+code+'</script>' if url=='/appearance.js' else '<script>document.addEventListener("DOMContentLoaded",()=>{'+code+'});</script>',page)
               check="""<script>
               document.addEventListener('DOMContentLoaded',async()=>{
                 const check=(v,msg)=>{if(!v)throw Error(msg)};
