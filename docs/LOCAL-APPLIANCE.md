@@ -63,3 +63,7 @@ Requires local 0.4.7. Protection → Nodes → Manage offers separate Install / 
 ## v0.4.9 — copy entire script
 
 Requires local 0.4.8. Both connecting and rollback dialogs display full-copy controls above their scrollable previews. Clipboard text includes the complete unformatted shell block and final newline, regardless of scrolling or syntax coloring. If the browser blocks Clipboard API, the application tries legacy plain-text clipboard copying, then selects the entire preview for Ctrl+C; download remains available. No enrollment or host security policy changes.
+
+## v0.4.10 — session-aware login routing
+
+Requires local 0.4.9. The login page is available at `/login` and `/` when signed out. Stale browser URLs redirect to `/login` without authentication; authenticated visits to `/action` or `/login` redirect to the dashboard. Expired form submissions redirect with HTTP 303, never replaying privileged actions. Telemetry, probe and log endpoints return HTTP 401 on expired sessions; the active UI sends the browser to login. Valid-session CSRF violations remain HTTP 403 and authenticated unknown pages remain HTTP 404. Host and Origin validation are unchanged. No changes to SSH or physical hosts.
