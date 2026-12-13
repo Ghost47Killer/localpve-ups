@@ -233,6 +233,8 @@ def vm_init(source):
     root(); vm_only(); administrator()
     if RUN.exists(): fail('Disarm the VM before installing or updating.')
     if sp.run(['systemctl','is-active','--quiet','pveups-firewall.service']).returncode==0: fail('Disable the PVEUPS firewall for maintenance before reinstalling.')
+    if any(p.is_symlink() for p in (CFG,STATE,APP,UNIT,FWUNIT,CFG/'.managed')): fail('Unexpected symlink in managed paths.')
+    if not (CFG/'.managed').is_file() and any(p.exists() for p in (APP,UNIT,FWUNIT)): fail('Existing unmanaged application or units; inspect before installing.')
     if not yes('Install minimal packages (temporary package egress needed)?',True): return False
     run(['apt-get','update']); run(['apt-get','install','-y','--no-install-recommends','python3','openssh-client','snmp','nftables'])
     if not Path('/etc/pveups/.managed').exists():
@@ -303,6 +305,13 @@ def host_setup(src=None, key=None):
     run(['sshd','-t']); run(['visudo','-c']); run(['systemctl','is-active','--quiet','ssh.service'])
     src=ip(src or prompt('PVEUPS VM management source IPv4')); key=keyline(key or prompt('Paste VM public key'))
     hostkey=keyline(Path('/etc/ssh/ssh_host_ed25519_key.pub').read_text())
+    if (HB/'.managed').is_file() and not MATCH.exists() and not MATCH.is_symlink():
+        # A repeated enrollment is accepted only if it is precisely the existing managed installation.
+        if (HB/'.managed').read_text().strip()!=src or AUTHKEY.read_text()!=f'from="{src}",restrict,command="pveups-receiver" {key}\n' or SHELL.read_text()!=RECEIVER or RULE.read_text()!='pveups ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff\n':
+            fail('Existing enrollment differs; remove using the original saved script before reenrolling.')
+        host_verify(src)
+        say('Existing matching lab enrollment verified. HOST public key:'); say(hostkey)
+        return
     for p in (HB,SHELL,RULE,MATCH):
         if p.exists() or p.is_symlink(): fail(f'Existing {p}; refusing to overwrite. If installed with v0.2.0, remove with that version first.')
     try: pwd.getpwnam(HOST); fail('Existing account; refusing to modify it.')
@@ -564,6 +573,7 @@ def firewall_text(c):
 '''
 def firewall_apply():
     root(); vm_only(); c=load(); prefix=''
+    disable_forwarding()
     if sp.run(['nft','list','table','inet','pveups_guard'],stdout=sp.DEVNULL,stderr=sp.DEVNULL).returncode==0: prefix='delete table inet pveups_guard\n'
     text=prefix+firewall_text(c); run(['nft','-c','-f','-'],input=text); run(['nft','-f','-'],input=text)
 
@@ -593,6 +603,7 @@ def workflow(source):
     if not vm_config(enroll=True): return
     admin_as_monitor(['test-internal'])
     if firewall_on():
+        admin_as_monitor(['test-internal'])
         if yes('Start dry-run monitoring now?',True): vm_start()
     else: say('Monitoring remains stopped; enable the firewall from the VM console before starting.')
 
@@ -723,6 +734,7 @@ def main():
     elif cmd=='vm-config': vm_config()
     elif cmd=='vm-test': admin_as_monitor(['test-internal'])
     elif cmd=='test-internal': vm_test()
+    elif cmd=='incident-status-internal': say('Incident: '+json.dumps(read_state().get('sent')))
     elif cmd=='monitor': monitor()
     elif cmd=='vm-simulate': admin_as_monitor(['simulate-internal'])
     elif cmd=='simulate-internal':
@@ -732,7 +744,7 @@ def main():
     elif cmd=='vm-arm': fail('Live VM arming is intentionally disabled in this minimal-host lab revision pending physical SSH and UPS validation.')
     elif cmd=='vm-disarm': root(); vm_only(); RUN.unlink(missing_ok=True); run(['systemctl','disable','--now','pveups.service']); say('VM disarmed and monitor stopped.')
     elif cmd=='vm-status':
-        root(); vm_only(); c=load(); say('Mode: DRY RUN ONLY'); say('UPS: '+', '.join(u['ip'] for u in c['ups'])); say('Nodes: '+', '.join(n['ip'] for n in c['nodes'])); say('Incident: '+json.dumps(read_state().get('sent'))); sp.run(['systemctl','status','pveups.service','pveups-firewall.service','--no-pager'],check=False)
+        root(); vm_only(); c=load(); say('Mode: DRY RUN ONLY'); say('UPS: '+', '.join(u['ip'] for u in c['ups'])); say('Nodes: '+', '.join(n['ip'] for n in c['nodes'])); admin_as_monitor(['incident-status-internal']); sp.run(['systemctl','status','pveups.service','pveups-firewall.service','--no-pager'],check=False)
     elif cmd=='vm-firewall-on': firewall_on()
     elif cmd=='vm-firewall-off':
         root(); vm_only(); RUN.unlink(missing_ok=True); run(['systemctl','disable','--now','pveups.service']); run(['systemctl','disable','--now','pveups-firewall.service']);
