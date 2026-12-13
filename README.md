@@ -1,3 +1,13 @@
+# Current local appliance status — v0.5.0 lab
+
+**Known issue:** physical UPS polling and fresh telemetry generation are verified on the test appliance, but dashboard readings are not displaying correctly after the upgrade. Root cause is unconfirmed; v0.5.1 telemetry repair is the next priority. No production shutdown approval.
+
+[Active development handoff](ai/ACTIVE-HANDOFF.md) · [Local appliance migration guide](docs/LOCAL-APPLIANCE.md) · [Validation checklist](docs/VALIDATION.md)
+
+The generic fresh-install lineage below is older than the current local appliance migration series. Do not run a generic installer over an existing appliance.
+
+---
+
 ## Local appliance migration (v0.3.3)
 
 For existing **0.3.2-local-lab-web** appliances, use [the source-pinned local updater](docs/LOCAL-APPLIANCE.md), not the older generic installer. This preserves local management and SSH settings. The generic installation lineage remains below.
