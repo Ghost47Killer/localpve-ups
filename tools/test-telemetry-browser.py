@@ -1,0 +1,82 @@
+"""Real TLS + browser integration; fake broker only, no SNMP/SSH or live appliance."""
+import json
+from pathlib import Path
+import shutil
+import ssl
+import subprocess
+import tempfile
+import threading
+import time
+from playwright.sync_api import sync_playwright, expect
+
+def verify(source, status):
+    ns={'__name__':'telemetry_fixture'}
+    exec(compile(source,'telemetry-fixture','exec'),ns)
+    with tempfile.TemporaryDirectory() as td:
+        cert=Path(td)/'cert'; key=Path(td)/'key'
+        subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=localhost','-keyout',str(key),'-out',str(cert)],check=True,capture_output=True)
+        ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.load_cert_chain(cert,key)
+        config={'bind':'127.0.0.1','interface':'lo','clients':'127.0.0.1/32','ssh_enabled':True}
+        status=dict(status,settings=config,monitor=True,mode='ups')
+        address=status['ups'][0]['ip']
+        mode={'age':2,'failure':False,'running':True,'missing':False}
+        calls=[]
+        def rpc(action,fields=None):
+            calls.append(action)
+            if action=='status': return status
+            assert action=='telemetry',action
+            if mode['failure']: raise ValueError('Synthetic broker failure')
+            return {'ups':status['ups'],'monitor':mode['running'],'mode':'ups','poll':5,'telemetry':{'at':time.time()-mode['age'],'readings':{address:None if mode['missing'] else {'battery_status':2,'seconds':0,'runtime':55,'charge':100,'source':3}},'metrics':{address:{'input_voltage':119,'output_voltage':119,'load':11}}}}
+        ns['rpc']=rpc
+        record=ns['password_record']('test password 12345')
+        ns['auth_record']=lambda:record
+        with ns['Server'](('127.0.0.1',0),ns['Handler'],ctx,config) as server:
+            ns['PORT']=server.server_address[1]
+            origin='https://127.0.0.1:'+str(ns['PORT'])
+            worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
+            try:
+                with sync_playwright() as p:
+                    executable=shutil.which('google-chrome') or shutil.which('chromium') or shutil.which('chromium-browser')
+                    assert executable
+                    browser=p.chromium.launch(executable_path=executable,args=['--no-sandbox','--disable-dev-shm-usage'])
+                    context=browser.new_context(ignore_https_errors=True)
+                    page=context.new_page()
+                    # Browser wall clock deliberately wrong by a full day.
+                    page.add_init_script("Date.now = () => new Date().getTime() + 86400000")
+                    errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
+                    page.goto(origin)
+                    assert page.request.get(origin+'/pveups-local-telemetry').status==401
+                    page.locator('input[name=username]').fill('admin')
+                    page.locator('input[name=password]').fill('test password 12345')
+                    page.locator('form[action="/login"] button').click()
+                    card=page.locator('#local-live-telemetry .ups-card')
+                    expect(card).to_contain_text('Utility power')
+                    for value in ('100%','55 min','119 V','11%'): expect(card).to_contain_text(value)
+                    expect(page.locator('#online-count')).to_have_text('1 / 1')
+                    data=page.request.get(origin+'/pveups-local-telemetry').json()
+                    assert 0<=data['server_time']-data['telemetry']['at']<5,data
+                    page.locator('nav a[data-nav=testing]').click()
+                    page.locator('nav a[data-nav=dashboard]').click()
+                    expect(card).to_contain_text('100%')
+                    mode['age']=36
+                    expect(card).to_contain_text('Waiting for fresh readings',timeout=12000)
+                    expect(page.locator('#online-count')).to_have_text('0 / 1')
+                    mode['age']=2;mode['missing']=True
+                    expect(card).to_contain_text('Offline / read failed',timeout=12000)
+                    mode['missing']=False
+                    expect(card).to_contain_text('100%',timeout=12000)
+                    mode['failure']=True
+                    expect(card).to_contain_text('Refresh unavailable',timeout=12000)
+                    mode['failure']=False
+                    expect(card).to_contain_text('100%',timeout=12000)
+                    mode['running']=False
+                    expect(card).to_contain_text('Monitoring stopped',timeout=12000)
+                    mode['running']=True
+                    expect(card).to_contain_text('100%',timeout=12000)
+                    server.sessions.clear()
+                    expect(page.locator('form[action="/login"]')).to_be_visible(timeout=12000)
+                    assert not errors,errors
+                    assert set(calls)=={'status','telemetry'},calls
+                    browser.close()
+            finally: server.shutdown();worker.join(5)
+    print('PASS: actual authenticated HTTPS + browser DOM, clock skew, genuine staleness, missing reading, broker failure/recovery, stopped monitoring, session expiry; no physical transport.')

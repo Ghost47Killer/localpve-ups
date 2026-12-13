@@ -75,3 +75,8 @@ Requires local 0.4.10. Use Testing in the primary navigation. Virtual simulation
 ## Physical deployment update — 2026-12-13
 
 v0.5.0 is installed on the physical lab controller. The corrected v0.4.10 migration resolved a local HTTPS test source-anchor mismatch by using AST function bounds. Direct SNMP, five-second monitor polls and fresh telemetry are verified; dashboard display is not. Do not reinstall the UPS or enrolled host. See [active handoff](../ai/ACTIVE-HANDOFF.md) for sanitized evidence, known limitations, source pins and v0.5.1 acceptance criteria. A guarded cleanup of an already absent enrollment and subsequent physical enrollment/host-key pinning passed; actual web-generated removal of an enrolled host remains unverified. The physical Testing Center and live shutdown are not yet accepted.
+
+## v0.5.1 candidate — controller-side telemetry freshness
+
+Browser diagnostics showed valid authenticated HTTP 200 telemetry, one rendered UPS card and a browser-calculated age of 36.05 seconds against a 25-second limit. The controller previously reported fresh readings. The candidate sends controller time with each telemetry response, uses retry-aware read-only RPC, retains the existing freshness threshold and rejects missing/invalid timestamps. No SNMP or Proxmox changes. Real browser regression uses a synthetic broker and genuine HTTPS/login. CI and physical acceptance are required before stable designation.
+
