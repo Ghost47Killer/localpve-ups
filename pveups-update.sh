@@ -15,10 +15,26 @@ index_of(){
     done
     return 1
 }
+# The verified release may use historical root paths or the organized layout.
+migration_entry(){
+    local file=$1 manifest=$2
+    awk -v f="$file" '
+        $2==f || $2=="updates/" f {
+            if(length($1)!=64 || $1 ~ /[^0-9a-f]/) exit 2
+            print $1, $2; n++
+        }
+        END {if(n!=1) exit 1}
+    ' "$manifest"
+}
 if [[ "${1:-}" == --self-test ]]; then
     [[ "$(index_of 0.3.2)" == 0 && "$(index_of 0.5.4)" == 19 ]]
     if index_of 0.6.0; then die 'Unexpected unreleased migration'; fi
-    echo 'PASS: migration order and unknown-release refusal.'
+    hash=$(printf '%064d' 0)
+    file=pveups-local-update-v0.5.4.sh
+    [[ "$(migration_entry "$file" <(printf '%s  %s\n' "$hash" "$file"))" == "$hash $file" ]]
+    [[ "$(migration_entry "$file" <(printf '%s  updates/%s\n' "$hash" "$file"))" == "$hash updates/$file" ]]
+    if migration_entry "$file" <(printf '%s  %s\n%s  updates/%s\n' "$hash" "$file" "$hash" "$file"); then die 'Ambiguous migration accepted'; fi
+    echo 'PASS: migration order, unknown-release refusal, old/new manifest paths and ambiguity rejection.'
     exit 0
 fi
 [[ $# == 0 ]] || die 'Usage: pveups-update.sh'
@@ -119,11 +135,12 @@ base="https://raw.githubusercontent.com/$REPO/$commit"
 echo '===== DOWNLOADING AND VERIFYING ====='
 for (( i=current+1; i<=target; i++ )); do
     file="pveups-local-update-v${versions[$i]}.sh"
-    "${CURL[@]}" "$base/$file" -o "$WORK/$file"
+    entry=$(migration_entry "$file" "$WORK/SHA256SUMS") || die "Missing or ambiguous checksum: $file"
+    read -r hash remote_path <<< "$entry"
+    "${CURL[@]}" "$base/$remote_path" -o "$WORK/$file"
     (
       cd "$WORK"
-      awk -v f="$file" '$2==f {print; n++} END {if(n!=1) exit 1}' SHA256SUMS |
-          sha256sum --strict -c -
+      printf '%s  %s\n' "$hash" "$file" | sha256sum --strict -c -
       bash -n "$file"
     )
 done

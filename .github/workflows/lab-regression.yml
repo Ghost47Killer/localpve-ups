@@ -21,8 +21,10 @@ jobs:
       - name: Re-run baseline and web candidate tests without sudo
         run: |
           for v in 0.2.2 0.2.3 0.3.0 0.3.1; do
-            bash -n "pveups-installer-v${v}.sh"
-            bash "pveups-installer-v${v}.sh" self-test
+            file="archive/installers/pveups-installer-v${v}.sh"
+            if [[ "$v" == 0.3.1 ]]; then file="pveups-installer-v0.3.1.sh"; fi
+            bash -n "$file"
+            bash "$file" self-test
           done
       - name: Verify candidate launcher refuses internal and root installation commands
         run: |
@@ -33,7 +35,7 @@ jobs:
         run: |
           python3 - <<'PY'
           from pathlib import Path
-          s=Path('pveups-installer-v0.3.0.sh').read_text()
+          s=Path('archive/installers/pveups-installer-v0.3.0.sh').read_text()
           embedded=s.split("<<'PVEUPS_WEB_PYTHON_EOF'\n",1)[1].split('PVEUPS_WEB_PYTHON_EOF\n',1)[0]
           assert embedded==Path('src/pveups_web.py').read_text()
           s=Path('pveups-installer-v0.3.1.sh').read_text()
@@ -43,28 +45,28 @@ jobs:
           PY
       - name: Check local appliance updater syntax
         run: |
-          bash -n pveups-local-update-v0.3.3.sh
+          bash -n updates/pveups-local-update-v0.3.3.sh
           python3 - <<'PY'
           from pathlib import Path
-          s=Path('pveups-local-update-v0.3.3.sh').read_text()
+          s=Path('updates/pveups-local-update-v0.3.3.sh').read_text()
           code=s.split("<<'PVEUPS_LOCAL_UPDATE_PY'\n",1)[1].split('\nPVEUPS_LOCAL_UPDATE_PY\n',1)[0]
           compile(code,'local-updater','exec')
           print('Local updater Python syntax passed.')
           PY
       - name: Test local legacy SNMP migration
         run: |
-          bash -n pveups-local-update-v0.3.4.sh
+          bash -n updates/pveups-local-update-v0.3.4.sh
           python3 - <<'PY'
           from pathlib import Path
           def load_update(version):
-              s=Path('pveups-local-update-v'+version+'.sh').read_text()
+              s=Path('updates/pveups-local-update-v'+version+'.sh').read_text()
               code=s.split("<<'PVEUPS_LOCAL_UPDATE_PY'\n",1)[1].split('\nPVEUPS_LOCAL_UPDATE_PY\n',1)[0]
               ns={'__name__':'migration_test'}
               exec(compile(code,'migration-'+version,'exec'),ns)
               return ns
           p=load_update('0.3.3')
           n=load_update('0.3.4')
-          s=Path('pveups-installer-v0.3.0.sh').read_text()
+          s=Path('archive/installers/pveups-installer-v0.3.0.sh').read_text()
           core=s.split("<<'PVEUPS_PYTHON_EOF'\n",1)[1].split('\nPVEUPS_PYTHON_EOF\n',1)[0]
           web=Path('src/pveups_web.py').read_text()
           # Reconstruct only touched anchors using the checked-in common baseline
@@ -79,11 +81,11 @@ jobs:
 
       - name: Verify dedicated browser probe migration
         run: |
-          bash -n pveups-local-update-v0.3.5.sh
+          bash -n updates/pveups-local-update-v0.3.5.sh
           python3 - <<'PY'
           from pathlib import Path
           def load(v):
-              s=Path('pveups-local-update-v'+v+'.sh').read_text()
+              s=Path('updates/pveups-local-update-v'+v+'.sh').read_text()
               code=s.split("<<'PVEUPS_LOCAL_UPDATE_PY'\n",1)[1].split('\nPVEUPS_LOCAL_UPDATE_PY\n',1)[0]
               ns={'__name__':'test_migration'}
               exec(compile(code,'migration-'+v,'exec'),ns)
@@ -100,28 +102,28 @@ jobs:
         run: python3 -m pip install playwright==1.51.0
       - name: Verify v0.4.0 UI migration and both themes
         run: |
-          bash -n pveups-local-update-v0.4.0.sh
-          bash -n pveups-local-update-v0.4.1.sh
-          bash -n pveups-local-update-v0.4.2.sh
-          bash -n pveups-local-update-v0.4.3.sh
-          bash -n pveups-local-update-v0.4.4.sh
-          bash -n pveups-local-update-v0.4.5.sh
-          bash -n pveups-local-update-v0.4.6.sh
-          bash -n pveups-local-update-v0.4.7.sh
-          bash -n pveups-local-update-v0.4.8.sh
-          bash -n pveups-local-update-v0.4.9.sh
-          bash -n pveups-local-update-v0.4.10.sh
-          bash -n pveups-local-update-v0.5.0.sh
-          bash -n pveups-local-update-v0.5.1.sh
-          bash -n pveups-local-update-v0.5.2.sh
-          bash -n pveups-local-update-v0.5.3.sh
-          bash -n pveups-local-update-v0.5.4.sh
+          bash -n updates/pveups-local-update-v0.4.0.sh
+          bash -n updates/pveups-local-update-v0.4.1.sh
+          bash -n updates/pveups-local-update-v0.4.2.sh
+          bash -n updates/pveups-local-update-v0.4.3.sh
+          bash -n updates/pveups-local-update-v0.4.4.sh
+          bash -n updates/pveups-local-update-v0.4.5.sh
+          bash -n updates/pveups-local-update-v0.4.6.sh
+          bash -n updates/pveups-local-update-v0.4.7.sh
+          bash -n updates/pveups-local-update-v0.4.8.sh
+          bash -n updates/pveups-local-update-v0.4.9.sh
+          bash -n updates/pveups-local-update-v0.4.10.sh
+          bash -n updates/pveups-local-update-v0.5.0.sh
+          bash -n updates/pveups-local-update-v0.5.1.sh
+          bash -n updates/pveups-local-update-v0.5.2.sh
+          bash -n updates/pveups-local-update-v0.5.3.sh
+          bash -n updates/pveups-local-update-v0.5.4.sh
           python3 - <<'PY'
           from pathlib import Path
           import subprocess
           import tempfile
           def load(v):
-              s=Path('pveups-local-update-v'+v+'.sh').read_text()
+              s=Path('updates/pveups-local-update-v'+v+'.sh').read_text()
               code=s.split("<<'PVEUPS_LOCAL_UPDATE_PY'\n",1)[1].split('\nPVEUPS_LOCAL_UPDATE_PY\n',1)[0]
               ns={'__name__':'test_migration'}
               exec(compile(code,'migration-'+v,'exec'),ns)
@@ -287,7 +289,7 @@ jobs:
           print('v0.4.3 inventory rendering, persistence, credential preservation and cumulative migration tests passed.')
           # Host enrollment: actual common core functions, mocked APT tests, generated payload syntax.
           enrollment=load('0.4.4')
-          baseline=Path('pveups-installer-v0.3.0.sh').read_text().split("<<'PVEUPS_PYTHON_EOF'\n",1)[1].split('\nPVEUPS_PYTHON_EOF\n',1)[0]
+          baseline=Path('archive/installers/pveups-installer-v0.3.0.sh').read_text().split("<<'PVEUPS_PYTHON_EOF'\n",1)[1].split('\nPVEUPS_PYTHON_EOF\n',1)[0]
           realcore=baseline.replace("VERSION='0.3.0-lab-web'","VERSION='0.4.3-local-lab-web'")
           c5,w5=enrollment['prepare'](realcore,w4)
           for ver,prior in [('0.4.0',w),('0.4.1',w2),('0.4.2',w3)]:

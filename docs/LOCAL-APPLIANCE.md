@@ -1,10 +1,15 @@
 ## GitHub-hosted updater
 
+### Organized repository layout
+
+Versioned migration scripts now live in [updates/](../updates/). The release channel still points to the earlier successful v0.5.4 commit, so the previously distributed launcher continues to install that release. The revised launcher supports both old root paths and the new updates/ layout. Before publishing a later release using the new layout, update older launcher copies using a reviewed, checksum-pinned download or trusted offline transfer. Existing installed configurations are not changed by this repository reorganization.
+
+
 The verified release channel currently points to v0.5.4 and successful CI run 49164291676. `pveups-update.sh` reads the installed local marker, checks the channel and exact commit CI result, downloads only needed sequential migrations with SHA-256 verification and removes temporary egress before installation. Run as a normal administrator in the dedicated VM. Install a reviewed copy of the launcher in your home directory once, then run `bash ~/pveups-update.sh` for future updates. The launcher never downgrades or installs a fresh appliance. Its own code is pinned at bootstrap; future approved versions extend the ordered release-channel migration list without changing known history. Each migration is verified from the exact CI-passed commit before execution. GitHub HTTPS and manifest integrity are not independent signatures. Live shutdown is not included in this release.
 
 # Local appliance development — v0.3.3
 
-The installed local v0.3.2-local-lab-web appliance diverged from the public v0.3.1 installer. Do not downgrade or overwrite its source with the public installer. The repository now includes the exact source-pinned local migration, pveups-local-update-v0.3.3.sh.
+The installed local v0.3.2-local-lab-web appliance diverged from the public v0.3.1 installer. Do not downgrade or overwrite its source with the public installer. The repository now includes the exact source-pinned local migration, updates/pveups-local-update-v0.3.3.sh.
 
 The updater verifies both installed source hashes and the local marker, checks Bash/Python and application regressions, validates the actual nftables configuration, saves private root-only rollback files on the appliance, stops monitoring, applies the targeted patch and restarts web management. Existing management subnets, SSH toggle, UPS and node settings, credentials, and TLS files are preserved. Monitoring remains stopped until explicitly enabled. No live poweroff is supported.
 
@@ -18,7 +23,7 @@ Future UI reference: compact UPS status cards with charge bars, runtime, source 
 
 ## v0.3.4 — legacy SNMPv3 compatibility
 
-A local Eaton 5PX 1500 diagnostic succeeded with MD5 authentication and DES privacy, while SHA/AES, SHA-256/AES, SHA/DES and MD5/AES timed out. The local migration `pveups-local-update-v0.3.4.sh` targets v0.3.3-local-lab-web. It adds explicit per-UPS authentication (SHA, SHA-256, MD5) and encryption (AES-128, DES) settings to the editor, pre-save probe, monitoring and cluster validation. Existing profiles without a privacy field retain AES. No profile is automatically downgraded. MD5 and DES are legacy algorithms; use them only if required, on an isolated trusted management network. Prefer a card/firmware supporting modern algorithms.
+A local Eaton 5PX 1500 diagnostic succeeded with MD5 authentication and DES privacy, while SHA/AES, SHA-256/AES, SHA/DES and MD5/AES timed out. The local migration `updates/pveups-local-update-v0.3.4.sh` targets v0.3.3-local-lab-web. It adds explicit per-UPS authentication (SHA, SHA-256, MD5) and encryption (AES-128, DES) settings to the editor, pre-save probe, monitoring and cluster validation. Existing profiles without a privacy field retain AES. No profile is automatically downgraded. MD5 and DES are legacy algorithms; use them only if required, on an isolated trusted management network. Prefer a card/firmware supporting modern algorithms.
 
 Run the checksum-verified updater from the normal VM administrator account, then edit the existing UPS, select MD5 and DES, leave stored credentials blank to retain them, test the connection, save and start UPS-only monitoring. Read-only SNMPv3 Auth Priv remains in use; live shutdown remains disabled. The updater checks exact source anchors and runs the actual installed self-tests before writing, detects concurrent source changes, and creates a local rollback backup. It does not replace the local management or SSH settings. The full local source remains unsynchronized; CI uses the common source plus v0.3.3 migration anchors, and deployment and complete UPS MIB readings must still be verified on the appliance.
 

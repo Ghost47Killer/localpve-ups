@@ -1,5 +1,10 @@
 ## GitHub-hosted updater
 
+### Organized repository layout
+
+Versioned migration scripts now live in [updates/](../updates/). The release channel still points to the earlier successful v0.5.4 commit, so the previously distributed launcher continues to install that release. The revised launcher supports both old root paths and the new updates/ layout. Before publishing a later release using the new layout, update older launcher copies using a reviewed, checksum-pinned download or trusted offline transfer. Existing installed configurations are not changed by this repository reorganization.
+
+
 The verified release channel currently points to v0.5.4 and successful CI run 49164291676. `pveups-update.sh` reads the installed local marker, checks the channel and exact commit CI result, downloads only needed sequential migrations with SHA-256 verification and removes temporary egress before installation. Run as a normal administrator in the dedicated VM. Install a reviewed copy of the launcher in your home directory once, then run `bash ~/pveups-update.sh` for future updates. The launcher never downgrades or installs a fresh appliance. Its own code is pinned at bootstrap; future approved versions extend the ordered release-channel migration list without changing known history. Each migration is verified from the exact CI-passed commit before execution. GitHub HTTPS and manifest integrity are not independent signatures. Live shutdown is not included in this release.
 
 ## v0.5.4 candidate — standalone shutdown delivery
@@ -95,8 +100,8 @@ Do not remove/reinstall that working enrollment to fix the dashboard. Physical m
 
 Successful deployed update source pin: `286906bb070a5a159ea4140b7b1297fb7d183c1e`.
 SHA-256:
-- `pveups-local-update-v0.4.10.sh`: `d43b7ae86cf160c7475f157f80c017e101bdf957b3f177559630fc54b0b8c422`
-- `pveups-local-update-v0.5.0.sh`: `cc4b27140c8c573a88d3cef42259291b63b63686b7f39b598040984e56b0f755`
+- `updates/pveups-local-update-v0.4.10.sh`: `d43b7ae86cf160c7475f157f80c017e101bdf957b3f177559630fc54b0b8c422`
+- `updates/pveups-local-update-v0.5.0.sh`: `cc4b27140c8c573a88d3cef42259291b63b63686b7f39b598040984e56b0f755`
 
 Installed paths: `/usr/local/libexec/pveups.py`, `/usr/local/libexec/pveups-web.py`, `/etc/pveups/config.json`, `/etc/pveups/.managed`, `/etc/pveups-web/settings.json`. Services: `pveups.service`, `pveups-web.service`, `pveups-web-broker.socket`, `pveups-firewall.service`.
 
