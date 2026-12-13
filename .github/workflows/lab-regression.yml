@@ -94,6 +94,7 @@ jobs:
       - name: Verify v0.4.0 UI migration and both themes
         run: |
           bash -n pveups-local-update-v0.4.0.sh
+          bash -n pveups-local-update-v0.4.1.sh
           python3 - <<'PY'
           from pathlib import Path
           import subprocess
@@ -134,4 +135,27 @@ jobs:
               app=d/'pveups-web.py'; app.write_text(w)
               subprocess.run(['python3','-I',str(app),'self-test'],check=True)
           print('UI migration, JavaScript syntax, network form preservation and web regression suite passed.')
+          # Apply v0.4.1 to the previously reconstructed v0.4.0 UI.
+          import ast
+          u=load('0.4.1')
+          c2,w2=u['prepare'](c,w)
+          ns={'__name__':'settings_test'}
+          exec(compile(w2,'settings-ui','exec'),ns)
+          d={'ups':[],'nodes':[],'monitor':False,'mode':'ups','firewall':True,'external_host':False,'policy':{'poll':5,'charge':30,'runtime':10,'confirm':3,'loss_timeout':0},'settings':{'bind':'192.0.2.1','interface':'eth0','clients':'192.0.2.0/24','ssh_enabled':True}}
+          page=ns['dashboard']('TOKEN',d,'test result')
+          for tile in ('network','security','monitoring','backups'):
+              assert page.count('data-settings-tile="'+tile+'"')==1
+              assert 'data-subpage="'+tile+'"' not in page
+          for action in ('save_management','save_ssh','policy','password','backup','backups'):
+              assert 'name="action" value="'+action+'"' in page,action
+          assert 'id="ui-dismiss-result"' in page and 'id="ui-action-result"' in page
+          assert 'name="csrf" value="TOKEN"' in page
+          assert '<small>0.4.1</small>' in page
+          with tempfile.TemporaryDirectory() as td:
+              d=Path(td)
+              js=d/'layout.js'; js.write_text(ns['UI_LAYOUT_JS'])
+              subprocess.run(['node','--check',str(js)],check=True)
+              app=d/'pveups-web.py'; app.write_text(w2)
+              subprocess.run(['python3','-I',str(app),'self-test'],check=True)
+          print('v0.4.1 settings tile rendering and inherited web regression tests passed.')
           PY
