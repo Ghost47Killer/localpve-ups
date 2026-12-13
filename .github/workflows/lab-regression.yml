@@ -46,3 +46,28 @@ jobs:
           compile(code,'local-updater','exec')
           print('Local updater Python syntax passed.')
           PY
+      - name: Test local legacy SNMP migration
+        run: |
+          bash -n pveups-local-update-v0.3.4.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          def load_update(version):
+              s=Path('pveups-local-update-v'+version+'.sh').read_text()
+              code=s.split("<<'PVEUPS_LOCAL_UPDATE_PY'\n",1)[1].split('\nPVEUPS_LOCAL_UPDATE_PY\n',1)[0]
+              ns={'__name__':'migration_test'}
+              exec(compile(code,'migration-'+version,'exec'),ns)
+              return ns
+          p=load_update('0.3.3')
+          n=load_update('0.3.4')
+          s=Path('pveups-installer-v0.3.0.sh').read_text()
+          core=s.split("<<'PVEUPS_PYTHON_EOF'\n",1)[1].split('\nPVEUPS_PYTHON_EOF\n',1)[0]
+          web=Path('src/pveups_web.py').read_text()
+          # Reconstruct only touched anchors using the checked-in common baseline
+          # and the v0.3.3 migration; actual local source is tested on the VM.
+          core=core.replace("VERSION='0.3.0-lab-web'","VERSION='0.3.3-local-lab-web'")
+          core=core.replace('def web_test_ups(a):',p['CORE_HELPERS']+'def web_test_ups(a):')
+          web=web.replace('Version 0.3.0 ·','Version 0.3.3-local ·')
+          web=web.replace("    return form(csrf,'save_ups',fields,'Save UPS')","    out=form(csrf,'save_ups',fields,'Save UPS')\n    return out")
+          c,w=n['prepare'](core,web)
+          print('Legacy compatibility patch and isolated tests passed.')
+          PY
