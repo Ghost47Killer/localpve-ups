@@ -1,3 +1,7 @@
+## Local appliance migration (v0.3.3)
+
+For existing **0.3.2-local-lab-web** appliances, use [the source-pinned local updater](docs/LOCAL-APPLIANCE.md), not the older generic installer. This preserves local management and SSH settings. The generic installation lineage remains below.
+
 # PVEUPS — local Proxmox UPS controller
 
 **v0.3.1 — independent UPS monitoring lab release. Not approved for production.**
