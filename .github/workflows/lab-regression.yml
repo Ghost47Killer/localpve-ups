@@ -1,0 +1,26 @@
+name: Lab regression checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify installer checksums
+        run: sha256sum -c SHA256SUMS
+      - name: Re-run baseline and candidate tests without sudo
+        run: |
+          bash -n pveups-installer-v0.2.2.sh
+          bash -n pveups-installer-v0.2.3.sh
+          bash pveups-installer-v0.2.2.sh self-test
+          bash pveups-installer-v0.2.3.sh self-test
+      - name: Verify candidate launcher refuses internal and root installation commands
+        run: |
+          if bash pveups-installer-v0.2.3.sh monitor; then exit 1; fi
+          if sudo -n bash pveups-installer-v0.2.3.sh vm-init; then exit 1; fi
+          bash pveups-installer-v0.2.3.sh help
