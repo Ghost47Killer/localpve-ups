@@ -1,3 +1,4 @@
+bb48a4e4109e3a97fad14fbf62526edd9d6ee3a2ed05acb920e0e7fcf1eccc94  pveups-install.sh
 f4dd53888fb411ad4bcb082226bb1d24f6774688845d6bdbe357d502aa56313b  pveups-update.sh
 0267984dd0aff3d312affe0a3964b0b3bb760b8507efe5194e28c8b88835cab9  release-channel.json
 63d1972388516f2f997c9ba4d76f5fca3e95bbe6b281a8bd2acacc70f9f1835e  updates/pveups-local-update-v0.5.4.sh
@@ -20,7 +21,7 @@ e2a61e74e010c6c1ce7a1b66f25334dadb60cb12b9f75a0f1c428a7ba8c37591  updates/pveups
 da176ad44d8b6fddc46b75a083ecf3ab80c3095a52d90aaa07fe81895c8132c2  updates/pveups-local-update-v0.3.5.sh
 81da6aa645314e26c1a18f21499b4b2e65a3ecc913ee590d168036b696c47d6a  updates/pveups-local-update-v0.3.4.sh
 2b17d63c5396eb989da48348c33f76391b586c6ccd920c2964f776b53f43828c  updates/pveups-local-update-v0.3.3.sh
-5ecad03ca6f74513bdca568892e070563d55e11cee681e5c0037fc45e0392340  pveups-installer-v0.3.1.sh
+5ecad03ca6f74513bdca568892e070563d55e11cee681e5c0037fc45e0392340  archive/installers/pveups-installer-v0.3.1.sh
 354efd381167ba8a629e7147baf2a4242ec0b6a0e4740f579f1ba9ec7a5f8432  src/pveups_web_v0_3_1.py
 f340e0859ea8dfb6c9c5f022c84fb26148761e777fdd513faabb083e5320bd69  archive/installers/pveups-installer-v0.3.0.sh
 c0484a14afff3b17f3202243646b13328a1cbea64e9682e1f746816af9f99db9  src/pveups_web.py

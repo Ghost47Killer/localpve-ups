@@ -1,36 +1,11 @@
-# Fresh Debian VM installation
+# PVEUPS fresh install — v0.5.4
 
-> **Latest standalone installer: v0.3.1 (generic lab lineage).** The current local appliance release is v0.5.4; there is not yet a verified fresh-install path to that version. Do not use this installer on an existing local appliance.
+## Fresh installer candidate — v0.5.4
 
-## Prerequisites
+A single `pveups-install.sh` downloads hash-pinned build inputs from GitHub, reconstructs the local v0.5.4 core and web source before any application installation, executes the existing migration and self-tests without sudo, and installs the final source once on a fresh Debian VM. It refuses existing installations. The earlier local baseline was not checked into GitHub; the fresh build implements the documented network policy with default-deny, SSH disabled initially, editable allowlist/SSH access, and management address changes reserved for console maintenance. No live poweroff path. This candidate is distinct from the already verified local-update release and needs physical fresh-install acceptance.
 
-A fresh dedicated Debian 13 VM with a normal sudo-capable administrator, console access, 1 vCPU, 1 GB RAM recommended, 8 GB disk, and network access to the intended UPS and Proxmox management networks. Configure the VM network externally. Allow temporary Debian repository and GitHub HTTPS access. Install curl and CA certificates if absent.
+## Start here
 
-## Install the generic lab release
+Use a fresh Debian 13 VM, normal sudo administrator, console access, and temporary Debian repository/GitHub HTTPS access. Download the root [pveups-install.sh](../pveups-install.sh) from a reviewed commit, verify its SHA-256 against that commit's manifest, then run `bash pveups-install.sh`. Do not run as root. The installer prepares the final version before installing, prompts for the management interface and browser allowlist, and prints the HTTPS URL, one-time administrator password and TLS fingerprint. Verify that fingerprint before signing in. Configure UPS and nodes in the website. No actual poweroff is enabled.
 
-Run as the normal Debian administrator, not root. The script is pinned to a reviewed historical commit and checksum. It installs dependencies, runs its embedded self-tests and creates the HTTPS management application.
-
-```bash
-clear
-(
-    set -Eeuo pipefail
-    umask 077
-    file=pveups-installer-v0.3.1.sh
-    curl -fS --proto '=https' --connect-timeout 10 --max-time 120 \
-      "https://raw.githubusercontent.com/Ghost47Killer/localpve-ups/31aa4704f4a32be7ee3bdc2334c801c23bd9d765/$file" \
-      -o "$HOME/$file"
-    printf '%s  %s\n' \
-      '5ecad03ca6f74513bdca568892e070563d55e11cee681e5c0037fc45e0392340' \
-      "$HOME/$file" | sha256sum -c -
-    bash -n "$HOME/$file"
-    bash "$HOME/$file" install
-)
-```
-
-Select the management interface and allowed browser source IP or CIDR. Verify the printed TLS fingerprint, sign in on port 8443, change the initial password, and configure UPS and Proxmox endpoints in the browser.
-
-The installer supports dry runs only. See the [v0.3.1 UPS-only guide](UPS-ONLY.md), [historical installation and recovery instructions](../archive/docs/INSTALL-v0.3.0.md), and [security guidance](SECURITY.md).
-
-## Existing local appliance
-
-Do not run the generic installer. Use the [local appliance update guide](LOCAL-APPLIANCE.md#github-hosted-updater). The updater intentionally refuses the generic v0.3.1 marker, because the local source baseline differs.
+Existing appliances: [update guide](LOCAL-APPLIANCE.md#github-hosted-updater). Historical installers are in [archive/installers](../archive/installers/). Use the fresh-install candidate only after its CI passes; the physical install has not yet been validated.

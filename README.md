@@ -8,13 +8,13 @@ A dedicated Debian VM monitors network UPS devices and communicates with enrolle
 
 | What you want to do | Start here |
 | --- | --- |
-| Install on a fresh Debian VM | [Installation guide](docs/INSTALL.md) · [Standalone installer v0.3.1](pveups-installer-v0.3.1.sh) |
+| Install on a fresh Debian VM | [Installation guide](docs/INSTALL.md) · [Fresh installer v0.5.4](pveups-install.sh) |
 | Update an existing local appliance | [Update guide](docs/LOCAL-APPLIANCE.md#github-hosted-updater) · [Updater script](pveups-update.sh) |
 | See the current approved version | [Release channel](release-channel.json) |
 | See what changed | [Changelog](CHANGELOG.md) |
 | Check security and testing | [Security](docs/SECURITY.md) · [Validation](docs/VALIDATION.md) |
 
-**Fresh-install limitation:** the standalone installer is v0.3.1, from the older generic lineage. The v0.5.4 local migration series starts at the separate v0.3.2-local-lab-web baseline. A unified fresh installer for the current release has not yet been validated. Do not change the installed version marker or run the generic installer over an existing appliance.
+**Fresh installer candidate:** `pveups-install.sh` builds the complete v0.5.4 application before installing it once. It does not apply intermediate system upgrades. Fresh installer CI and physical acceptance are required. Browser management supports allowlist/SSH changes; changing the management IP/interface is console-only on the reconstructed fresh baseline. Existing appliances continue using their original updater.
 
 ## Existing appliance updates
 
@@ -29,7 +29,7 @@ The updater downloads sequential migrations from the approved release commit, ve
 
 ## Repository layout
 
-- `pveups-installer-v0.3.1.sh` — latest standalone generic installer.
+- `pveups-install.sh` — one fresh-install entrypoint for v0.5.4.
 - `pveups-update.sh` — centralized local-appliance updater.
 - `updates/` — versioned local migrations, retained for sequential upgrades.
 - `archive/` — historical installers and earlier documentation.

@@ -18,19 +18,22 @@ jobs:
           bash -n pveups-update.sh
           bash pveups-update.sh --self-test
           python3 -m json.tool release-channel.json >/dev/null
+      - name: Build complete fresh v0.5.4 installer without privileges
+        run: |
+          bash -n pveups-install.sh
+          bash pveups-install.sh --self-test
       - name: Re-run baseline and web candidate tests without sudo
         run: |
           for v in 0.2.2 0.2.3 0.3.0 0.3.1; do
             file="archive/installers/pveups-installer-v${v}.sh"
-            if [[ "$v" == 0.3.1 ]]; then file="pveups-installer-v0.3.1.sh"; fi
             bash -n "$file"
             bash "$file" self-test
           done
       - name: Verify candidate launcher refuses internal and root installation commands
         run: |
-          if bash pveups-installer-v0.3.1.sh monitor; then exit 1; fi
-          if sudo -n bash pveups-installer-v0.3.1.sh install; then exit 1; fi
-          bash pveups-installer-v0.3.1.sh help
+          if bash archive/installers/pveups-installer-v0.3.1.sh monitor; then exit 1; fi
+          if sudo -n bash archive/installers/pveups-installer-v0.3.1.sh install; then exit 1; fi
+          bash archive/installers/pveups-installer-v0.3.1.sh help
       - name: Verify embedded web source matches maintained source
         run: |
           python3 - <<'PY'
@@ -38,7 +41,7 @@ jobs:
           s=Path('archive/installers/pveups-installer-v0.3.0.sh').read_text()
           embedded=s.split("<<'PVEUPS_WEB_PYTHON_EOF'\n",1)[1].split('PVEUPS_WEB_PYTHON_EOF\n',1)[0]
           assert embedded==Path('src/pveups_web.py').read_text()
-          s=Path('pveups-installer-v0.3.1.sh').read_text()
+          s=Path('archive/installers/pveups-installer-v0.3.1.sh').read_text()
           embedded=s.split("<<'PVEUPS_WEB_PYTHON_EOF'\n",1)[1].split('PVEUPS_WEB_PYTHON_EOF\n',1)[0]
           assert embedded==Path('src/pveups_web_v0_3_1.py').read_text()
           print('Both embedded web sources match exactly.')
