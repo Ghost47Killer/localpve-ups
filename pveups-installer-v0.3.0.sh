@@ -206,6 +206,10 @@ def keyline(s):
     if len(a)<2 or a[0]!='ssh-ed25519' or not re.fullmatch(r'[A-Za-z0-9+/]+={0,2}',a[1]): fail('Expected an Ed25519 public key.')
     k=' '.join(a[:2]); capture(['ssh-keygen','-lf','/dev/stdin'],input=k+'\n'); return k
 def group(): return grp.getgrnam(MON).gr_gid
+def mkdir_mode(p,mode):
+    p.mkdir(mode=mode)
+    p.chmod(mode)  # Explicitly restore intended mode despite umask 077.
+
 def put(p, data, mode=0o644, gid=0):
     p=Path(p); p.parent.mkdir(parents=True,exist_ok=True)
     fd,name=tempfile.mkstemp(prefix='.'+p.name+'.',dir=p.parent)
@@ -260,13 +264,14 @@ def vm_init(source):
         try: pwd.getpwnam(MON); fail('Existing unmanaged service account.')
         except KeyError: pass
         run(['useradd','--system','--user-group','--no-create-home','--home-dir',str(STATE),'--shell','/usr/sbin/nologin',MON])
-        CFG.mkdir(mode=0o750); os.chown(CFG,0,group())
-        (CFG/'keys').mkdir(mode=0o750); os.chown(CFG/'keys',0,group())
+        mkdir_mode(CFG,0o750); os.chown(CFG,0,group())
+        mkdir_mode(CFG/'keys',0o750); os.chown(CFG/'keys',0,group())
         STATE.mkdir(mode=0o700); os.chown(STATE,pwd.getpwnam(MON).pw_uid,group())
         put(CFG/'.managed',VERSION+'\n',0o600)
     else:
         RUN.unlink(missing_ok=True); run(['systemctl','disable','--now','pveups.service'])
     disable_forwarding()
+    if not APP.parent.exists(): mkdir_mode(APP.parent,0o755)
     put(APP,Path(source).read_text(),0o755); put(UNIT,SERVICE); put(FWUNIT,FW_SERVICE)
     put(CFG/'.managed',VERSION+'\n',0o600)
     run(['systemctl','daemon-reload']); say('Monitoring engine installed. Preparing web management.')
@@ -770,6 +775,14 @@ def selftest():
                 with self.assertRaises(RuntimeError): verify_ssh_policy(self.ssh_policy()+[entry])
         def test_minimal_ssh_policy_rejects_forced_command(self):
             with self.assertRaises(RuntimeError): verify_ssh_policy(self.ssh_policy()+['forcecommand internal-sftp'])
+        def test_directory_modes_under_restrictive_umask(self):
+            with tempfile.TemporaryDirectory() as tmp:
+                previous=os.umask(0o077)
+                try:
+                    for name,mode in [('config',0o750),('keys',0o750),('libexec',0o755)]:
+                        path=Path(tmp)/name; mkdir_mode(path,mode)
+                        self.assertEqual(path.stat().st_mode & 0o777,mode)
+                finally: os.umask(previous)
         def test_snmp_token(self):
             for v in ('a# b"c\\d',' leading trailing ','!$%^&*()'):
                 self.assertEqual(json.loads(snmp_token(v)),v)
@@ -1185,6 +1198,8 @@ ProtectHome=yes
 """
 WEB_UNIT="""[Unit]
 Description=PVEUPS HTTPS lab management
+StartLimitIntervalSec=60
+StartLimitBurst=5
 BindsTo=pveups-firewall.service
 Requires=pveups-web-broker.socket
 After=network-online.target pveups-firewall.service pveups-web-broker.socket
@@ -1250,7 +1265,7 @@ def install(source):
     s=select_management()
     print('\n===== PREPARING HTTPS MANAGEMENT =====')
     cmd(['useradd','--system','--user-group','--no-create-home','--home-dir','/nonexistent','--shell','/usr/sbin/nologin',WEB])
-    WCFG.mkdir(mode=0o750); gid=grp.getgrnam(WEB).gr_gid; os.chown(WCFG,0,gid)
+    c.mkdir_mode(WCFG,0o750); gid=grp.getgrnam(WEB).gr_gid; os.chown(WCFG,0,gid)
     c.put(WCFG/'settings.json',json.dumps(s)+'\n',0o640,gid)
     with tempfile.TemporaryDirectory() as tmp:
         key=Path(tmp)/'key.pem'; cert=Path(tmp)/'cert.pem'
@@ -1628,7 +1643,10 @@ if __name__=='__main__':
         elif mode=='self-test': selftest()
         else: fail('Unknown command.')
     except (ValueError,RuntimeError,KeyError,IndexError,OSError,sp.SubprocessError) as e:
-        print('PVEUPS web: '+(str(e) if type(e) is ValueError else 'Operation failed; inspect VM service status.'),file=sys.stderr)
+        if 'mode' in locals() and mode=='serve' and isinstance(e,OSError):
+            print('PVEUPS web startup: '+type(e).__name__+'; errno='+str(e.errno)+'; '+str(e.strerror or 'TLS or socket initialization failed'),file=sys.stderr)
+        else:
+            print('PVEUPS web: '+(str(e) if type(e) is ValueError else 'Operation failed; inspect VM service status.'),file=sys.stderr)
         sys.exit(1)
 PVEUPS_WEB_PYTHON_EOF
 if [[ $mode == install || $mode == self-test ]]; then
