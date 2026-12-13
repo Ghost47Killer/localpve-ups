@@ -71,3 +71,22 @@ jobs:
           c,w=n['prepare'](core,web)
           print('Legacy compatibility patch and isolated tests passed.')
           PY
+
+      - name: Verify dedicated browser probe migration
+        run: |
+          bash -n pveups-local-update-v0.3.5.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          def load(v):
+              s=Path('pveups-local-update-v'+v+'.sh').read_text()
+              code=s.split("<<'PVEUPS_LOCAL_UPDATE_PY'\n",1)[1].split('\nPVEUPS_LOCAL_UPDATE_PY\n',1)[0]
+              ns={'__name__':'test_migration'}
+              exec(compile(code,'migration-'+v,'exec'),ns)
+              return ns
+          p,q,n=map(load,('0.3.3','0.3.4','0.3.5'))
+          web=Path('src/pveups_web.py').read_text().replace('Version 0.3.0 ·','Version 0.3.2-local ·')
+          web=p['patch_web'](web)
+          web=q['patch_web'](web)
+          c,w=n['prepare']("VERSION='0.3.4-local-lab-web'\n",web)
+          print('Browser probe migration passed.')
+          PY
