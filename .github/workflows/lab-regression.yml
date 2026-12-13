@@ -36,3 +36,13 @@ jobs:
           assert embedded==Path('src/pveups_web_v0_3_1.py').read_text()
           print('Both embedded web sources match exactly.')
           PY
+      - name: Check local appliance updater syntax
+        run: |
+          bash -n pveups-local-update-v0.3.3.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          s=Path('pveups-local-update-v0.3.3.sh').read_text()
+          code=s.split("<<'PVEUPS_LOCAL_UPDATE_PY'\n",1)[1].split('\nPVEUPS_LOCAL_UPDATE_PY\n',1)[0]
+          compile(code,'local-updater','exec')
+          print('Local updater Python syntax passed.')
+          PY
