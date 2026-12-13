@@ -1,4 +1,4 @@
-name: Lab regression checks
+name: PVEUPS regression checks
 on:
   push:
   pull_request:
@@ -8,9 +8,9 @@ permissions:
 jobs:
   regression:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0, Node 24
       - name: Verify installer and source checksums
         run: sha256sum -c SHA256SUMS
       - name: Verify release updater launcher
@@ -18,10 +18,27 @@ jobs:
           bash -n pveups-update.sh
           bash pveups-update.sh --self-test
           python3 -m json.tool release-channel.json >/dev/null
-      - name: Build complete fresh v0.5.4 installer without privileges
+      - name: Build v1.0.0 and check archived v0.5.4 without privileges
         run: |
           bash -n pveups-install.sh
           bash pveups-install.sh --self-test
+          bash archive/installers/pveups-installer-v0.5.4.sh --self-test
+          python3 tools/test-release.py
+      - name: Check generated firewall in a disposable network namespace
+        run: |
+          if ! command -v nft >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y nftables
+          fi
+          python3 - <<'PY' > "$RUNNER_TEMP/guard.nft"
+          import runpy
+          c=runpy.run_path('src/pveups.py')
+          d=dict(nodes=[dict(ip='192.0.2.3')],ups=[dict(ip='192.0.2.2',port=1161)])
+          s=dict(bind='192.0.2.1',clients='192.0.2.0/24,198.51.100.8/32',interface='ens18',ssh_enabled=True)
+          print(c['firewall_text'](d,s).replace('"pveups-monitor"','65534'))
+          print('add element inet pveups_guard probe_ups { 192.0.2.5 . 161 timeout 90s }')
+          PY
+          sudo unshare --net nft -c -f "$RUNNER_TEMP/guard.nft"
       - name: Re-run baseline and web candidate tests without sudo
         run: |
           for v in 0.2.2 0.2.3 0.3.0 0.3.1; do
@@ -123,6 +140,27 @@ jobs:
           bash -n updates/pveups-local-update-v0.5.4.sh
           python3 - <<'PY'
           from pathlib import Path
+          import http.server,threading
+          class Fixture(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  if self.path!='/': return self.send_error(404)
+                  self.send_response(200)
+                  self.send_header('Content-Type','text/html; charset=utf-8')
+                  self.end_headers()
+                  self.wfile.write(self.server.content)
+          fixture_http=http.server.HTTPServer(('127.0.0.1',0),Fixture)
+          threading.Thread(target=fixture_http.serve_forever,daemon=True).start()
+          def fixture_dom(file):
+              with sync_playwright() as pw:
+                  chrome=pw.chromium.launch(executable_path=browser,args=['--no-sandbox','--disable-dev-shm-usage'])
+                  tab=chrome.new_page()
+                  tab.goto(fixture_url(file))
+                  html=tab.content()
+                  chrome.close()
+                  return html
+          def fixture_url(file):
+              fixture_http.content=file.read_bytes()
+              return 'http://127.0.0.1:%d/'%fixture_http.server_port
           import subprocess
           import tempfile
           def load(v):
@@ -265,7 +303,7 @@ jobs:
               with sync_playwright() as pw:
                   chrome=pw.chromium.launch(executable_path=browser,args=['--no-sandbox','--disable-dev-shm-usage','--allow-file-access-from-files'])
                   tab=chrome.new_page()
-                  tab.goto(test.as_uri())
+                  tab.goto(fixture_url(test))
                   tab.wait_for_function("document.body.hasAttribute('data-audit')",timeout=15000)
                   assert tab.locator('body').get_attribute('data-audit')=='PASS',tab.locator('body').get_attribute('data-audit')
                   chrome.close()
@@ -341,7 +379,7 @@ jobs:
               check="<script>document.addEventListener('DOMContentLoaded',()=>{try{const m=document.getElementById('ui-dialog'),c=document.getElementById('enroll-command');if(!m.open||!m.contains(c)||c.textContent!=="+__import__('json').dumps(expected)+"||!c.querySelector('.syntax-command'))throw Error('enrollment dialog or raw code');document.body.dataset.guided='PASS'}catch(e){document.body.dataset.guided='FAIL '+e.message}});</script>"
               page=page.replace('</body>',check+'</body>')
               path=dpath/'guided.html';path.write_text(page)
-              dom=subprocess.check_output([browser,'--headless','--no-sandbox','--disable-gpu','--disable-dev-shm-usage','--allow-file-access-from-files','--virtual-time-budget=4000','--dump-dom',path.as_uri()],text=True,stderr=subprocess.DEVNULL,timeout=45)
+              dom=fixture_dom(path)
               assert 'data-guided="PASS"' in dom,dom[dom.find('<body'):dom.find('<body')+300]
           print('v0.4.6 guided enrollment, original script preservation and SSH environment compatibility passed.')
           rollback=load('0.4.7')
@@ -370,7 +408,7 @@ jobs:
               check="<script>document.addEventListener('DOMContentLoaded',()=>{try{const c=document.getElementById('rollback-command');if(c.textContent!=="+__import__('json').dumps(expected)+")throw Error('wrong rollback payload');document.body.dataset.rollback='PASS'}catch(e){document.body.dataset.rollback='FAIL '+e.message}});</script>"
               page=page.replace('</body>',check+'</body>')
               path=dpath/'rollback.html';path.write_text(page)
-              dom=subprocess.check_output([browser,'--headless','--no-sandbox','--disable-gpu','--disable-dev-shm-usage','--allow-file-access-from-files','--virtual-time-budget=4000','--dump-dom',path.as_uri()],text=True,stderr=subprocess.DEVNULL,timeout=45)
+              dom=fixture_dom(path)
               assert 'data-rollback="PASS"' in dom,dom[dom.find('<body'):dom.find('<body')+300]
           print('v0.4.7 guarded removal and browser rollback payload checks passed.')
           separate=load('0.4.8')
@@ -394,7 +432,7 @@ jobs:
               check="<script>document.addEventListener('DOMContentLoaded',()=>{try{const c=document.getElementById('rollback-command'),m=document.getElementById('ui-dialog');if(!m.open||!m.contains(c)||c.hidden||c.textContent!=="+__import__('json').dumps(expected)+"||!m.querySelector('[data-copy-rollback]'))throw Error('wrong rollback dialog');document.body.dataset.separate='PASS'}catch(e){document.body.dataset.separate='FAIL '+e.message}});</script>"
               page=page.replace('</body>',check+'</body>')
               path=dpath/'separate.html';path.write_text(page)
-              dom=subprocess.check_output([browser,'--headless','--no-sandbox','--disable-gpu','--disable-dev-shm-usage','--allow-file-access-from-files','--virtual-time-budget=4000','--dump-dom',path.as_uri()],text=True,stderr=subprocess.DEVNULL,timeout=45)
+              dom=fixture_dom(path)
               assert 'data-separate="PASS"' in dom,dom[dom.find('<body'):dom.find('<body')+300]
           print('v0.4.8 separate web actions and rollback-only dialog passed.')
           fullcopy=load('0.4.9')
@@ -419,7 +457,7 @@ jobs:
                   check="<script>document.addEventListener('DOMContentLoaded',async()=>{try{let captured;Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async t=>{captured=t}}});const b=document.querySelector("+__import__('json').dumps(selector)+"),p=document.getElementById("+__import__('json').dumps(preview)+");if(!(b.compareDocumentPosition(p)&Node.DOCUMENT_POSITION_FOLLOWING))throw Error('button position');b.click();await Promise.resolve();if(captured!=="+__import__('json').dumps(expected)+")throw Error('incomplete clipboard');document.body.dataset.fullcopy='PASS'}catch(e){document.body.dataset.fullcopy='FAIL '+e.message}});</script>"
                   page=page.replace('</body>',check+'</body>')
                   path=dpath/('copy-'+str(mode)+'.html');path.write_text(page)
-                  dom=subprocess.check_output([browser,'--headless','--no-sandbox','--disable-gpu','--disable-dev-shm-usage','--virtual-time-budget=4000','--dump-dom',path.as_uri()],text=True,stderr=subprocess.DEVNULL,timeout=45)
+                  dom=fixture_dom(path)
                   assert 'data-fullcopy="PASS"' in dom,dom[dom.find('<body'):dom.find('<body')+300]
           print('v0.4.9 complete clipboard payloads and button placement verified.')
           loginfix=load('0.4.10')
@@ -454,7 +492,7 @@ jobs:
               check="<script>document.addEventListener('DOMContentLoaded',()=>{try{const p=document.getElementById('testing');if(p.hidden||!p.querySelector('[data-result-route=testing]'))throw Error('testing page inactive');document.body.dataset.testing='PASS'}catch(e){document.body.dataset.testing='FAIL '+e.message}});</script>"
               page=page.replace('</body>',check+'</body>')
               path=dpath/'testing.html';path.write_text(page)
-              dom=subprocess.check_output([browser,'--headless','--no-sandbox','--disable-gpu','--disable-dev-shm-usage','--virtual-time-budget=4000','--dump-dom',path.as_uri()],text=True,stderr=subprocess.DEVNULL,timeout=45)
+              dom=fixture_dom(path)
               assert 'data-testing="PASS"' in dom,dom[dom.find('<body'):dom.find('<body')+300]
           print('v0.5.0 shared simulation engine, safety gates, browser testing page and regression suite passed.')
           fix=load('0.5.1')
@@ -487,3 +525,6 @@ jobs:
                   subprocess.run(['python3','-I',str(path),'self-test'],check=True)
           runpy.run_path('tools/test-telemetry-browser.py')['verify'](w16,d,redesign=True,delivery=True)
           PY
+
+      - name: Exercise production dashboard and authorization forms over loopback HTTPS
+        run: python3 tools/test-telemetry-browser.py

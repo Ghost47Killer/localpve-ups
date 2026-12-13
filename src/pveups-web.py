@@ -1,0 +1,3338 @@
+#!/usr/bin/python3
+"""PVEUPS controller: local HTTPS UI and bounded Unix-socket maintenance broker."""
+
+import contextlib
+import copy
+import fcntl
+import hashlib
+import hmac
+import html
+import http.cookies
+import http.server
+import importlib.util
+import ipaddress
+import json
+import os
+from pathlib import Path
+import pwd
+import grp
+import re
+import secrets
+import socket
+import ssl
+import struct
+import subprocess as sp
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+
+WEB = "pveups-web"
+WCFG = Path("/etc/pveups-web")
+LIB = Path("/usr/local/libexec")
+SOCKET = "/run/pveups-web-broker.sock"
+PORT = 8443
+LIMIT = 65536
+POLICY = {"poll": 5, "charge": 30, "runtime": 10, "confirm": 3, "loss_timeout": 0}
+CORE = None
+
+
+def core():
+    global CORE
+    if CORE is None:
+        spec = importlib.util.spec_from_file_location("pveups_core", LIB / "pveups.py")
+        CORE = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(CORE)
+    return CORE
+
+
+def cmd(args, timeout=45, **kwargs):
+    return sp.run(
+        args, check=True, text=True, capture_output=True, timeout=timeout, **kwargs
+    ).stdout.strip()
+
+
+def normalize_clients(value):
+    value = value.replace("\x1b[200~", "").replace("\x1b[201~", "").strip()
+    nets = [ipaddress.IPv4Network(x.strip(), strict=False) for x in value.split(",")]
+    if not 1 <= len(nets) <= 16 or any(n.prefixlen == 0 for n in nets):
+        raise ValueError("Specify 1–16 restricted IPv4 client networks.")
+    nets = list(ipaddress.collapse_addresses(nets))
+    if not nets[0].prefixlen:
+        fail("Unrestricted access is forbidden.")
+    return ",".join(map(str, nets))
+
+
+def settings():
+    s = json.loads((WCFG / "settings.json").read_text())
+    s["bind"] = str(ipaddress.IPv4Address(s["bind"]))
+    s["clients"] = normalize_clients(s["clients"])
+    if type(s.get("ssh_enabled", False)) is not bool:
+        raise ValueError("Invalid SSH setting.")
+    s.setdefault("ssh_enabled", False)
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", s["interface"]):
+        raise ValueError("Invalid interface.")
+    if s["clients"] == "0.0.0.0/0":
+        raise ValueError("Unrestricted clients are forbidden.")
+    return s
+
+
+def default_config():
+    return dict(
+        POLICY, ups=[], nodes=[], monitor_enabled=True, protection=False, revision=secrets.token_hex(16)
+    )
+
+
+def draft():
+    c = core()
+    p = c.CFG / "config.json"
+    return json.loads(p.read_text()) if p.exists() else default_config()
+
+
+def fail(msg):
+    raise ValueError(msg)
+
+
+def addr(v):
+    return core().ip(v)
+
+
+def text(v, maximum=128):
+    if not isinstance(v, str) or not 0 < len(v) <= maximum or not all(32 <= ord(x) < 127 for x in v):
+        fail("Enter a nonempty printable ASCII value of at most " + str(maximum) + " characters.")
+    return v
+
+
+def credential(v, minimum=1):
+    # Core encodes every secret as a quoted Net-SNMP token; reject controls.
+    v = text(v, 255)
+    if len(v) < minimum:
+        fail("SNMP passphrases require at least " + str(minimum) + " characters.")
+    return v
+
+
+def label(v):
+    return text(v, 80)
+
+
+def validate_policy(f):
+    c = core()
+    p = {
+        k: c.number(f[k], lo, hi)
+        for k, lo, hi in [
+            ("poll", 5, 60),
+            ("charge", 1, 100),
+            ("runtime", 1, 120),
+            ("confirm", 2, 10),
+            ("loss_timeout", 0, 3600),
+        ]
+    }
+    if 0 < p["loss_timeout"] < 30:
+        fail("Communication loss timeout must be 0 or at least 30 seconds.")
+    return p
+
+
+def ups_metadata(value):
+    if not isinstance(value, str):
+        fail("Invalid UPS metadata.")
+    value = value.strip()
+    if len(value) > 80 or (value and not value.isprintable()):
+        fail("Brand and location must be printable text of at most 80 characters.")
+    return value
+
+
+def validate_draft(d):
+    if len(d["ups"]) > 16 or len(d["nodes"]) > 32:
+        fail("Maximum 16 UPS units and 32 nodes.")
+    ips = [addr(x["ip"]) for x in d["ups"] + d["nodes"]]
+    if len(ips) != len(set(ips)):
+        fail("Duplicate or overlapping endpoint.")
+    if sum(n["local"] for n in d["nodes"]) > 1:
+        fail("Only one physical hosting node is allowed.")
+    s = settings()
+    if s["bind"] in ips:
+        fail("An endpoint cannot be the web interface address.")
+    validate_policy(d)
+    for u in d["ups"]:
+        label(u["name"])
+        for k in ("brand", "location"):
+            ups_metadata(u.get(k, ""))
+        try:
+            core().profile(u)
+        except (RuntimeError, KeyError, ValueError):
+            fail("Invalid SNMP profile, port or credentials.")
+    for n in d["nodes"]:
+        label(n["name"])
+        if type(n["local"]) is not bool:
+            fail("Invalid hosting-node value.")
+        if n.get("hostkey"):
+            core().keyline(n["hostkey"])
+    return d
+
+
+def missing(s):
+    issues = []
+    if not s["ups"]:
+        issues.append("Add a UPS.")
+    if not s["nodes"]:
+        issues.append("Add a Proxmox node.")
+    for n in s["nodes"]:
+        if not n["pinned"]:
+            issues.append(n["name"] + " — pin the host key.")
+        elif n.get("receiver") == "legacy":
+            issues.append(n["name"] + " — disconnect the old receiver and re-enroll.")
+        elif n.get("receiver") != "live":
+            issues.append(n["name"] + " — verify restricted SSH and shutdown capability.")
+    if not s.get("firewall"):
+        issues.append("Restore the managed firewall.")
+    if s.get("protection") and not s.get("monitor", True):
+        issues.append("Automatic protection unavailable. Check the monitoring service.")
+    if not s.get("monitor_enabled", True):
+        issues.append("Enable UPS monitoring.")
+    return issues
+
+
+def stop_monitor():
+    cmd(["systemctl", "disable", "--now", "pveups.service"])
+
+
+def reconcile(d):
+    if d.get("monitor_enabled", True) and d["ups"]:
+        cmd(["systemctl", "enable", "--now", "pveups.service"])
+    else:
+        stop_monitor()
+
+
+def disarm(d):
+    d["protection"] = False
+    d.pop("authorization", None)
+
+
+def save_config(new, arming=False):
+    c = core()
+    old = draft()
+    if not arming:
+        disarm(new)
+    validate_draft(new)
+    new["revision"] = secrets.token_hex(16)
+    # Node changes alone need no interruption to UPS-only polling.
+    restart = (
+        old.get("protection")
+        or arming
+        or any(new.get(k) != old.get(k) for k in ("ups", "poll", "monitor_enabled"))
+    )
+    if restart:
+        new["generation"] = secrets.token_hex(16)
+        cmd(["systemctl", "stop", "pveups.service"])
+    try:
+        if any(new[k] != old[k] for k in ("ups", "nodes")):
+            c.firewall_apply_config(new)
+        write_config(new)
+        reconcile(new)
+    except Exception:
+        # Never re-arm following a failed change.
+        disarm(old)
+        if restart:
+            stop_monitor()
+        write_config(old)
+        c.firewall_apply_config(old)
+        reconcile(old)
+        raise
+
+
+def write_config(d):
+    c = core()
+    c.put(
+        c.CFG / "known_hosts",
+        "".join(n["ip"] + " " + n["hostkey"] + "\n" for n in d["nodes"] if n.get("hostkey")),
+        0o640,
+        c.group(),
+    )
+    c.put(c.CFG / "config.json", json.dumps(d, indent=2) + "\n", 0o640, c.group())
+
+
+def find(xs, a):
+    for x in xs:
+        if x["ip"] == a:
+            return x
+    fail("Endpoint not found.")
+
+
+def replace(xs, item):
+    return [x for x in xs if x["ip"] != item["ip"]] + [item]
+
+
+def sanitized(d):
+    return {
+        "ups": [
+            {
+                k: u[k]
+                for k in (
+                    "ip",
+                    "name",
+                    "version",
+                    "brand",
+                    "location",
+                    "port",
+                    "level",
+                    "auth",
+                    "privacy",
+                )
+                if k in u
+            }
+            for u in d["ups"]
+        ],
+        "nodes": [
+            {k: n[k] for k in ("ip", "name", "local", "receiver") if k in n}
+            | {"pinned": bool(n.get("hostkey"))}
+            for n in d["nodes"]
+        ],
+        "policy": {k: d[k] for k in POLICY},
+        "protection": d.get("protection") is True,
+        "monitor_enabled": d.get("monitor_enabled", True),
+        "revision": d.get("revision", ""),
+    }
+
+
+def monitor_command(*args, timeout=360):
+    # Diagnostics never run with root privileges. Fixed executable and modes only.
+    p = sp.run(
+        ["runuser", "-u", core().MON, "--", "/usr/bin/python3", "-I", str(LIB / "pveups.py"), *args],
+        timeout=timeout,
+        text=True,
+        capture_output=True,
+    )
+    if p.returncode:
+        raise DiagnosticError(
+            "Diagnostics failed:\n"
+            + (p.stdout[-18000:] if args[0] == "web-test-all-ups" else "")
+            + "\nCheck UPS credentials, host key and endpoint connectivity."
+        )
+    return p.stdout.strip()
+
+
+class DiagnosticError(ValueError):
+    pass
+
+
+def enroll(n):
+    c = core()
+    a = addr(n["ip"])
+    p = c.keypath(a)
+    if p.is_symlink():
+        fail("Unsafe key path.")
+    if not p.exists():
+        cmd(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "pveups-" + a, "-f", str(p)])
+        os.chown(p, 0, c.group())
+        p.chmod(0o440)
+    st = p.lstat()
+    if (
+        not p.is_file()
+        or st.st_nlink != 1
+        or p.is_symlink()
+        or (st.st_uid, st.st_gid, st.st_mode & 0o777)
+        not in ((0, c.group(), 0o440), (pwd.getpwnam(c.MON).pw_uid, c.group(), 0o400))
+    ):
+        fail("Private key ownership or mode is unsafe.")
+    route = json.loads(cmd(["ip", "-j", "-4", "route", "get", a]))
+    if len(route) != 1:
+        fail("Ambiguous route to node.")
+    src = addr(route[0].get("prefsrc") or route[0].get("src") or "")
+    key = c.keyline(cmd(["runuser", "-u", c.MON, "--", "ssh-keygen", "-y", "-f", str(p)]))
+    return c.enrollment_text(a, src, key)
+
+
+def password_record(password):
+    if not isinstance(password, str) or not 12 <= len(password) <= 256:
+        fail("Web password must be 12–256 characters.")
+    salt = secrets.token_bytes(32)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 600000)
+    return {"salt": salt.hex(), "digest": digest.hex()}
+
+
+def check_password(password, rec):
+    if not isinstance(password, str) or len(password) > 256:
+        return False
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(rec["salt"]), 600000)
+    return hmac.compare_digest(digest, bytes.fromhex(rec["digest"]))
+
+
+def auth_record():
+    return json.loads((WCFG / "auth.json").read_text())
+
+
+def set_password(password):
+    core().put(
+        WCFG / "auth.json", json.dumps(password_record(password)) + "\n", 0o640, grp.getgrnam(WEB).gr_gid
+    )
+
+
+def active(unit):
+    return sp.run(["systemctl", "is-active", "--quiet", unit], timeout=10).returncode == 0
+
+
+def fresh_save_network(action, d, f):
+    if not check_password(f.get("current", ""), auth_record()):
+        fail("Current password is incorrect.")
+    if not active("pveups-firewall.service"):
+        fail("Managed firewall must be active.")
+    old = settings()
+    new = dict(old)
+    if action == "save_management":
+        if f.get("confirm") != "yes":
+            fail("Confirm console access before changing the browser allowlist.")
+        if f.get("management") != old["interface"] + "|" + old["bind"]:
+            fail("Changing the management address requires console maintenance.")
+        new["clients"] = normalize_clients(f.get("clients", ""))
+        if not any(
+            ipaddress.IPv4Address(f["client"]) in ipaddress.IPv4Network(net)
+            for net in new["clients"].split(",")
+        ):
+            fail(
+                "Keep the current browser address in the allowlist. Add the new network before switching clients."
+            )
+    elif action == "save_ssh":
+        if f.get("enabled") not in ("yes", "no"):
+            fail("Choose a valid SSH setting.")
+        new["ssh_enabled"] = f["enabled"] == "yes"
+    else:
+        fail("Invalid network action.")
+    if new == old:
+        return "No changes required."
+    c = core()
+    gid = grp.getgrnam(WEB).gr_gid
+    c.put(WCFG / "settings.json", json.dumps(new) + "\n", 0o640, gid)
+    try:
+        c.firewall_apply_config(d)
+    except Exception:
+        c.put(WCFG / "settings.json", json.dumps(old) + "\n", 0o640, gid)
+        c.firewall_apply_config(d)
+        raise
+    return "Management firewall policy saved."
+
+
+def local_all_ups(d):
+    if not d["ups"]:
+        fail("Add at least one UPS first.")
+    return monitor_command("web-test-all-ups", timeout=90)
+
+
+def firewall_ok():
+    if not active("pveups-firewall.service"):
+        return False
+    try:
+        cmd(["nft", "list", "table", "inet", "pveups_guard"])
+    except (OSError, sp.SubprocessError):
+        return False
+    return True
+
+
+def authorize(d, f, phrase):
+    if f.get("confirm") != "yes" or not phrase or f.get("phrase") != phrase:
+        fail("Confirm the requested operation and enter the exact text.")
+    if not d.get("revision") or f.get("revision") != d["revision"]:
+        fail("Configuration changed or request already consumed. Refresh and review.")
+    if not check_password(f.get("current", ""), auth_record()):
+        fail("Current administrator password required.")
+    if not firewall_ok():
+        fail("Restore the managed firewall first.")
+
+
+def verify_receiver(d, n):
+    if not n.get("hostkey"):
+        fail("Pin the host key first.")
+    try:
+        status = monitor_command("web-test-node", n["ip"], timeout=40)
+    except (OSError, sp.SubprocessError, DiagnosticError):
+        status = "unverified"
+    if status not in ("legacy", "live"):
+        status = "unverified"
+    if n.get("receiver") != status:
+        n["receiver"] = status
+        save_config(d)
+    if status == "unverified":
+        return "Host key pinned. Restricted SSH or receiver verification failed. Shutdown unavailable."
+    capability = (
+        "verified"
+        if status == "live"
+        else "unavailable — legacy receiver. Use the original rollback script, then re-enroll."
+    )
+    return (
+        "Host key pinned\nSSH authentication verified\nReceiver verified\nShutdown capability "
+        + capability
+        + "\nUnauthorized commands blocked\nInteractive shell blocked\nTechnical details\ncheck: PVEUPS_CHECK_SAFE\ncapabilities-v1: "
+        + status
+        + "\nUnknown command and shell: PVEUPS_REJECTED (126)"
+    )
+
+
+def manual_shutdown(d, f):
+    a = addr(f.get("ip", ""))
+    n = find(d["nodes"], a)
+    authorize(d, f, a)
+    if not n.get("hostkey") or n.get("receiver") != "live":
+        fail("Verify a live receiver first.")
+    # Consume this page revision before invoking the monitor to prevent POST replay.
+    d["revision"] = secrets.token_hex(16)
+    write_config(d)
+    try:
+        result = monitor_command("manual-internal", a, timeout=25)
+    except (ValueError, OSError, sp.SubprocessError):
+        result = "DELIVERY UNCONFIRMED — inspect host before any further attempt."
+    return testing_save(
+        [
+            {
+                "scenario": "Actual shutdown",
+                "status": result,
+                "events": [
+                    "Target " + a,
+                    "Confirm power state independently using the physical console or BMC.",
+                ],
+            }
+        ]
+    )
+
+
+def ups_from_form(d, f):
+    a = addr(f["ip"])
+    v = f["version"]
+    old = next((x for x in d["ups"] if x["ip"] == a and x["version"] == v), {})
+    u = dict(ip=a, name=label(f["name"]), version=v, port=core().number(f.get("port", "161"), 1, 65535))
+    for k in ("brand", "location"):
+        u[k] = ups_metadata(f.get(k, old.get(k, "")))
+
+    def secret(k, m=1):
+        return credential(f.get(k) or old.get(k, ""), m)
+
+    if v == "3":
+        u.update(level=f.get("level", "authPriv"), user=secret("user"))
+        if u["level"] != "noAuthNoPriv":
+            u.update(auth=f["auth"], authpass=secret("authpass", 8))
+        if u["level"] == "authPriv":
+            u.update(privacy=f["privacy"], privpass=secret("privpass", 8))
+    elif v == "2c":
+        u["community"] = secret("community")
+    else:
+        fail("Unsupported SNMP version.")
+    return u
+
+
+def local_probe(d, u):
+    proposal = dict(d, ups=replace(d["ups"], u))
+    validate_draft(proposal)
+    if not firewall_ok():
+        fail("Firewall must be active before testing.")
+    a = addr(u["ip"])
+    port = str(u["port"])
+    added = False
+    cmd(["nft", "list", "set", "inet", "pveups_guard", "probe_ups"])
+    try:
+        cmd(
+            [
+                "nft",
+                "add",
+                "element",
+                "inet",
+                "pveups_guard",
+                "probe_ups",
+                "{",
+                a,
+                ".",
+                port,
+                "timeout",
+                "90s",
+                "}",
+            ]
+        )
+        added = True
+        p = sp.run(
+            [
+                "runuser",
+                "-u",
+                "pveups-monitor",
+                "--",
+                "/usr/bin/python3",
+                "-I",
+                "/usr/local/libexec/pveups.py",
+                "web-probe-ups",
+            ],
+            input=json.dumps(u),
+            text=True,
+            capture_output=True,
+            timeout=75,
+        )
+        if p.returncode:
+            fail(
+                "SNMP connection test failed. Check credentials, algorithms and UPS network. No settings saved."
+            )
+        return p.stdout.strip()
+    finally:
+        if added:
+            sp.run(
+                [
+                    "nft",
+                    "delete",
+                    "element",
+                    "inet",
+                    "pveups_guard",
+                    "probe_ups",
+                    "{",
+                    a,
+                    ".",
+                    port,
+                    "}",
+                ],
+                stdout=sp.DEVNULL,
+                stderr=sp.DEVNULL,
+                timeout=10,
+            )
+
+
+def local_telemetry(d):
+    try:
+        t = json.loads(monitor_command("web-telemetry", timeout=10))
+    except (sp.SubprocessError, OSError, ValueError):
+        t = {}
+    return {
+        "ups": sanitized(d)["ups"],
+        "telemetry": t,
+        "monitor": active("pveups.service"),
+        "protection": d.get("protection", False),
+        "firewall": firewall_ok(),
+        "poll": d["poll"],
+    }
+
+
+def local_control(csrf, action, inside, title, style="", inline=False, disabled=False):
+    out = form(csrf, action, inside, title, style, inline)
+    return out.replace("<button", '<button disabled aria-disabled="true"', 1) if disabled else out
+
+
+def testing_history():
+    path = Path("/var/lib/pveups-testing.json")
+    if not path.exists():
+        return []
+    st = path.lstat()
+    if path.is_symlink() or st.st_uid != 0 or st.st_mode & 0o077 or st.st_size > 262144:
+        fail("Unsafe test history file; inspect from VM console.")
+    data = json.loads(path.read_text())
+    if not isinstance(data, list):
+        fail("Invalid test history.")
+    return data[-20:]
+
+
+def testing_save(report):
+    history = testing_history()
+    report = {"at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()), "tests": report}
+    history = (history + [report])[-20:]
+    while len(history) > 1 and len(json.dumps(history).encode()) > 250000:
+        history.pop(0)
+    path = Path("/var/lib/pveups-testing.json")
+    fd, tmp = tempfile.mkstemp(prefix=".pveups-testing-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(history, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return "\n".join(
+        [report["at"]]
+        + [x["scenario"] + " — " + x["status"] + "\n" + "\n".join(x["events"]) for x in report["tests"]]
+    )
+
+
+def testing_action(c, d, f):
+    scenario = f.get("scenario", "")
+    allowed = (
+        "normal",
+        "outage",
+        "battery",
+        "runtime",
+        "emergency",
+        "short",
+        "recovery",
+        "loss",
+        "offline",
+        "wrong_ack",
+        "invalid",
+        "duplicate",
+        "ups_only",
+    )
+    if scenario == "all":
+        reports = [c.simulation_report(d, k) for k in allowed]
+    elif scenario == "custom":
+        charge = c.number(f.get("charge", ""), 0, 100)
+        runtime = c.number(f.get("runtime", ""), 0, 10080)
+        reports = [c.simulation_report(d, scenario, charge, runtime)]
+    elif scenario in allowed:
+        reports = [c.simulation_report(d, scenario)]
+    else:
+        fail("Unknown testing scenario.")
+    return testing_save(reports)
+
+
+def confirmation(s, phrase, message):
+    return (
+        hidden("revision", s.get("revision", ""))
+        + field("phrase", "Type " + phrase + " to confirm")
+        + field("current", "Current administrator password", "", "password")
+        + check("confirm", message).replace('type="checkbox"', 'type="checkbox" required')
+    )
+
+
+def testing_panel(csrf, s):
+    scenarios = [
+        ("normal", "Normal utility power"),
+        ("outage", "Battery power above threshold"),
+        ("battery", "Critical charge"),
+        ("runtime", "Critical runtime"),
+        ("emergency", "UPS low-battery alarm"),
+        ("short", "Short outage"),
+        ("recovery", "Power restored"),
+        ("loss", "Communication loss"),
+        ("offline", "Unreachable node"),
+        ("wrong_ack", "Invalid acknowledgment"),
+        ("invalid", "Invalid UPS reading"),
+        ("duplicate", "Duplicate incident prevention"),
+        ("ups_only", "UPS-only mode"),
+        ("custom", "Custom readings"),
+    ]
+    policy = s.get("policy", {})
+
+    def metric(label, key, unit=""):
+        v = policy.get(key)
+        return (
+            '<div class="tile"><small>'
+            + esc(label)
+            + '</small><div class="metric">'
+            + (esc(str(v)) + unit if v is not None else "—")
+            + "</div></div>"
+        )
+
+    def step(n, title, description):
+        return (
+            '<div class="test-step"><span class="test-step-num" aria-hidden="true">'
+            + str(n)
+            + "</span><div><h2>"
+            + esc(title)
+            + "</h2><p>"
+            + esc(description)
+            + "</p></div></div>"
+        )
+
+    p = '<div data-page="testing" id="testing"><div class="test-title"><div><h1>Test &amp; Simulation Center</h1><p>Virtual simulations stay inside the controller. Actual shutdown powers off the selected host.</p></div></div>'
+    p += (
+        '<div class="test-policy">'
+        + metric("Critical charge", "charge", "%")
+        + metric("Runtime threshold", "runtime", " min")
+        + metric("Confirmation samples", "confirm")
+        + '<div class="tile"><small>Mode</small><div class="metric test-mode">ANY UPS</div></div></div>'
+    )
+    p += (
+        '<div class="test-layout"><div class="test-workflow"><section class="test-card" id="test-virtual">'
+        + step(
+            1,
+            "Virtual simulation",
+            "Uses the saved shutdown policy and actual incident engine. All readings and nodes are synthetic; no physical SSH or SNMP requests.",
+        )
+    )
+    p += (
+        '<form id="test-virtual-form" method="post" action="/action">'
+        + hidden("csrf", csrf)
+        + hidden("action", "testing_run")
+        + '<div class="test-fields">'
+        + select("scenario", "Scenario", scenarios, "battery")
+        + field("charge", "Custom battery %", "25", "number")
+        + field("runtime", "Custom runtime (min)", "8", "number")
+        + '</div></form><p class="muted small">Custom values apply only when Custom readings is selected.</p><div class="test-actions"><button type="submit" form="test-virtual-form">Run simulation</button>'
+        + form(csrf, "testing_run", hidden("scenario", "all"), "Run all safe tests", "secondary", True)
+        + "</div></section>"
+    )
+    p += '<section class="test-card"><h2>Connection tests</h2>' + local_control(
+        csrf, "test_ups_all", "", "Test all UPS", "secondary", True, not s["ups"]
+    )
+    for n in s["nodes"]:
+        p += local_control(
+            csrf,
+            "test_node",
+            hidden("ip", n["ip"]),
+            "Verify " + n["name"] + " · " + n["ip"],
+            "secondary",
+            True,
+            not n["pinned"],
+        )
+    p += '</section></div><section class="test-card" id="actual-shutdown"><h2>Actual shutdown</h2><p class="critical">This requests immediate graceful poweroff of one real host and its guests. Schedule downtime first.</p>'
+    nodes = [
+        (n["ip"], n["name"] + " · " + n["ip"])
+        for n in s["nodes"]
+        if n["pinned"] and n.get("receiver") == "live"
+    ]
+    if nodes:
+        fields = select("ip", "Target Proxmox node", nodes, nodes[0][0]) + confirmation(
+            s, "the selected IPv4 address", "I authorize real shutdown of this host."
+        )
+        p += local_control(
+            csrf,
+            "manual_shutdown",
+            fields,
+            "Shut down selected node",
+            "danger",
+            False,
+            not s["firewall"],
+        )
+    else:
+        p += "<p>Enroll a node, pin its key and verify a live receiver first.</p>"
+    p += '<p>Check the host console or BMC independently. If delivery is uncertain, inspect it before requesting again.</p><pre id="test-journal-command">journalctl -t pveups -f -n 0</pre><button type="button" class="secondary" id="test-copy-journal">Copy command</button><span id="test-copy-note"></span></section></div>'
+    p += (
+        '<section class="test-card test-history"><div><h2>Test history</h2><p>Separate from real UPS incidents. Last 20 reports retained locally.</p></div>'
+        + form(csrf, "testing_history", "", "View test history", "secondary", True)
+        + "</section></div>"
+    )
+    return p
+
+
+def perform(action, f):
+    # Only this closed dispatch is callable by the separate web account.
+    c = core()
+    d = draft()
+    if action == "status":
+        out = sanitized(d)
+        st = settings()
+        out.update(
+            monitor=active("pveups.service"),
+            firewall=firewall_ok(),
+            settings={k: st[k] for k in ("bind", "clients", "interface", "ssh_enabled")},
+        )
+        try:
+            out["incident"] = monitor_command("incident-status-internal", timeout=10)
+        except (sp.SubprocessError, OSError, DiagnosticError):
+            out["incident"] = "Unavailable"
+        try:
+            out["telemetry"] = json.loads(monitor_command("web-telemetry", timeout=10))
+        except (sp.SubprocessError, OSError, ValueError):
+            out["telemetry"] = {}
+        return out
+    if action in ("save_management", "save_ssh"):
+        return fresh_save_network(action, d, f)
+    if action == "manual_shutdown":
+        try:
+            return manual_shutdown(d, f)
+        except (OSError, sp.SubprocessError):
+            fail("Delivery unconfirmed. Check the physical console and history before another request.")
+    if action == "enable_protection":
+        authorize(d, f, "ENABLE")
+        validate_draft(d)
+        issues = missing(dict(sanitized(d), firewall=True))
+        if issues:
+            fail(" ".join(issues)[:330])
+        statuses = json.loads(monitor_command("verify-all", timeout=45))
+        if statuses != ["live"] * len(d["nodes"]):
+            fail("Receiver verification failed. Recheck nodes in Testing.")
+        d.update(protection=True, authorization=secrets.token_hex(16))
+        save_config(d, arming=True)
+        if not active("pveups.service"):
+            save_config(d)
+            fail("Monitor startup failed. Check the service journal.")
+        return "Automatic graceful shutdown enabled."
+    if action == "disable_protection":
+        save_config(d)
+        return "Automatic protection disabled. Monitoring preference preserved."
+    if action == "testing_run":
+        return testing_action(c, d, f)
+    if action == "testing_history":
+        return (
+            "\n\n".join(
+                x["at"]
+                + "\n"
+                + "\n".join(
+                    y["scenario"] + " — " + y["status"] + "\n" + "\n".join(y["events"])
+                    for y in x["tests"]
+                )
+                for x in testing_history()
+            )[-18000:]
+            or "No test history yet."
+        )
+    if action == "telemetry":
+        return local_telemetry(d)
+    if action == "test_ups_all":
+        try:
+            result = local_all_ups(d)
+        except DiagnosticError as exc:
+            return testing_save([dict(scenario="UPS connections", status="FAILED", events=[str(exc)])])
+        return testing_save([dict(scenario="UPS connections", status="PASS", events=[result])])
+    if action in ("start_ups", "stop"):
+        d["monitor_enabled"] = action == "start_ups"
+        save_config(d)
+        return (
+            "Monitoring enabled. Protection remains off."
+            if d["monitor_enabled"]
+            else "Monitoring and protection disabled."
+        )
+    if action == "save_ups":
+        u = ups_from_form(d, f)
+        if f.get("probe") == "yes":
+            return local_probe(d, u)
+        d["ups"] = replace(d["ups"], u)
+        save_config(d)
+        return "UPS saved. Monitoring preference preserved. Automatic protection is off."
+    if action == "remove_ups":
+        a = addr(f["ip"])
+        find(d["ups"], a)
+        if f.get("confirm") != "yes":
+            fail("Confirm removal.")
+        d["ups"] = [u for u in d["ups"] if u["ip"] != a]
+        save_config(d)
+        return "UPS removed."
+    if action == "save_node":
+        a = addr(f["ip"])
+        old = next((n for n in d["nodes"] if n["ip"] == a), {})
+        n = {
+            "ip": a,
+            "name": label(f["name"]),
+            "local": f.get("local") == "yes",
+            "hostkey": old.get("hostkey", ""),
+        }
+        d["nodes"] = replace(d["nodes"], n)
+        if old.get("receiver"):
+            n["receiver"] = old["receiver"]
+        save_config(d)
+        if not old or not n.get("hostkey"):
+            try:
+                return {"script": enroll(n), "ip": a}
+            except (RuntimeError, ValueError, OSError, sp.SubprocessError):
+                return {"enrollment_error": True, "ip": a}
+        return "Node saved. Existing enrollment retained."
+    if action == "rollback_script":
+        n = find(d["nodes"], addr(f["ip"]))
+        if not c.keypath(n["ip"]).is_file():
+            fail(
+                "No controller enrollment key exists. Use the original saved script if this node was enrolled previously."
+            )
+        if d.get("protection"):
+            fail("Disable protection before disconnecting a node.")
+        return {"script": enroll(n), "ip": n["ip"], "rollback_only": True}
+    if action == "enroll":
+        n = find(d["nodes"], addr(f["ip"]))
+        payload = enroll(n)
+        return {"script": payload, "ip": n["ip"]}
+    if action == "pin":
+        n = find(d["nodes"], addr(f["ip"]))
+        k = c.keyline(f["hostkey"])
+        if n.get("hostkey") and n["hostkey"] != k and f.get("confirm") != "yes":
+            fail(
+                "Host key changed. Verify it on the trusted console and explicitly confirm replacement."
+            )
+        if not c.keypath(n["ip"]).is_file():
+            fail("Generate enrollment first.")
+        n["hostkey"] = k
+        n.pop("receiver", None)
+        save_config(d)
+        report = verify_receiver(d, n)
+        testing_save(
+            [dict(scenario="Verify " + n["ip"], status=n.get("receiver", "unverified"), events=[report])]
+        )
+        return report
+    if action == "remove_node":
+        a = addr(f["ip"])
+        find(d["nodes"], a)
+        if f.get("confirm") != "yes":
+            fail("Revoke the host enrollment first and confirm.")
+        d["nodes"] = [n for n in d["nodes"] if n["ip"] != a]
+        save_config(d)
+        # Never silently delete the key: retain it for controlled recovery/revocation.
+        return (
+            "Node removed from configuration. Its private key remains protected on the VM for recovery."
+        )
+    if action == "policy":
+        d.update(validate_policy(f))
+        save_config(d)
+        return "Policy saved. Review and enable protection when ready."
+    if action == "test_ups":
+        a = addr(f["ip"])
+        find(d["ups"], a)
+        return monitor_command("web-test-ups", a, timeout=75)
+    if action == "test_node":
+        a = addr(f["ip"])
+        n = find(d["nodes"], a)
+        report = verify_receiver(d, n)
+        testing_save(
+            [dict(scenario="Verify " + n["ip"], status=n.get("receiver", "unverified"), events=[report])]
+        )
+        return report
+    if action == "logs":
+        return cmd(
+            ["journalctl", "-u", "pveups.service", "-n", "80", "--no-pager", "-o", "short-iso"],
+            timeout=10,
+        )[-18000:]
+    if action == "backup":
+        return backup()
+    if action == "backups":
+        b, files = backup_files()
+        return "\n".join(str(x) for x in files) or "No backups yet."
+    if action == "password":
+        if not check_password(f.get("current", ""), auth_record()):
+            fail("Current password is incorrect.")
+        if f.get("new") != f.get("repeat"):
+            fail("New passwords do not match.")
+        set_password(f["new"])
+        return "Password updated. Sign in again."
+    fail("Unknown action.")
+
+
+def broker():
+    c = core()
+    c.root()
+    c.vm_only()
+    with socket.socket(fileno=os.dup(0)) as conn:
+        # Keep child output and stdin separate from the JSON protocol socket.
+        os.dup2(2, 1)
+        with open(os.devnull, "rb") as null:
+            os.dup2(null.fileno(), 0)
+        conn.settimeout(15)
+        _, uid, _ = struct.unpack(
+            "3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        )
+        if uid != pwd.getpwnam(WEB).pw_uid:
+            return
+        try:
+            with conn.makefile("rb") as reader:
+                data = reader.readline(LIMIT + 1)
+            if len(data) > LIMIT or not data.endswith(b"\n"):
+                fail("Invalid request.")
+            req = json.loads(data)
+            if (
+                set(req) != {"action", "fields"}
+                or not isinstance(req["action"], str)
+                or not isinstance(req["fields"], dict)
+            ):
+                fail("Invalid request.")
+            if any(
+                not isinstance(k, str) or not isinstance(v, str) or len(v) > 4096
+                for k, v in req["fields"].items()
+            ):
+                fail("Invalid field.")
+            with open("/run/pveups-web-broker.lock", "a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    fail("Another operation is running; retry when it finishes.")
+                result = perform(req["action"], req["fields"])
+            reply = {"ok": True, "result": result}
+        except DiagnosticError as e:
+            reply = {"ok": False, "error": str(e)}
+        except ValueError as e:
+            # JSON parse errors may quote user data. Return only explicit validation messages.
+            reply = {
+                "ok": False,
+                "error": str(e) if type(e) is ValueError and len(str(e)) < 350 else "Invalid request.",
+            }
+        except (KeyError, TypeError):
+            reply = {"ok": False, "error": "Missing or invalid field."}
+        except (RuntimeError, sp.SubprocessError, OSError):
+            # Do not relay command output or exception arguments containing credentials.
+            reply = {
+                "ok": False,
+                "error": "Operation failed. Verify connectivity, prerequisites and console service status.",
+            }
+        conn.sendall(json.dumps(reply).encode() + b"\n")
+
+
+def local_probe_rpc(fields):
+    # A telemetry poll from another tab may briefly own the broker lock.
+    # Retry only the explicit pre-dispatch busy response, never an ambiguous failure.
+    for i in range(5):
+        try:
+            return rpc("save_ups", dict(fields, probe="yes"))
+        except ValueError as e:
+            if str(e) != "Another operation is running; retry when it finishes." or i == 4:
+                raise
+            time.sleep(0.4)
+
+
+def ui_rpc(action, fields):
+    # Retry only an explicit pre-dispatch broker-lock rejection, never a
+    # timeout, transport failure, or result that may follow a mutation.
+    for i in range(5):
+        try:
+            return rpc(action, fields)
+        except ValueError as e:
+            if str(e) != "Another operation is running; retry when it finishes." or i == 4:
+                raise
+            time.sleep(0.25)
+
+
+def rpc(action, fields=None):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(380)
+        s.connect(SOCKET)
+        data = json.dumps({"action": action, "fields": fields or {}}).encode() + b"\n"
+        if len(data) > LIMIT:
+            fail("Request too large.")
+        s.sendall(data)
+        with s.makefile("rb") as f:
+            raw = f.readline(262145)
+    try:
+        if not raw.endswith(b"\n") or len(raw) > 262144:
+            raise ValueError()
+        reply = json.loads(raw)
+        if not isinstance(reply, dict) or type(reply.get("ok")) is not bool:
+            raise ValueError()
+        if reply["ok"] and "result" not in reply:
+            raise ValueError()
+        if not reply["ok"] and not isinstance(reply.get("error"), str):
+            raise ValueError()
+    except (ValueError, UnicodeError):
+        fail(
+            "Invalid response from local maintenance service. Refresh status before retrying; inspect broker journal from VM console."
+        )
+    if not reply["ok"]:
+        fail(reply["error"])
+    return reply["result"]
+
+
+SOCKET_UNIT = """[Unit]
+Description=PVEUPS local web maintenance socket
+[Socket]
+ListenStream=/run/pveups-web-broker.sock
+SocketMode=0660
+SocketUser=root
+SocketGroup=pveups-web
+Accept=yes
+MaxConnections=8
+RemoveOnStop=yes
+[Install]
+WantedBy=sockets.target
+"""
+BROKER_UNIT = """[Unit]
+Description=PVEUPS restricted local maintenance
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/pveups-web.py broker
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+UMask=0077
+RuntimeMaxSec=390
+PrivateTmp=yes
+ProtectHome=yes
+"""
+WEB_UNIT = """[Unit]
+Description=PVEUPS HTTPS management
+StartLimitIntervalSec=60
+StartLimitBurst=5
+BindsTo=pveups-firewall.service
+Requires=pveups-web-broker.socket
+After=network-online.target pveups-firewall.service pveups-web-broker.socket
+Wants=network-online.target
+[Service]
+Type=simple
+User=pveups-web
+Group=pveups-web
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/pveups-web.py serve
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def select_management():
+    choices = []
+    for nic in json.loads(cmd(["ip", "-j", "-4", "addr", "show", "up"])):
+        for a in nic.get("addr_info", []):
+            if a.get("scope") == "global":
+                choices.append((nic["ifname"], a["local"], a["prefixlen"]))
+    if not choices:
+        fail("No active management IPv4 address. Configure the VM network first.")
+    print("\n===== WEB MANAGEMENT NETWORK =====")
+    for i, (nic, a, prefix) in enumerate(choices, 1):
+        print(f"  {i}. {nic}: {a}/{prefix}")
+    default = "1" if len(choices) == 1 else ""
+    while True:
+        v = (
+            input("Select MANAGEMENT interface" + (" [1]" if default else "") + ": ")
+            .replace("\x1b[200~", "")
+            .replace("\x1b[201~", "")
+            .strip()
+            or default
+        )
+        if v.isdigit() and 1 <= int(v) <= len(choices):
+            break
+        print("Select a listed interface.")
+    nic, a, prefix = choices[int(v) - 1]
+    network = str(ipaddress.IPv4Network(f"{a}/{prefix}", strict=False))
+    if network == "0.0.0.0/0":
+        network = a + "/32"
+    while True:
+        v = input(f"Authorized browser IPv4 or CIDR [{network}]: ").strip() or network
+        try:
+            allowed = normalize_clients(v)
+            break
+        except ValueError as exc:
+            print("Invalid browser network: " + str(exc))
+    print("HTTPS 8443 and SSH 22 will be allowed from: " + allowed)
+    print("SSH can be disabled later in Settings > Network.")
+    return {"interface": nic, "bind": a, "clients": allowed, "ssh_enabled": True}
+
+
+def install(source):
+    c = core()
+    c.root()
+    c.vm_only()
+    c.administrator()
+    if WCFG.exists() or WCFG.is_symlink():
+        fail("Web configuration already exists. Fresh install only; inspect existing deployment.")
+    for p in [
+        LIB / "pveups-web.py",
+        Path("/etc/systemd/system/pveups-web.service"),
+        Path("/etc/systemd/system/pveups-web-broker.socket"),
+        Path("/etc/systemd/system/pveups-web-broker@.service"),
+    ]:
+        if p.exists() or p.is_symlink():
+            fail("Existing unmanaged web files.")
+    try:
+        pwd.getpwnam(WEB)
+        fail("Existing unmanaged web account.")
+    except KeyError:
+        pass
+    s = select_management()
+    if len(sys.argv) > 2 and sys.argv[2]:
+        client, _, server, port = sys.argv[2].split()
+        if (
+            server != s["bind"]
+            or port != "22"
+            or not any(
+                ipaddress.IPv4Address(client) in ipaddress.IPv4Network(n)
+                for n in s["clients"].split(",")
+            )
+        ):
+            fail("Current SSH session would be excluded. Retry from the VM console.")
+    cmd(["systemctl", "enable", "--now", "ssh.service"])
+    print("\n===== PREPARING HTTPS MANAGEMENT =====")
+    cmd(
+        [
+            "useradd",
+            "--system",
+            "--user-group",
+            "--no-create-home",
+            "--home-dir",
+            "/nonexistent",
+            "--shell",
+            "/usr/sbin/nologin",
+            WEB,
+        ]
+    )
+    c.mkdir_mode(WCFG, 0o750)
+    gid = grp.getgrnam(WEB).gr_gid
+    os.chown(WCFG, 0, gid)
+    c.put(WCFG / "settings.json", json.dumps(s) + "\n", 0o640, gid)
+    with tempfile.TemporaryDirectory() as tmp:
+        key = Path(tmp) / "key.pem"
+        cert = Path(tmp) / "cert.pem"
+        cmd(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:3072",
+                "-sha256",
+                "-nodes",
+                "-days",
+                "365",
+                "-subj",
+                "/CN=PVEUPS",
+                "-addext",
+                "subjectAltName=IP:" + s["bind"],
+                "-keyout",
+                str(key),
+                "-out",
+                str(cert),
+            ]
+        )
+        c.put(WCFG / "tls.key", key.read_text(), 0o640, gid)
+        c.put(WCFG / "tls.crt", cert.read_text(), 0o640, gid)
+    password = secrets.token_urlsafe(24)
+    set_password(password)
+    c.put(LIB / "pveups-web.py", Path(source).read_text(), 0o755)
+    for name, content in [
+        ("pveups-web.service", WEB_UNIT),
+        ("pveups-web-broker.socket", SOCKET_UNIT),
+        ("pveups-web-broker@.service", BROKER_UNIT),
+    ]:
+        c.put(Path("/etc/systemd/system") / name, content)
+    write_config(default_config())
+    cmd(["systemctl", "daemon-reload"])
+    print("Applying dedicated VM firewall; normal internet access will be blocked.")
+    cmd(["systemctl", "enable", "--now", "pveups-firewall.service"])
+    cmd(["systemctl", "enable", "--now", "pveups-web-broker.socket", "pveups-web.service"])
+    time.sleep(2)
+    if (
+        not firewall_ok()
+        or not all(active(x) for x in ["ssh.service", "pveups-web.service", "pveups-web-broker.socket"])
+        or s["bind"] + ":8443" not in cmd(["ss", "-H", "-lnt"]).split()
+    ):
+        fail("Service or firewall verification failed. Inspect the VM console.")
+    print("\n===== PVEUPS WEB MANAGEMENT READY =====")
+    print(f"URL: https://{s['bind']}:{PORT}")
+    print("Username: admin")
+    print("Initial password: " + password)
+    print(
+        "TLS "
+        + cmd(["openssl", "x509", "-in", str(WCFG / "tls.crt"), "-noout", "-fingerprint", "-sha256"])
+    )
+    print("Verify the certificate fingerprint before entering credentials. Self-signed certificate.")
+    print("Save the password securely. Monitoring begins with the first UPS. Protection is off.")
+
+
+def reset_password():
+    c = core()
+    c.root()
+    c.vm_only()
+    c.administrator()
+    if not (WCFG / "auth.json").is_file():
+        fail("Web management is not installed.")
+    password = secrets.token_urlsafe(24)
+    set_password(password)
+    cmd(["systemctl", "restart", "pveups-web.service"])
+    print("Username: admin\nNew password: " + password)
+
+
+CSS = r"""
+:root{color-scheme:dark;--bg:#0e1624;--panel:#172436;--fg:#e5edf6;--mut:#91a5bb;--line:#304158;--accent:#58c5ad;--soft:#173d37;--hover:#203147;--warning:#e6bd6b;--danger:#f29ba1;--blue:#8ebcff;--field:#111d2e;--primary:#187d72;font:14px/1.42 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+
+:root[data-theme=light]{color-scheme:light;--bg:#eef2f6;--panel:#fff;--fg:#24354a;--mut:#5d6e82;--line:#d6dfe9;--accent:#187d72;--soft:#e6f3ef;--hover:#f4f7fa;--warning:#855814;--danger:#a52234;--blue:#235fa5;--field:#fff;--primary:#187d72}
+
+*{box-sizing:border-box}
+body{margin:0}
+header{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:12px;padding:9px 18px;background:var(--panel);border-bottom:1px solid var(--line);flex-wrap:wrap}
+header strong{font-size:17px;white-space:nowrap;color:var(--fg)}
+header small{font-weight:400}
+nav{display:flex;gap:3px;flex:1;overflow-x:auto}
+nav a,.subnav a{white-space:nowrap;color:var(--mut);padding:7px 10px;border-radius:5px;text-decoration:none}
+nav a[aria-current=page],.subnav a[aria-current=page]{background:var(--soft);color:var(--accent);font-weight:650}
+a{color:var(--blue);text-decoration:none}
+a:hover{text-decoration:underline}
+main{max-width:1360px;margin:auto;padding:16px 20px 26px}
+footer{border-top:1px solid var(--line);padding:9px 20px;color:var(--mut);font-size:11px;display:flex;justify-content:space-between;gap:8px}
+section{scroll-margin-top:66px;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:13px;margin:0 0 10px}
+h1,h2,h3{margin:0 0 8px;font-weight:680}
+h1{font-size:21px}
+h2{font-size:15px}
+h3{font-size:13px}
+p{margin:5px 0;line-height:1.45}
+.muted,small{color:var(--mut)}
+small,.small{font-size:11px}
+.good{color:var(--accent)}
+.warn{color:var(--warning)}
+.error,.critical{color:var(--danger)}
+section.error{border-color:var(--danger)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}
+.summary-grid{grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:10px}
+.tile{padding:10px 13px;background:var(--panel);border:1px solid var(--line);border-radius:7px;min-width:0}
+.metric{font-size:21px;font-weight:660;margin:3px 0}
+.row,.actions,.toolbar,.panelhead{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.toolbar,.panelhead{justify-content:space-between}
+.toolbar{margin-bottom:12px}
+.toolbar h1,.panelhead h2{margin:0}
+.panelhead{margin-bottom:8px}
+.actions{margin:0}
+.right{margin-left:auto;display:flex;gap:8px;align-items:center}
+.badge{color:var(--warning);background:var(--hover);border:1px solid var(--line);border-radius:5px;font-size:11px;padding:3px 7px;white-space:nowrap}
+.state{font-size:12px;font-weight:650;white-space:nowrap}
+.state:before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:currentColor;margin-right:5px}
+.legend{display:flex;gap:14px;flex-wrap:wrap;font-size:11px;margin:9px 0;color:var(--mut)}
+.legend .state{font-size:11px}
+.ups-grid{grid-template-columns:repeat(auto-fill,minmax(min(350px,100%),1fr));align-items:start}
+.ups-card{border-left:3px solid var(--mut)}
+.ups-card.good{border-left-color:var(--accent)}
+.ups-card.warn{border-left-color:var(--warning)}
+.ups-card.critical{border-left-color:var(--danger)}
+.ups-card h3,.ups-card .metric,.ups-card .read-value{color:var(--fg)}
+.ups-card .panelhead{align-items:flex-start}
+.battery-line{display:flex;align-items:baseline;justify-content:space-between;margin-top:10px}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;border-block:1px solid var(--line);padding:9px 0;margin:8px 0}
+.stats strong{font-size:16px;color:var(--fg);display:block}
+.ups-card progress{width:100%;height:8px;display:block;accent-color:var(--accent)}
+progress::-webkit-progress-bar{background:var(--line);border-radius:8px}
+progress::-webkit-progress-value{background:var(--accent);border-radius:8px}
+progress::-moz-progress-bar{background:var(--accent);border-radius:8px}
+.subnav{display:flex;gap:5px;overflow:auto;border-bottom:1px solid var(--line);margin:0 0 12px;padding-bottom:5px}
+.tablewrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;text-align:left;font-size:13px}
+th{color:var(--mut);font-size:11px;background:var(--hover);font-weight:600}
+td,th{padding:8px;border-bottom:1px solid var(--line);white-space:nowrap}
+td:last-child,th:last-child{text-align:right}
+tr:last-child td{border-bottom:0}
+.empty{padding:18px;text-align:center;color:var(--mut)}
+label{display:block;margin:5px 0;color:var(--mut);font-size:12px}
+input,select,textarea{display:block;width:100%;padding:7px 9px;background:var(--field);color:var(--fg);border:1px solid var(--line);border-radius:5px;margin:4px 0;font:inherit}
+input[type=checkbox]{width:auto;display:inline;vertical-align:middle;margin-right:5px}
+input[type=hidden]{display:none}
+button{background:var(--primary);color:#fff;border:1px solid transparent;border-radius:5px;padding:6px 10px;font:600 12px system-ui,sans-serif;cursor:pointer}
+button.secondary,.theme-toggle,.dialog-close{background:var(--panel);border-color:var(--line);color:var(--fg)}
+button.danger{background:var(--panel);color:var(--danger);border-color:var(--danger)}
+button:disabled{opacity:.45;cursor:not-allowed}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+form.inline{display:inline-block;margin:2px 3px 2px 0}
+form:not(.inline)>button{margin-top:5px}
+details{border-top:1px solid var(--line);padding:8px 0}
+summary{cursor:pointer;color:var(--fg);font-weight:600}
+pre,textarea.script{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--field);padding:10px;border:1px solid var(--line);border-radius:5px;max-height:380px;overflow:auto;color:var(--fg);font-size:12px;margin:7px 0}
+textarea.script{height:300px;font:12px monospace;white-space:pre}
+code{color:var(--blue)}
+.login{max-width:390px;margin:9vh auto}
+.login button{width:100%}
+.settingsrow{display:flex;justify-content:space-between;align-items:center;gap:10px;border-bottom:1px solid var(--line);padding:8px 0}
+.settingsrow:last-child{border:0}
+dialog{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:9px;padding:16px;width:min(620px,calc(100% - 28px));max-height:90vh;overflow:auto;box-shadow:0 16px 50px #0005}
+dialog::backdrop{background:#0b12209c}
+dialog .grid{grid-template-columns:repeat(auto-fit,minmax(190px,1fr))}
+.dialog-fallback{margin-top:8px}
+.js-ready .dialog-fallback:not([open]){display:none}
+.js-ready .dialog-fallback[open]{border:0;padding:0;margin:0}
+.js-ready .dialog-fallback[open]>summary{display:none}
+.result{margin-bottom:10px}
+.result pre{max-height:240px}
+.topology{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.topology .tile{flex:1;min-width:135px}
+.topology .arrow{color:var(--mut);font-size:22px}
+.nowrap{white-space:nowrap}
+[hidden]{display:none!important}
+@media(max-width:780px){header{padding:8px 12px;gap:6px}
+nav{order:3;flex-basis:100%}
+main{padding:12px}
+.summary-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+.right{gap:4px}
+.stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+.toolbar{align-items:flex-start}
+}
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto}
+}
+
+
+.settings-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-items:stretch}
+
+.settings-grid>div{display:flex;flex-direction:column;min-width:0}
+
+.settings-grid>div>section{flex:1;margin:0;min-width:0}
+
+.settings-grid .settingsrow{padding:7px 0;align-items:baseline}
+
+.settings-grid .settingsrow strong{text-align:right;overflow-wrap:anywhere;min-width:0}
+
+.settings-grid h2{margin-bottom:8px}
+
+.settings-grid .actions{margin-top:10px}
+
+.settings-grid .grid{grid-template-columns:minmax(0,1fr)}
+
+.settings-grid input[type=number]{max-width:150px}
+
+.settings-grid .muted{font-size:12px}
+
+.settings-grid .settingsrow span{min-width:0}
+
+.settings-grid .settings-caption{margin-bottom:8px}
+
+@media(max-width:760px){.settings-grid{grid-template-columns:minmax(0,1fr)}
+}
+
+
+.event-log{margin:0;max-height:440px;min-height:100px;overflow:auto;white-space:pre-wrap;font-size:12px;line-height:1.5}
+
+.event-controls{display:flex;gap:8px;align-items:end;flex-wrap:wrap;margin-bottom:8px}
+
+.event-controls label{margin:0;min-width:140px;flex:1}
+
+.event-controls select,.event-controls input{margin-bottom:0}
+
+.event-log-status{font-size:11px;color:var(--mut);margin:6px 0}
+
+[data-result-route]{margin-bottom:10px}
+
+
+#ups td:nth-child(2),#ups td:nth-child(3){max-width:230px;white-space:normal;overflow-wrap:anywhere}
+.ups-card .panelhead>div{min-width:0;overflow-wrap:anywhere}
+
+
+:root{--syntax-command:#8ebcff;--syntax-string:#9dd9a3;--syntax-number:#e6bd6b;--syntax-comment:#a2b0c0}
+
+:root[data-theme=light]{--syntax-command:#235fa5;--syntax-string:#246d39;--syntax-number:#88530e;--syntax-comment:#536577}
+
+#ui-dialog:has(.enrollment-code){width:min(850px,calc(100% - 28px))}
+
+.enrollment-step{margin-bottom:12px}
+.enrollment-step h3{margin-bottom:5px}
+.enrollment-code{height:230px;max-height:35vh;white-space:pre;overflow:auto;tab-size:4}
+
+.syntax-command{color:var(--syntax-command);font-weight:600}
+.syntax-string{color:var(--syntax-string)}
+.syntax-number{color:var(--syntax-number)}
+.syntax-comment{color:var(--syntax-comment)}
+
+.script-legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11px}
+#nodes td:last-child .actions{justify-content:flex-end}
+
+
+.script-copy-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:10px 0 8px}
+
+.script-copy-toolbar button[data-copy-enrollment]{background:#187d72;color:#fff;border-color:#187d72;font-weight:600}
+
+.script-copy-toolbar button[data-copy-rollback]{font-weight:600}
+
+
+/* Test center only: existing theme variables, no global navigation changes. */
+#testing .test-title{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:16px}
+
+#testing .test-title h1{font-size:25px;margin:0 0 4px}
+
+#testing .test-title p{margin:0;color:var(--mut)}
+
+#testing .test-policy{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:16px}
+
+#testing .test-policy .tile{padding:14px 16px;border-radius:10px;background:var(--panel)}
+
+#testing .test-policy .metric{font-size:24px;line-height:1.25;overflow-wrap:anywhere}
+
+#testing .test-policy .metric.test-mode{font-size:20px;color:var(--warning)}
+
+#testing .test-layout{display:grid;grid-template-columns:minmax(0,1.85fr) minmax(0,1fr);gap:14px;align-items:start}
+
+#testing .test-workflow{display:grid;gap:12px;min-width:0}
+
+#testing .test-card{padding:18px;border-radius:10px;margin:0;min-width:0}
+
+#testing .test-step{display:flex;align-items:flex-start;gap:12px;margin-bottom:12px}
+
+#testing .test-step h2{font-size:17px;margin:0 0 4px}
+
+#testing .test-step p{margin:0;color:var(--mut)}
+
+#testing .test-step-num{flex:0 0 30px;height:30px;border-radius:50%;display:grid;place-items:center;background:var(--soft);color:var(--accent);font-weight:750;font-size:15px}
+
+#testing .test-fields{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) minmax(0,1fr);gap:12px}
+
+#testing .test-fields label{min-width:0;margin:0}
+
+#testing .test-fields input,#testing .test-fields select{min-height:36px}
+
+#testing .test-fields input:disabled{opacity:.6;cursor:not-allowed}
+
+#testing .test-actions{display:flex;flex-wrap:wrap;gap:9px;align-items:center;margin-top:12px}
+
+#testing .test-actions form{margin:0}
+
+#testing .test-actions button,#testing .test-card form>button,#testing .test-history button{min-height:36px;padding:8px 13px;font-size:13px}
+
+#testing .test-actions form>button{margin:0}
+
+#testing .test-notice{padding:10px 12px;border:1px solid var(--line);border-left:3px solid var(--warning);border-radius:6px;margin:10px 0;background:var(--hover);color:var(--warning)}
+
+#testing .test-notice.good{border-left-color:var(--accent);color:var(--accent)}
+
+#testing .test-confirm label{display:flex;align-items:flex-start;gap:7px;margin:12px 0;color:var(--fg)}
+
+#testing .test-confirm input[type=checkbox]{flex:none;margin:3px 0 0}
+
+#testing .test-locked{background:var(--hover)}
+
+#testing .test-locked .test-step{margin:0}
+
+#testing .test-locked .test-step-num{background:var(--panel);color:var(--mut);border:1px solid var(--line)}
+
+#testing .test-guide h2{font-size:17px}
+
+#testing .test-guide h3{font-size:13px;margin-top:18px}
+
+#testing .test-guide pre{font-size:12px;line-height:1.55;margin:6px 0;max-height:none}
+
+#testing .test-guide .test-log-example{border-left:3px solid var(--mut)}
+
+#testing .test-guide .test-guide-note{border-top:1px solid var(--line);padding-top:12px;margin-top:16px}
+
+#testing .test-history{display:flex;justify-content:space-between;align-items:center;gap:14px;margin:14px 0 0;padding:15px 18px}
+
+#testing .test-history h2{font-size:16px;margin:0 0 3px}
+
+#testing .test-history p{margin:0;color:var(--mut)}
+
+#testing .test-history form{margin:0;flex-shrink:0}
+
+#testing .test-history form>button{margin:0}
+
+@media(max-width:950px){#testing .test-layout{grid-template-columns:minmax(0,1fr)}
+}
+
+@media(max-width:620px){#testing .test-policy{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+#testing .test-fields{grid-template-columns:minmax(0,1fr)}
+#testing .test-card{padding:13px}
+#testing .test-title{flex-wrap:wrap}
+#testing .test-title h1{font-size:21px}
+#testing .test-history{align-items:flex-start;flex-direction:column}
+#testing .test-policy .metric{font-size:21px}
+}
+
+
+[hidden]{display:none!important} .test-layout>*{min-width:0} .test-card pre{white-space:pre-wrap} .tile,section,form,label{overflow-wrap:anywhere;min-width:0} .test-card form.inline{margin:.4rem} input[type=checkbox]{width:auto}
+"""
+
+
+def esc(v):
+    return html.escape(str(v), quote=True)
+
+
+def hidden(k, v):
+    return '<input type="hidden" name="' + esc(k) + '" value="' + esc(v) + '">'
+
+
+def field(k, title, value="", kind="text", required=True, placeholder=""):
+    autocomplete = (
+        ' autocomplete="off"'
+        if k == "user"
+        else (
+            ' autocomplete="new-password"'
+            if k in ("authpass", "privpass", "community", "new", "repeat")
+            else (
+                ' autocomplete="current-password"'
+                if k in ("password", "current")
+                else ' autocomplete="username"' if k == "username" else ""
+            )
+        )
+    )
+    return (
+        "<label>"
+        + esc(title)
+        + '<input name="'
+        + esc(k)
+        + '" type="'
+        + esc(kind)
+        + '" value="'
+        + esc(value)
+        + '" placeholder="'
+        + esc(placeholder)
+        + '" '
+        + ("required" if required else "")
+        + autocomplete
+        + "></label>"
+    )
+
+
+def select(k, title, values, chosen):
+    return (
+        "<label>"
+        + esc(title)
+        + '<select name="'
+        + esc(k)
+        + '">'
+        + "".join(
+            '<option value="'
+            + esc(v)
+            + '" '
+            + ("selected" if v == chosen else "")
+            + ">"
+            + esc(t)
+            + "</option>"
+            for v, t in values
+        )
+        + "</select></label>"
+    )
+
+
+def check(k, title, value=False):
+    return (
+        '<label><input type="checkbox" name="'
+        + esc(k)
+        + '" value="yes" '
+        + ("checked" if value else "")
+        + "> "
+        + esc(title)
+        + "</label>"
+    )
+
+
+def form(csrf, action, inside, button, style="", inline=False):
+    return (
+        '<form method="post" action="/action" '
+        + ('class="inline"' if inline else "")
+        + ">"
+        + hidden("csrf", csrf)
+        + hidden("action", action)
+        + inside
+        + '<button class="'
+        + esc(style)
+        + '" type="submit">'
+        + esc(button)
+        + "</button></form>"
+    )
+
+
+def wrap(body, title="PVEUPS", csrf=None):
+    nav = ""
+    if csrf:
+        nav = (
+            '<nav aria-label="Primary navigation">'
+            + "".join(
+                '<a href="#' + k + '" data-nav="' + k + '">' + label + "</a>"
+                for k, label in [
+                    ("dashboard", "Dashboard"),
+                    ("ups", "UPS"),
+                    ("protection", "Protection"),
+                    ("testing", "Testing"),
+                    ("events", "Events"),
+                    ("settings", "Settings"),
+                ]
+            )
+            + "</nav>"
+        )
+    right = (
+        '<div class="right"><button type="button" id="theme-toggle" class="theme-toggle" aria-label="Switch theme">☀ Light</button>'
+        + (form(csrf, "logout", "", "Sign out", "secondary", True) if csrf else "")
+        + "</div>"
+    )
+    return (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'
+        + esc(title)
+        + "</title><style>"
+        + CSS
+        + '</style><script src="/appearance.js"></script></head><body><header><strong>◈ PVEUPS <small>v1.0.0</small></strong>'
+        + nav
+        + right
+        + "</header><main>"
+        + body
+        + "</main><footer><span>HTTPS · Dedicated appliance</span><span>Graceful shutdown controller</span></footer></body></html>"
+    )
+
+
+def login_page(error=""):
+    msg = '<p class="warn">' + esc(error) + "</p>" if error else ""
+    return wrap(
+        '<section class="login"><h1>Sign in</h1><p class="muted">Restricted local UPS management</p>'
+        + msg
+        + '<form method="post" action="/login">'
+        + field("username", "Username", "admin")
+        + field("password", "Password", "", "password")
+        + "<button>Sign in</button></form><p><small>Verify the TLS fingerprint shown on the VM console before signing in.</small></p></section>"
+    )
+
+
+def ups_form(csrf, u=None, version="3"):
+    u = u or {}
+    v = u.get("version", version)
+    editing = bool(u)
+    fields = (
+        '<div class="grid">'
+        + field("name", "Device name", u.get("name", ""))
+        + field("ip", "UPS IPv4", u.get("ip", ""))
+        + field("brand", "Brand", u.get("brand", ""), "text", False, "e.g. Eaton")
+        + field(
+            "location", "Location", u.get("location", ""), "text", False, "e.g. Server room / Rack A"
+        )
+        + "</div>"
+    )
+    if editing:
+        fields += (
+            "<small>Use the same IP to update this UPS. A different IP creates a new record.</small>"
+        )
+    level = u.get("level", "authPriv")
+    fields += (
+        '<div class="grid">'
+        + select("version", "SNMP version", [("3", "v3"), ("2c", "v2c")], v)
+        + field("port", "SNMP port", u.get("port", 161), "number")
+        + "</div>"
+    )
+    fields += '<div class="grid">' + select(
+        "level", "Security level", [(k, k) for k in ["authPriv", "authNoPriv", "noAuthNoPriv"]], level
+    )
+
+    def secret(k, title):
+        return field(k, title, "", "password", not editing, "Leave blank to retain" if editing else "")
+
+    fields += (
+        secret("user", "Security name")
+        + select(
+            "auth",
+            "Authentication",
+            [(k, k) for k in ["SHA-256", "SHA", "MD5"]],
+            u.get("auth", "SHA-256"),
+        )
+        + secret("authpass", "Authentication passphrase")
+    )
+    fields += (
+        select(
+            "privacy",
+            "Privacy encryption",
+            [("AES", "AES-128"), ("DES", "DES")],
+            u.get("privacy", "AES"),
+        )
+        + secret("privpass", "Privacy passphrase")
+        + secret("community", "Read-only community")
+        + "</div>"
+    )
+    fields += '<p class="warn">Use read-only access. MD5 and DES are weak legacy algorithms. Only authPriv encrypts readings. Use isolated networks for v2c or unauthenticated SNMP.</p>'
+    out = form(csrf, "save_ups", fields, "Save UPS")
+    out = out.replace(
+        "<button",
+        '<button type="submit" name="probe" value="yes" formaction="/probe" data-local-probe="1" class="secondary">Test connection</button> <button',
+        1,
+    )
+    out = out.replace(
+        "<form ",
+        f'<form data-profile="{esc(v) if editing else ""}" data-level="{esc(level)}" data-address="{esc(u.get("ip",""))}" ',
+        1,
+    )
+    return out.replace("</form>", '<pre class="local-probe-result" hidden></pre></form>', 1)
+
+
+def node_form(csrf, n=None):
+    n = n or {}
+    return form(
+        csrf,
+        "save_node",
+        '<div class="grid">'
+        + field("name", "Node name", n.get("name", ""))
+        + field("ip", "Proxmox IPv4", n.get("ip", ""))
+        + "</div>"
+        + check("local", "This physical host runs the PVEUPS VM", n.get("local", False)),
+        "Save node" if n else "Save & generate script",
+    )
+
+
+def ui_legend():
+    return '<div class="legend" aria-label="Status legend"><span class="state good">Utility / passed</span><span class="state warn">On battery / warning</span><span class="state critical">Critical / failed</span><span class="state muted">Offline / unknown</span><span class="state" style="color:var(--blue)">Testing / processing</span></div>'
+
+
+def ui_button(label, ident, primary=False):
+    return (
+        '<button type="button" class="'
+        + ("" if primary else "secondary")
+        + '" data-dialog="'
+        + esc(ident)
+        + '">'
+        + esc(label)
+        + "</button>"
+    )
+
+
+def ui_details(ident, title, inside):
+    return (
+        '<details class="dialog-fallback" id="'
+        + esc(ident)
+        + '"><summary>'
+        + esc(title)
+        + "</summary>"
+        + inside
+        + "</details>"
+    )
+
+
+def ui_subnav(items):
+    return (
+        '<div class="subnav">'
+        + "".join('<a href="#' + k + '" data-subnav="' + k + '">' + esc(v) + "</a>" for k, v in items)
+        + "</div>"
+    )
+
+
+def ui_policy(csrf, s, monitor=False):
+    p = s["policy"]
+    fields = [
+        ("poll", "Poll interval (seconds)"),
+        ("charge", "Battery threshold (%)"),
+        ("runtime", "Runtime threshold (minutes)"),
+        ("confirm", "Consecutive critical readings"),
+        ("loss_timeout", "Communication-loss timeout (0 = disabled)"),
+    ]
+    inside = '<div class="grid">'
+    for k, label in fields:
+        visible = (k == "poll") if monitor else (k != "poll")
+        inside += field(k, label, p[k], "number") if visible else hidden(k, p[k])
+    inside += "</div>"
+    return form(csrf, "policy", inside, "Save settings" if monitor else "Save policy")
+
+
+def ui_action_route(action, requested=""):
+    allowed = {
+        "test_ups_all": ("testing", "ups"),
+        "test_ups": ("ups", "testing"),
+        "test_node": ("nodes", "testing"),
+        "policy": ("policy", "settings"),
+    }
+    if action in allowed:
+        return requested if requested in allowed[action] else allowed[action][0]
+    for route, actions in [
+        ("testing", ("testing_run", "testing_history", "manual_shutdown")),
+        ("events", ("logs",)),
+        ("ups", ("save_ups", "remove_ups")),
+        ("nodes", ("save_node", "remove_node", "enroll", "rollback_script", "download_rollback", "pin")),
+        ("policy", ("enable_protection", "disable_protection")),
+        ("settings", ("save_management", "save_ssh", "backup", "backups", "password")),
+    ]:
+        if action in actions:
+            return route
+    return "dashboard"
+
+
+def ui_place_feedback(out, feedback, route):
+    if not feedback:
+        return out
+    valid = ("dashboard", "ups", "nodes", "policy", "testing", "events", "settings")
+    route = route if route in valid else "dashboard"
+    key = "data-subpage" if route in ("nodes", "policy") else "data-page"
+    anchor = "<div " + key + '="' + route + '" id="' + route + '">'
+    if out.count(anchor) != 1:
+        raise ValueError("Invalid UI result destination.")
+    return out.replace(
+        anchor, anchor + '<div data-result-route="' + route + '">' + feedback + "</div>", 1
+    )
+
+
+def ui_enrollment_panel(csrf, n, result):
+    a = n["ip"]
+    if result.get("rollback_only"):
+        script = "bash <<'PVEUPS_HOST_SCRIPT'\n" + result["script"] + "PVEUPS_HOST_SCRIPT"
+        rollback = (
+            "bash -s -- --remove <<'PVEUPS_HOST_SCRIPT'\n" + result["script"] + "PVEUPS_HOST_SCRIPT"
+        )
+        return (
+            '<div class="enrollment-step"><h3>Rollback / disconnect '
+            + esc(n["name"])
+            + '</h3><p class="warn">Run only on the physical Proxmox console at '
+            + esc(a)
+            + '. Confirmation is required. This removes the restricted account and managed permissions, not shared packages or other SSH settings.</p><pre id="enroll-command" hidden>'
+            + esc(script)
+            + '</pre><div class="actions script-copy-toolbar"><button type="button" class="danger" data-copy-rollback>Copy entire rollback script</button>'
+            + form(
+                csrf, "download_rollback", hidden("ip", a), "Download rollback .sh", "secondary", True
+            )
+            + '</div><pre id="rollback-command" class="enrollment-code" tabindex="0">'
+            + esc(rollback)
+            + '</pre><p id="rollback-copy-status" role="status" class="muted small"></p><p>After successful removal on the host, return to Manage and remove the node from PVEUPS.</p></div>'
+        )
+    out = (
+        '<div class="enrollment-step"><h3>1. Run the connecting script</h3><p>Open the physical Proxmox root console for '
+        + esc(n["name"])
+        + " (<strong>"
+        + esc(a)
+        + '</strong>). Copy and run the complete block once. Keep the downloaded script or use Copy rollback script to undo enrollment.</p><p class="muted small">Detect environment → Install dependencies → Create restricted account → Verify permissions</p>'
+    )
+    if result.get("script"):
+        script = "bash <<'PVEUPS_HOST_SCRIPT'\n" + result["script"] + "PVEUPS_HOST_SCRIPT"
+        out += (
+            '<div class="script-legend"><span class="syntax-command">Commands</span><span class="syntax-string">Strings / keys</span><span class="syntax-comment">Comments</span><span class="syntax-number">Numbers / IPs</span></div><div class="actions script-copy-toolbar"><button type="button" class="secondary" data-copy-enrollment>Copy entire script</button>'
+            + form(csrf, "download", hidden("ip", a), "Download .sh", "secondary", True)
+            + '</div><pre class="enrollment-code" id="enroll-command" tabindex="0" aria-label="Connecting script">'
+            + esc(script)
+            + '</pre><p id="enroll-copy-status" role="status" class="muted small"></p><details class="enrollment-rollback"><summary>Rollback / disconnect this host</summary><p>Stop controller protection first. Copy and execute the rollback script in the same physical Proxmox root console. It checks the target and matching enrollment, asks for confirmation, and removes the restricted account and permissions. Shared packages such as sudo remain installed.</p><div class="actions"><button type="button" class="secondary" data-copy-rollback>Copy entire rollback script</button></div><pre id="rollback-command" class="enrollment-code" hidden tabindex="0"></pre><p id="rollback-copy-status" role="status" class="muted small"></p><p class="muted small">After successful host removal, remove the node from PVEUPS. Do not remove the node first.</p></details>'
+        )
+    else:
+        out += (
+            '<p class="warn">Node saved, but script generation did not complete. Retry generation below. Check controller routing and key permissions if it fails again.</p>'
+            + form(csrf, "enroll", hidden("ip", a), "Generate connecting script", "", True)
+        )
+    return (
+        out
+        + '</div><div class="enrollment-step"><h3>2. Pin and verify</h3><p>Copy the HOST Ed25519 public key printed by the trusted console. PVEUPS will test restricted SSH without powering off the host.</p></div>'
+    )
+
+
+def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
+    enabled = s.get("protection", False) and s["monitor"] and s["firewall"]
+    issues = missing(s)
+    out = ""
+    msg, _, technical = msg.partition("\nTechnical details\n")
+    if msg:
+        out += (
+            '<section id="ui-action-result" class="result'
+            + (" error" if error else "")
+            + '"><div class="panelhead"><h2>'
+            + ("Action failed" if error else "Result")
+            + '</h2><button type="button" id="ui-dismiss-result" class="secondary" aria-label="Dismiss result">Dismiss</button></div><pre id="local-action-result">'
+            + esc(msg)
+            + "</pre>"
+            + (
+                "<details><summary>Technical details</summary><pre>"
+                + esc(technical)
+                + "</pre></details>"
+                if technical
+                else ""
+            )
+            + "</section>"
+        )
+    enrollment = (
+        result
+        if isinstance(result, dict)
+        and ("script" in result or result.get("enrollment_error"))
+        and any(n["ip"] == result.get("ip") for n in s["nodes"])
+        else None
+    )
+    if enrollment:
+        page = "nodes"
+        out += "<span hidden></span>"
+    feedback = out
+    out = ""
+    out += (
+        '<div data-page="dashboard" id="dashboard"><div class="toolbar"><h1>Dashboard</h1><div class="actions">'
+        + ui_button("+ Add UPS", "add-ups", True)
+        + ui_button("+ Add Proxmox", "add-node")
+        + local_control(
+            csrf, "start_ups", "", "Start UPS monitoring", "", True, not s["ups"] or s["monitor"]
+        )
+        + local_control(csrf, "stop", "", "Stop monitoring", "secondary", True, not s["monitor"])
+        + "</div></div>"
+    )
+    out += (
+        '<div class="grid summary-grid"><div class="tile"><small>UPS online / configured</small><div class="metric" id="online-count">— / '
+        + str(len(s["ups"]))
+        + '</div></div><div class="tile"><small>Proxmox nodes</small><div class="metric">'
+        + str(len(s["nodes"]))
+        + '</div></div><div class="tile"><small>Monitoring</small><div class="metric" id="monitor-mode">'
+        + esc("Active" if s["monitor"] else "Stopped")
+        + '</div></div><div class="tile"><small>Firewall</small><div id="dashboard-firewall" class="metric '
+        + ("good" if s["firewall"] else "critical")
+        + '">'
+        + ("Active" if s["firewall"] else "Inactive")
+        + "</div></div></div>"
+    )
+    out += (
+        '<div class="grid ups-grid" id="local-live-telemetry" aria-live="polite"></div><p class="muted small" id="local-telemetry-note">Loading live readings…</p>'
+        + ui_legend()
+    )
+    out += (
+        '<section><div class="panelhead"><h2>Shutdown protection</h2><span id="dashboard-protection" class="badge">'
+        + ("Enabled" if enabled else "Off")
+        + '</span></div><p class="muted">'
+        + esc(
+            " ".join(issues)
+            or (
+                "Automatic graceful shutdown active."
+                if enabled
+                else "Ready. Enable automatic protection in Shutdown policy."
+            )
+        )
+        + '</p><a href="#protection">Configure protection</a>'
+    )
+    if s["nodes"]:
+        out += (
+            '<div class="topology"><div class="tile"><small>Trigger sources</small><strong>'
+            + esc(", ".join(u["name"] for u in s["ups"]) or "No UPS")
+            + '</strong></div><span class="arrow">→</span><div class="tile"><small>Concurrent requests</small>'
+            + esc(", ".join(n["name"] for n in s["nodes"] if not n["local"]) or "None")
+            + "</div>"
+        )
+        if any(n["local"] for n in s["nodes"]):
+            out += (
+                '<span class="arrow">→</span><div class="tile"><small>VM host · last</small>'
+                + esc(", ".join(n["name"] for n in s["nodes"] if n["local"]))
+                + "</div>"
+            )
+        out += "</div><small>Logical protection sequence, not physical power cabling.</small>"
+    out += "</section></div>"
+    out += (
+        '<div data-page="ups" id="ups"><div class="toolbar"><h1>UPS management</h1><div class="actions">'
+        + local_control(csrf, "test_ups_all", "", "Test all UPS", "secondary", True, not s["ups"])
+        + ui_button("+ Add UPS", "add-ups", True)
+        + '</div></div><section><div class="tablewrap"><table><thead><tr><th>Device</th><th>Brand</th><th>Location</th><th>Status</th><th>Battery</th><th>Runtime</th><th>Load</th><th>Actions</th></tr></thead><tbody>'
+    )
+    dialogs = ""
+    for u in s["ups"]:
+        a = u["ip"]
+        suffix = esc(a)
+        out += (
+            '<tr id="row-'
+            + suffix
+            + '"><td><strong>'
+            + esc(u["name"])
+            + "</strong><br><small>"
+            + suffix
+            + " · SNMP v"
+            + esc(u["version"])
+            + "</small></td><td>"
+            + esc(u.get("brand") or "—")
+            + "</td><td>"
+            + esc(u.get("location") or "—")
+            + '</td><td data-reading="state">—</td><td data-reading="charge">—</td><td data-reading="runtime">—</td><td data-reading="load">—</td><td><div class="actions">'
+            + form(csrf, "test_ups", hidden("ip", a), "Test", "secondary", True)
+            + ui_button("Details", "details-" + a)
+            + ui_button("Edit", "edit-" + a)
+            + ui_button("Remove", "remove-" + a)
+            + "</div></td></tr>"
+        )
+        details = (
+            '<div class="settingsrow"><span>IP address</span><strong>'
+            + suffix
+            + "</strong></div>"
+            + "".join(
+                '<div class="settingsrow"><span>'
+                + title
+                + "</span><strong>"
+                + esc(u.get(k) or "Not set")
+                + "</strong></div>"
+                for k, title in [("brand", "Brand"), ("location", "Location")]
+            )
+        )
+        for k, label in [
+            ("state", "Power / battery status"),
+            ("charge", "Battery charge"),
+            ("runtime", "Remaining runtime"),
+            ("input", "Input voltage"),
+            ("output", "Output voltage"),
+            ("load", "Output load"),
+            ("seconds", "Seconds on battery"),
+            ("query", "Last query"),
+        ]:
+            details += (
+                '<div class="settingsrow"><span>'
+                + label
+                + '</span><strong id="detail-'
+                + suffix
+                + "-"
+                + k
+                + '">—</strong></div>'
+            )
+        if u["version"] == "3":
+            details += (
+                '<div class="settingsrow"><span>SNMP security</span><strong>v3 · '
+                + esc(u.get("level", "authPriv"))
+                + " · UDP "
+                + esc(u.get("port", 161))
+                + "</strong></div>"
+            )
+        dialogs += (
+            ui_details("details-" + a, u["name"] + " — UPS details", details)
+            + ui_details("edit-" + a, "Edit " + u["name"], ups_form(csrf, u))
+            + ui_details(
+                "remove-" + a,
+                "Remove " + u["name"],
+                form(
+                    csrf,
+                    "remove_ups",
+                    hidden("ip", a) + check("confirm", "Confirm removal"),
+                    "Remove UPS",
+                    "danger",
+                ),
+            )
+        )
+    out += (
+        "</tbody></table></div>"
+        + ("" if s["ups"] else '<p class="empty">No UPS devices configured.</p>')
+        + "</section>"
+        + ui_legend()
+        + dialogs
+        + ui_details("add-ups", "Add UPS", ups_form(csrf))
+        + "</div>"
+    )
+    out += (
+        '<div data-page="protection" id="protection"><div class="toolbar"><h1>Shutdown protection</h1><span class="badge">'
+        + ("Enabled" if enabled else "Off")
+        + "</span></div>"
+        + ui_subnav([("nodes", "Proxmox nodes"), ("policy", "Shutdown policy")])
+    )
+    out += (
+        "<section><h2>Protection readiness</h2><p>"
+        + esc(" ".join(issues) or ("Protection active." if enabled else "Ready to enable."))
+        + '</p><a href="#policy">Review policy and authorization</a></section>'
+    )
+    out += (
+        '<div data-subpage="nodes" id="nodes"><section><div class="panelhead"><h2>Proxmox management</h2>'
+        + ui_button("Add node", "add-node", True)
+        + '</div><div class="tablewrap"><table><thead><tr><th>Node</th><th>IP address</th><th>Role</th><th>Enrollment</th><th>Actions</th></tr></thead><tbody>'
+    )
+    dialogs = ""
+    for n in s["nodes"]:
+        a = n["ip"]
+        active_enrollment = bool(enrollment and enrollment["ip"] == a)
+        manage = ui_button("Manage", "node-" + a)
+        if active_enrollment:
+            manage = manage.replace("data-dialog=", "data-enrollment-open data-dialog=", 1)
+        generate = (
+            form(csrf, "enroll", hidden("ip", a), "Generate connecting script", "secondary", True)
+            if not n["pinned"]
+            else ""
+        )
+        out += (
+            "<tr><td>"
+            + esc(n["name"])
+            + "</td><td>"
+            + esc(a)
+            + "</td><td>"
+            + ("VM host · last" if n["local"] else "Parallel")
+            + "</td><td>"
+            + (
+                {"live": "Verified for shutdown", "legacy": "Legacy · re-enroll"}.get(
+                    n.get("receiver"), "Pinned · verify SSH"
+                )
+                if n["pinned"]
+                else "Awaiting key"
+            )
+            + '</td><td><div class="actions">'
+            + generate
+            + manage
+            + "</div></td></tr>"
+        )
+        pin_form = form(
+            csrf,
+            "pin",
+            hidden("ip", a)
+            + field("hostkey", "HOST Ed25519 public key from trusted console")
+            + (check("confirm", "I independently verified a changed host key") if n["pinned"] else ""),
+            "Pin & verify",
+        )
+        other_actions = local_control(
+            csrf, "test_node", hidden("ip", a), "Test restricted SSH", "secondary", True, not n["pinned"]
+        ) + form(
+            csrf,
+            "remove_node",
+            hidden("ip", a)
+            + check("confirm", "I revoked this host enrollment using its saved script --remove"),
+            "Remove node",
+            "danger",
+        )
+        edit = (
+            node_form(csrf, n)
+            + form(csrf, "enroll", hidden("ip", a), "Install / connecting script", "secondary", True)
+            + form(csrf, "rollback_script", hidden("ip", a), "Rollback / disconnect", "danger", True)
+            + other_actions
+        )
+        inside = (
+            ui_enrollment_panel(csrf, n, enrollment)
+            + pin_form
+            + "<details><summary>Other node settings</summary>"
+            + edit
+            + "</details>"
+            if active_enrollment
+            else edit + pin_form
+        )
+        rollback_only = bool(active_enrollment and enrollment.get("rollback_only"))
+        if rollback_only:
+            inside = ui_enrollment_panel(csrf, n, enrollment)
+        dialogs += ui_details(
+            "node-" + a,
+            ("Rollback " if rollback_only else "Enroll " if active_enrollment else "Manage ")
+            + n["name"],
+            inside,
+        )
+    out += (
+        "</tbody></table></div>"
+        + ("" if s["nodes"] else '<p class="empty">No nodes configured.</p>')
+        + "</section>"
+        + dialogs
+        + ui_details("add-node", "Add Proxmox node", node_form(csrf))
+        + "<section><h2>Shutdown order</h2><p>All nodes receive requests concurrently unless an optional VM host is marked last. If this controller stops early, remaining delivery cannot be guaranteed.</p></section></div>"
+    )
+    out += (
+        '<div data-subpage="policy" id="policy"><section><h2>Shutdown policy</h2><p>ANY UPS on battery can trigger all nodes. Charge or runtime at or below threshold requires consecutive samples. Low or depleted battery alarms act immediately on battery. A nonzero loss timeout applies after two battery samples.</p><p>Saving inventory or policy changes disables protection.</p>'
+        + ui_policy(csrf, s)
+        + "</section><section><h2>Automatic shutdown</h2>"
+    )
+    if s.get("protection"):
+        out += form(csrf, "disable_protection", "", "Disable protection", "secondary")
+    elif issues:
+        out += '<p class="warn">' + esc(" ".join(issues)) + "</p>"
+    else:
+        out += form(
+            csrf,
+            "enable_protection",
+            confirmation(s, "ENABLE", "I authorize real graceful shutdown of all configured nodes."),
+            "Enable protection",
+            "danger",
+        )
+    out += "</section></div></div>"
+    out += testing_panel(csrf, s)
+    out += (
+        '<div data-page="events" id="events"><div class="toolbar"><h1>Events &amp; incidents</h1></div><section><div class="panelhead"><h2>Monitoring logs</h2>'
+        + form(csrf, "logs", "", "Refresh logs", "secondary", True)
+        + '</div><div class="event-controls"><label>Level<select id="event-level"><option value="all">All levels</option><option value="warning">Warnings</option><option value="error">Errors / critical</option><option value="info">Information</option></select></label><label>Search<input id="event-search" placeholder="Filter log lines" autocomplete="off"></label></div><p id="event-log-status" class="event-log-status" role="status">Load recent monitoring logs.</p><pre id="event-log" class="event-log" tabindex="0">No logs loaded.</pre></section><section><h2>Shutdown delivery and incident history</h2> <pre>'
+        + esc("No incident recorded" if s.get("incident") in (None, "null", "") else s.get("incident"))
+        + "</pre></section></div>"
+    )
+    out = out.replace(
+        "<h2>Shutdown delivery and incident history</h2>",
+        "<h2>Shutdown delivery and incident history</h2>"
+        + form(csrf, "testing_history", "", "Manual test history", "secondary", True),
+    )
+    out += '<div data-page="settings" id="settings"><div class="toolbar"><h1>Settings</h1></div><div class="settings-grid">'
+    out += '<div data-settings-tile="network">'
+    st = s["settings"]
+    selected = st["interface"] + "|" + st["bind"]
+    choices = [(selected, selected)]
+    enabled = st.get("ssh_enabled", True)
+    out += (
+        '<section id="network"><h2>Management network</h2><div class="settingsrow"><span>Interface / address</span><strong>'
+        + esc(st["interface"])
+        + " · "
+        + esc(st["bind"])
+        + '</strong></div><div class="settingsrow"><span>HTTPS port</span><strong>8443</strong></div><div class="settingsrow"><span>Authorized browser networks</span><strong>'
+        + esc(st["clients"])
+        + '</strong></div><div class="settingsrow"><span>SSH access · TCP 22</span><strong class="'
+        + ("good" if enabled else "muted")
+        + '">'
+        + ("Enabled" if enabled else "Disabled")
+        + '</strong></div><div class="actions">'
+        + ui_button("Edit network", "edit-network")
+        + ui_button("SSH settings", "edit-ssh")
+        + "</div></section>"
+    )
+    out += ui_details(
+        "edit-network",
+        "Edit management network",
+        '<p class="warn">Change the browser allowlist here. Management interface/address changes require console maintenance. Retain VM console access.</p>'
+        + form(
+            csrf,
+            "save_management",
+            select("management", "Current management interface", choices, selected)
+            + field("clients", "Authorized browser networks", st["clients"])
+            + field("current", "Current administrator password", "", "password")
+            + check("confirm", "Apply with console access"),
+            "Apply network settings",
+        ),
+    )
+    out += ui_details(
+        "edit-ssh",
+        "SSH management",
+        '<p class="muted">SSH access is restricted to the configured management interface and client networks. Linux SSH authentication is unchanged. Disabling SSH may disconnect active sessions.</p>'
+        + form(
+            csrf,
+            "save_ssh",
+            select(
+                "enabled",
+                "SSH access from allowed management networks",
+                [("yes", "Enabled"), ("no", "Disabled")],
+                "yes" if st.get("ssh_enabled", False) else "no",
+            )
+            + field("current", "Current administrator password", "", "password"),
+            "Save SSH access",
+        ),
+    )
+    out += (
+        '</div><div data-settings-tile="security" id="security"><section><h2>System & security</h2><div class="settingsrow"><span>Administrator</span><strong>admin</strong></div><div class="settingsrow"><span>HTTPS</span><strong>Enabled · 8443</strong></div><div class="settingsrow"><span>Firewall</span><strong>'
+        + ("Active" if s["firewall"] else "Inactive")
+        + "</strong></div>"
+        + ui_button("Change administrator password", "change-password")
+        + "</section>"
+        + ui_details(
+            "change-password",
+            "Change administrator password",
+            form(
+                csrf,
+                "password",
+                field("current", "Current password", "", "password")
+                + field("new", "New password (12+ characters)", "", "password")
+                + field("repeat", "Repeat new password", "", "password"),
+                "Change password",
+            ),
+        )
+        + "</div>"
+    )
+    out += (
+        '<div data-settings-tile="monitoring" id="monitoring"><section><h2>Monitoring preferences</h2>'
+        + ui_policy(csrf, s, True)
+        + '<p class="muted">Dashboard refresh: 5 seconds. Optional voltage and load readings: every 30 seconds. Saving settings preserves monitoring and disables automatic protection.</p></section></div>'
+    )
+    out += (
+        '<div data-settings-tile="backups" id="backups"><section><h2>Backup &amp; updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.0</strong></div><div class="settingsrow"><span>Update source</span><strong>GitHub main · verified console updates</strong></div><p class="muted">Updates and backup restoration require trusted VM console maintenance. Browser updates are not implemented.</p><h3>Private local backups</h3>'
+        + form(csrf, "backup", "", "Create backup", "", True)
+        + form(csrf, "backups", "", "List backups", "secondary", True)
+        + "</section></div></div></div>"
+    )
+    out += '<dialog id="ui-dialog" aria-labelledby="ui-dialog-title"><div class="panelhead"><h2 id="ui-dialog-title">Settings</h2><button class="dialog-close" id="ui-dialog-close" type="button" aria-label="Close dialog">Close</button></div><div id="ui-dialog-slot"></div></dialog>'
+    out = ui_place_feedback(out, feedback, page)
+    return wrap(out, csrf=csrf).replace(
+        "</head>",
+        '<script src="/layout.js" defer></script><script src="/events.js" defer></script><script src="/pveups-local.js" defer></script></head>',
+        1,
+    )
+
+
+class Sessions:
+    def __init__(self):
+        self.data = {}
+        self.failures = {}
+        self.lock = threading.Lock()
+
+    def create(self):
+        with self.lock:
+            now = time.monotonic()
+            self.data = {k: v for k, v in self.data.items() if now < v[1]}
+            if len(self.data) >= 64:
+                self.data.pop(next(iter(self.data)))
+            token = secrets.token_urlsafe(32)
+            csrf = secrets.token_urlsafe(32)
+            self.data[token] = (csrf, now + 1800)
+            return token, csrf
+
+    def get(self, token):
+        with self.lock:
+            v = self.data.get(token)
+            if not v or time.monotonic() >= v[1]:
+                self.data.pop(token, None)
+                return None
+            return v[0]
+
+    def remove(self, token):
+        with self.lock:
+            self.data.pop(token, None)
+
+    def clear(self):
+        with self.lock:
+            self.data.clear()
+
+    def attempt(self, ip):
+        # Bound both per-address and global authentication attempts.
+        with self.lock:
+            now = time.monotonic()
+            self.failures = {
+                k: [x for x in xs if now - x < 60]
+                for k, xs in self.failures.items()
+                if any(now - x < 60 for x in xs)
+            }
+            if sum(map(len, self.failures.values())) >= 20 or len(self.failures.get(ip, [])) >= 5:
+                return False
+            self.failures.setdefault(ip, []).append(now)
+            return True
+
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 8
+
+    def __init__(self, address, handler, context, config):
+        super().__init__(address, handler)
+        self.context = context
+        self.config = config
+        self.sessions = Sessions()
+        self.slots = threading.BoundedSemaphore(8)
+
+    def process_request(self, request, address):
+        if not self.slots.acquire(False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, address):
+        try:
+            request.settimeout(15)
+            with self.context.wrap_socket(request, server_side=True) as tls:
+                self.finish_request(tls, address)
+        except (OSError, ssl.SSLError, TimeoutError):
+            pass
+        finally:
+            self.shutdown_request(request)
+            self.slots.release()
+
+    def verify_request(self, request, address):
+        try:
+            return any(
+                ipaddress.IPv4Address(address[0]) in ipaddress.IPv4Network(n)
+                for n in (settings() if getattr(self, "live_settings", False) else self.config)[
+                    "clients"
+                ].split(",")
+            )
+        except (ValueError, OSError, KeyError, TypeError):
+            return False
+
+
+LOCAL_DASHBOARD_JS = r"""(function(){
+'use strict';
+const live=document.getElementById('local-live-telemetry'),note=document.getElementById('local-telemetry-note');
+let last,expiry;let probeBusy=false,refreshPending=null;
+function add(parent,tag,value,cls){const x=document.createElement(tag);x.textContent=value;if(cls)x.className=cls;parent.appendChild(x);return x;}
+function set(id,value){const x=document.getElementById(id);if(x)x.textContent=value}
+function status(r,fresh,running,known){
+ if(!running)return ['Monitoring stopped','muted'];
+ if(!fresh)return ['Waiting for fresh readings','muted'];
+ if(!r)return [known?'Offline / read failed':'Waiting for readings','muted'];
+ if(r.battery_status===4)return ['Critical battery','critical'];
+ if(r.battery_status===3)return ['Low battery','warn'];
+ if(r.source===5)return ['On battery','warn'];
+ if(r.source===3)return ['Utility power','good'];
+ return ['Other power source','warn'];
+}
+function value(v,unit=''){return v==null?'—':String(v)+unit}
+function timeText(t){return t?new Date(t*1000).toLocaleTimeString():'—'}
+function render(d){
+ last=d;
+ clearTimeout(expiry);
+ const t=d.telemetry||{},age=Number.isFinite(d.server_time)&&Number.isFinite(t.at)?d.server_time-t.at:Infinity,fresh=!!(d.monitor&&t.at&&age>=0&&age<Math.max(25,d.poll*3+10));
+ if(fresh)expiry=setTimeout(()=>render({...d,telemetry:{}}),1000*(Math.max(25,d.poll*3+10)-age));
+ const readings=t.readings||{},metrics=t.metrics||{};let online=0;
+ const focused=document.activeElement?.dataset?.dialog;const hadFocus=live.contains(document.activeElement);
+ live.replaceChildren();
+ for(const u of d.ups){
+  const known=Object.prototype.hasOwnProperty.call(readings,u.ip),r=fresh?readings[u.ip]:null,m=r?(metrics[u.ip]||{}):{},st=status(r,fresh,d.monitor,known);
+  if(r)online++;
+  const box=document.createElement('article');box.className='tile ups-card '+st[1];live.appendChild(box);
+  const head=document.createElement('div');head.className='panelhead';box.appendChild(head);
+  const identity=document.createElement('div');head.appendChild(identity);add(identity,'h3',u.name);add(identity,'small',u.ip+' · SNMP v'+u.version);const metadata=[u.brand,u.location].filter(Boolean).join(' · ');if(metadata)add(identity,'div',metadata,'muted small');
+  add(head,'span',st[0],'state '+st[1]);
+  const battery=document.createElement('div');battery.className='battery-line';box.appendChild(battery);add(battery,'small','Battery charge');add(battery,'strong',value(r?.charge,'%'),'metric');
+  const progress=document.createElement('progress');progress.max=100;if(r)progress.value=r.charge;else progress.value=0;progress.setAttribute('aria-label','Battery charge');box.appendChild(progress);
+  const stats=document.createElement('div');stats.className='stats';box.appendChild(stats);
+  for(const [label,v] of [['Runtime',value(r?.runtime,' min')],['Load',value(m.load,'%')],['Input',value(m.input_voltage,' V')],['Output',value(m.output_voltage,' V')]]){const x=document.createElement('div');stats.appendChild(x);add(x,'small',label);add(x,'strong',v)}
+  const foot=document.createElement('div');foot.className='panelhead';box.appendChild(foot);add(foot,'small','Last poll: '+(fresh?timeText(t.at):'—'));
+  const b=add(foot,'button','Details','secondary');b.type='button';b.dataset.dialog='details-'+u.ip;
+  const row=document.getElementById('row-'+u.ip);
+  if(row){for(const [key,v] of [['state',st[0]],['charge',value(r?.charge,'%')],['runtime',value(r?.runtime,' min')],['load',value(m.load,'%')]]){const cell=row.querySelector('[data-reading="'+key+'"]');if(cell){cell.textContent=v;if(key==='state')cell.className='state '+st[1]}}}
+  for(const [k,v] of Object.entries({state:st[0],charge:value(r?.charge,'%'),runtime:value(r?.runtime,' min'),input:value(m.input_voltage,' V'),output:value(m.output_voltage,' V'),load:value(m.load,'%'),seconds:value(r?.seconds,' s'),query:fresh?timeText(t.at):'—'}))set('detail-'+u.ip+'-'+k,v);
+ }
+ if(hadFocus&&focused){const b=Array.from(live.querySelectorAll('[data-dialog]')).find(x=>x.dataset.dialog===focused);if(b)b.focus({preventScroll:true});}
+ if(!d.ups.length)add(live,'p','No UPS devices configured. Add one under UPS.','empty');
+ if(typeof d.firewall==='boolean'){
+  set('dashboard-firewall',d.firewall?'Active':'Inactive');
+  document.getElementById('dashboard-firewall').className='metric '+(d.firewall?'good':'critical');
+  set('dashboard-protection',d.protection?(d.monitor&&d.firewall?'Enabled':'Unavailable'):'Off');
+ }
+ set('online-count',online+' / '+d.ups.length);set('monitor-mode',d.monitor?'Active':'Stopped');
+ note.textContent=d.monitor?'Poll interval '+d.poll+' s · Dashboard refresh 5 s · Last poll '+(fresh?timeText(t.at):Number.isFinite(age)?'stale / clock anomaly ('+age.toFixed(1)+' s)':'waiting for valid telemetry'):'Monitoring stopped. Start UPS monitoring to see live data.';
+}
+async function refresh(){
+ try{
+  if(!live||document.hidden||probeBusy)return;
+  const dashboard=document.getElementById('dashboard'),ups=document.getElementById('ups');
+  if(dashboard?.hidden&&ups?.hidden)return;
+  refreshPending=fetch('/pveups-local-telemetry',{signal:AbortSignal.timeout(10000),cache:'no-store',credentials:'same-origin'}).then(async response=>{if(response.status===401){window.location.replace('/login');throw Error('Session expired')}if(!response.ok)throw Error('HTTP '+response.status);return response.json()});
+  render(await refreshPending);
+ }catch{if(last)render({...last,telemetry:{}});for(const id of ['dashboard-firewall','dashboard-protection','monitor-mode'])set(id,'Unknown');if(note)note.textContent='Live refresh unavailable; retrying. Readings hidden.';set('online-count','—');if(live)for(const card of live.querySelectorAll('.ups-card')){card.className='tile ups-card muted';const state=card.querySelector('.state');if(state)state.textContent='Refresh unavailable — stale';}for(const cell of document.querySelectorAll('[data-reading="state"]')){cell.textContent='Refresh unavailable — stale';cell.className='state muted';}for(const cell of document.querySelectorAll('[id^="detail-"][id$="-state"]'))cell.textContent='Refresh unavailable — stale';}
+ finally{refreshPending=null;if(live)setTimeout(refresh,5000);}
+}
+if(live)refresh();
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&last)render({...last,telemetry:{}})});
+for(const button of document.querySelectorAll('button[data-local-probe]')){
+ const form=button.form;if(!form)continue;
+ form.addEventListener('submit',async event=>{
+  if(event.submitter!==button)return;
+  event.preventDefault();if(probeBusy)return;
+  const output=form.querySelector('.local-probe-result'),buttons=form.querySelectorAll('button');
+  output.hidden=false;output.textContent='Testing read-only SNMP connection…';
+  const body=new URLSearchParams(new FormData(form));body.set('probe','yes');
+  probeBusy=true;for(const b of buttons)b.disabled=true;
+  try{if(refreshPending){try{await refreshPending}catch{}}
+   const response=await fetch('/probe',{method:'POST',body,credentials:'same-origin',cache:'no-store'});
+   if(response.status===401){window.location.replace('/login');return;}
+   output.textContent=(response.ok?'':'HTTP '+response.status+' — ')+await response.text();
+  }catch{output.textContent='Connection test could not complete. No settings were saved.';}
+  finally{probeBusy=false;for(const b of buttons)b.disabled=false;}
+ });
+}
+})();"""
+
+UI_THEME_JS = r"""(function(){
+'use strict';
+const root=document.documentElement;
+function apply(theme){root.dataset.theme=theme==='light'?'light':'dark';try{localStorage.setItem('pveups-theme',root.dataset.theme)}catch{};const b=document.getElementById('theme-toggle');if(b){b.textContent=root.dataset.theme==='dark'?'☀ Light':'☾ Dark';b.setAttribute('aria-label','Switch to '+(root.dataset.theme==='dark'?'light':'dark')+' theme');}}
+try{apply(localStorage.getItem('pveups-theme')||'dark')}catch{apply('dark')}
+document.addEventListener('DOMContentLoaded',()=>{apply(root.dataset.theme||'dark');const b=document.getElementById('theme-toggle');if(b)b.addEventListener('click',()=>apply(root.dataset.theme==='dark'?'light':'dark'));});
+})();"""
+UI_LOG_JS = r"""(function(){
+'use strict';
+const form=document.querySelector('#events form input[name="action"][value="logs"]')?.form;
+const output=document.getElementById('event-log'),status=document.getElementById('event-log-status'),search=document.getElementById('event-search'),level=document.getElementById('event-level');
+if(!form||!output||!status||!search||!level)return;
+let lines=[],loaded=false,busy=false;
+function filter(){
+ if(!loaded)return;
+ const q=search.value.toLowerCase(),l=level.value;
+ const matches=lines.filter(line=>{
+  const match=line.match(/\b(DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL)\b/);
+  const type=match?match[1]:'';
+  return line.toLowerCase().includes(q)&&(l==='all'||(l==='warning'&&['WARN','WARNING'].includes(type))||(l==='error'&&['ERROR','CRITICAL'].includes(type))||(l==='info'&&type==='INFO'));
+ });
+ output.textContent=matches.join('\n')||'No matching log lines.';
+ status.textContent=matches.length+' / '+lines.length+' lines · newest first';
+}
+search.addEventListener('input',filter);level.addEventListener('change',filter);
+form.addEventListener('submit',async e=>{
+ e.preventDefault();if(busy)return;
+ const button=form.querySelector('button');busy=true;button.disabled=true;status.textContent='Loading logs…';
+ try{
+  const res=await fetch('/logs',{method:'POST',body:new URLSearchParams(new FormData(form)),credentials:'same-origin',cache:'no-store'});
+  if(res.status===401){window.location.replace('/login');return;}
+  const text=await res.text();
+  if(!res.ok){status.textContent='Log request failed (HTTP '+res.status+'). '+text;return;}
+  lines=text.trim()?text.trimEnd().split('\n').reverse():[];loaded=true;filter();output.scrollTop=0;
+ }catch{status.textContent='Could not load logs. Retry; previous readings are retained.';}
+ finally{busy=false;button.disabled=false;}
+});
+})();"""
+UI_LAYOUT_JS = r"""(function(){
+'use strict';
+document.documentElement.classList.add('js-ready');
+const pages=['dashboard','ups','protection','testing','events','settings'];
+const sub={nodes:'protection',policy:'protection',network:'settings',security:'settings',monitoring:'settings',backups:'settings'};
+const defaults={protection:'nodes'};
+let selection='dashboard',initial=true;
+function route(){
+ let target=location.hash.slice(1);
+ const result=document.querySelector('[data-result-route]');
+ if(initial&&result){target=result.dataset.resultRoute;history.replaceState(null,'',location.pathname+location.search+'#'+target);}
+ initial=false;
+ if(!pages.includes(target)&&!sub[target]){try{target=sessionStorage.getItem('pveups-page')||'dashboard'}catch{target='dashboard'}}
+ if(!pages.includes(target)&&!sub[target])target='dashboard';
+ if(sub[target]==='settings')target='settings';
+ selection=target;const page=sub[target]||target,tab=sub[target]?target:defaults[page];
+
+ for(const p of document.querySelectorAll('[data-page]'))p.hidden=p.dataset.page!==page;
+ for(const p of document.querySelectorAll('[data-subpage]'))p.hidden=p.dataset.subpage!==tab;
+ for(const a of document.querySelectorAll('nav a[data-nav]')){if(a.dataset.nav===page)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')}
+ for(const a of document.querySelectorAll('a[data-subnav]')){if(a.dataset.subnav===tab)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')}
+ try{sessionStorage.setItem('pveups-page',target)}catch{}
+}
+window.addEventListener('hashchange',route);route();
+const dismiss=document.getElementById('ui-dismiss-result');if(dismiss)dismiss.addEventListener('click',()=>{const result=document.getElementById('ui-action-result');if(result)result.remove();});
+const modal=document.getElementById('ui-dialog'),slot=document.getElementById('ui-dialog-slot'),title=document.getElementById('ui-dialog-title');
+let moved=null,placeholder=null,trigger=null;
+function close(){if(!modal)return;if(modal.open)modal.close();restore();}
+function restore(){if(moved&&placeholder){placeholder.replaceWith(moved);moved.open=false;for(const input of moved.querySelectorAll('input[type=password]'))input.value='';for(const result of moved.querySelectorAll('.local-probe-result')){result.textContent='';result.hidden=true;}}moved=null;placeholder=null;slot.replaceChildren();if(trigger&&trigger.isConnected)trigger.focus();trigger=null}
+if(modal){modal.addEventListener('close',restore);document.getElementById('ui-dialog-close').addEventListener('click',close);}
+document.addEventListener('click',e=>{
+ const b=e.target.closest('[data-dialog]');if(!b||!modal||typeof modal.showModal!=='function')return;
+ const d=document.getElementById(b.dataset.dialog);if(!d)return;
+ e.preventDefault();
+ if(modal.open)return;
+ placeholder=document.createComment('dialog position');d.before(placeholder);moved=d;trigger=b;title.textContent=d.querySelector('summary').textContent;slot.appendChild(d);d.open=true;modal.showModal();
+});
+for(const form of document.querySelectorAll('form'))form.addEventListener('submit',e=>{
+ if(e.submitter&&e.submitter.hasAttribute('data-local-probe'))return;
+ const source=form.querySelector('input[name="_ui_page"]')||document.createElement('input');
+ source.type='hidden';source.name='_ui_page';source.value=selection;if(!source.isConnected)form.appendChild(source);
+ try{sessionStorage.setItem('pveups-page',selection)}catch{}
+});
+
+async function copyCompleteScript(raw,preview,status){
+ const full=raw.endsWith('\n')?raw:raw+'\n';
+ if(navigator.clipboard?.writeText){
+  try{await navigator.clipboard.writeText(full);status.textContent='Entire script copied. Paste once into the intended Proxmox console.';return}catch{}
+ }
+ // Self-signed TLS or browser policy may disable Clipboard API. Try
+ // copying an unformatted textarea inside the active dialog.
+ const field=document.createElement('textarea');
+ field.value=full;field.readOnly=true;field.style.cssText='position:fixed;top:0;left:0;width:1px;height:1px;opacity:0';
+ const parent=preview.closest('dialog')||document.body;
+ const focused=document.activeElement;parent.append(field);
+ try{field.focus();field.select();if(document.execCommand('copy')){status.textContent='Entire script copied. Paste once into the intended Proxmox console.';return}}
+ catch{}finally{field.remove();focused?.focus()}
+ preview.hidden=false;
+ const range=document.createRange();range.selectNodeContents(preview);
+ const sel=window.getSelection();sel.removeAllRanges();sel.addRange(range);
+ status.textContent='Entire script selected. Press Ctrl+C, or download the .sh file.';
+}
+const code=document.getElementById('enroll-command'),copy=document.querySelector('[data-copy-enrollment]');
+if(code){
+ const raw=code.textContent;
+ const rb=document.querySelector('[data-copy-rollback]'),rbCode=document.getElementById('rollback-command'),rbStatus=document.getElementById('rollback-copy-status');
+ const prefix="bash <<'PVEUPS_HOST_SCRIPT'\n";
+ if(rb&&rbCode&&rbStatus&&raw.startsWith(prefix)){
+  const rollback="bash -s -- --remove <<'PVEUPS_HOST_SCRIPT'\n"+raw.slice(prefix.length);
+  rbCode.textContent=rollback;
+  rb.addEventListener('click',async()=>{
+   await copyCompleteScript(rollback,rbCode,rbStatus);
+  });
+ }else if(rb)rb.disabled=true;
+ const token=/(#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(?:\d{1,3}\.){3}\d{1,3}\b|\b\d+\b|\b(?:bash|sudo|apt-get|systemctl|sshd|ssh-keygen|useradd|passwd|visudo|python3|import|from|def|if|else|elif|return|try|except|for|in|raise|run|capture|print|set|export|trap|cat|fi|then)\b)/g;
+ const frag=document.createDocumentFragment();let pos=0;
+ for(const m of raw.matchAll(token)){
+  frag.append(document.createTextNode(raw.slice(pos,m.index)));
+  const x=document.createElement('span'),v=m[0];x.className='syntax-'+(v.startsWith('#')?'comment':v.startsWith('"')||v.startsWith("'")?'string':/^\d/.test(v)?'number':'command');x.textContent=v;frag.append(x);pos=m.index+v.length;
+ }
+ frag.append(document.createTextNode(raw.slice(pos)));code.replaceChildren(frag);
+ if(copy)copy.addEventListener('click',async()=>{
+  const status=document.getElementById('enroll-copy-status');
+  await copyCompleteScript(raw,code,status);
+ });
+}
+const enrollment=document.querySelector('[data-enrollment-open]');
+if(enrollment){if(typeof modal?.showModal==='function')enrollment.click();else{const d=document.getElementById(enrollment.dataset.dialog);if(d)d.open=true;}}
+})();
+;(()=>{
+  const scenario=document.querySelector('#test-virtual-form select[name="scenario"]');
+  if(!scenario)return;
+  const custom=[...document.querySelectorAll('#test-virtual-form input[type="number"]')];
+  const update=()=>{for(const el of custom)el.disabled=scenario.value!=='custom';};
+  scenario.addEventListener('change',update);update();
+  const copy=document.getElementById('test-copy-journal'),code=document.getElementById('test-journal-command'),note=document.getElementById('test-copy-note');
+  if(copy&&code&&note)copy.addEventListener('click',async()=>{
+    try{await navigator.clipboard.writeText(code.textContent);note.textContent='Command copied.';}
+    catch{note.textContent='Clipboard unavailable. Select and copy the command manually.';}
+  });
+})();
+
+for(const form of document.querySelectorAll('form[data-profile]')){
+ const fields=form.elements;
+ function update(){
+  const v3=fields.version.value==='3',level=fields.level.value;
+  const same=form.dataset.profile===fields.version.value&&form.dataset.address===fields.ip.value;
+  const auth=v3&&level!=='noAuthNoPriv',priv=v3&&level==='authPriv';
+  for(const [key,visible] of Object.entries({user:v3,level:v3,auth,authpass:auth,privacy:priv,privpass:priv,community:!v3})){
+   const input=fields[key];
+   input.closest('label').hidden=!visible;input.disabled=!visible;
+   input.required=visible&&(!same||(key==='authpass'&&form.dataset.level==='noAuthNoPriv')||(key==='privpass'&&form.dataset.level!=='authPriv'));
+  }
+ }
+ form.addEventListener('input',update);form.addEventListener('change',update);update();
+}
+"""
+
+
+def telemetry_response():
+    # Both times originate on this controller, not on the browser workstation.
+    data = ui_rpc("telemetry", {})
+    if not isinstance(data, dict):
+        fail("Invalid telemetry response.")
+    return dict(data, server_time=time.time())
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "PVEUPS"
+    sys_version = ""
+
+    def log_message(self, *args):
+        pass
+
+    def send(self, body, status=200, cookie=None, attachment=None, plain=False, location=None):
+        data = body.encode()
+        self.send_response(status)
+        if location:
+            self.send_header("Location", location)
+        self.send_header(
+            "Content-Type",
+            "text/plain; charset=utf-8" if attachment or plain else "text/html; charset=utf-8",
+        )
+        if attachment:
+            self.send_header("Content-Disposition", 'attachment; filename="' + attachment + '"')
+        self.close_connection = True
+        self.send_header("Connection", "close")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        # no-referrer causes browser form POST Origin to become null.
+        self.send_header("Referrer-Policy", "same-origin")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+        )
+        self.send_header("Content-Length", str(len(data)))
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def valid_host(self):
+        return self.headers.get_all("Host", []) == [self.server.config["bind"] + ":" + str(PORT)]
+
+    def token(self):
+        try:
+            c = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
+            return c["pveups_session"].value if "pveups_session" in c else ""
+        except http.cookies.CookieError:
+            return ""
+
+    def cookie(self, token):
+        return (
+            "pveups_session="
+            + token
+            + "; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age="
+            + ("1800" if token else "0")
+        )
+
+    def render_dashboard(self, csrf, msg="", error=False, result=None, cookie=None):
+        try:
+            self.send(
+                dashboard(
+                    csrf,
+                    ui_rpc("status", {}),
+                    msg,
+                    error,
+                    result,
+                    page=getattr(self, "ui_result_page", "dashboard"),
+                ),
+                cookie=cookie,
+            )
+        except (ValueError, OSError, KeyError):
+            self.send(
+                wrap(
+                    '<section class="error"><h2>Management temporarily unavailable</h2><p>Check the VM console or retry. A long operation may be running.</p><a href="/">Retry</a></section>',
+                    csrf=csrf,
+                ),
+                503,
+                cookie=cookie,
+            )
+
+    def do_GET(self):
+        if self.path in ("/appearance.js", "/layout.js", "/events.js"):
+            if not self.valid_host():
+                return self.send("Invalid Host", 400)
+            if self.path != "/appearance.js" and not self.server.sessions.get(self.token()):
+                return self.send("Unauthorized", 401)
+            payload = (
+                {"/appearance.js": UI_THEME_JS, "/layout.js": UI_LAYOUT_JS, "/events.js": UI_LOG_JS}[
+                    self.path
+                ]
+            ).encode("utf-8")
+            self.send_response(200)
+            self.close_connection = True
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        if self.path in ("/pveups-local.js", "/pveups-local-telemetry"):
+            if not self.valid_host():
+                return self.send("Invalid Host", 400)
+            if not self.server.sessions.get(self.token()):
+                return self.send("Unauthorized", 401)
+            try:
+                if self.path == "/pveups-local.js":
+                    body = LOCAL_DASHBOARD_JS
+                    mime = "application/javascript; charset=utf-8"
+                else:
+                    body = json.dumps(telemetry_response(), allow_nan=False)
+                    mime = "application/json; charset=utf-8"
+            except (ValueError, OSError):
+                return self.send("Telemetry temporarily unavailable", 503)
+            payload = body.encode("utf-8")
+            self.send_response(200)
+            self.close_connection = True
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        if not self.valid_host():
+            return self.send("Invalid Host", 400)
+        csrf = self.server.sessions.get(self.token())
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/login":
+            if csrf:
+                return self.send("", 303, location="/")
+            return self.send(login_page())
+        if not csrf:
+            if path == "/":
+                return self.send(login_page())
+            return self.send("", 303, cookie=self.cookie(""), location="/login")
+        if path == "/action":
+            return self.send("", 303, location="/")
+        if path != "/":
+            return self.send("Not found", 404)
+        self.render_dashboard(csrf)
+
+    def do_POST(self):
+        # Read only a bounded body before rejecting an otherwise well-framed
+        # request, so clients receive a clean 403 rather than a TCP reset.
+        if (
+            self.headers.get_all("Transfer-Encoding", [])
+            or len(self.headers.get_all("Content-Length", [])) != 1
+        ):
+            return self.send("Unsupported request framing", 400)
+        try:
+            n = int(self.headers.get("Content-Length", "-1"))
+            if not 0 <= n <= LIMIT:
+                return self.send("Request too large", 413)
+            raw = self.rfile.read(n)
+            if len(raw) != n:
+                raise ValueError()
+        except (ValueError, OSError):
+            return self.send("Invalid request body", 400)
+        if not self.valid_host() or self.headers.get_all("Origin", []) != [
+            "https://" + self.server.config["bind"] + ":" + str(PORT)
+        ]:
+            return self.send("Invalid origin", 403)
+        if self.headers.get("Content-Type", "").split(";")[0] != "application/x-www-form-urlencoded":
+            return self.send("Unsupported form encoding", 415)
+        try:
+            f = urllib.parse.parse_qs(
+                raw.decode(), keep_blank_values=True, max_num_fields=32, strict_parsing=True
+            )
+            if any(len(v) != 1 for v in f.values()):
+                raise ValueError()
+            f = {k: v[0] for k, v in f.items()}
+        except (ValueError, UnicodeError):
+            return self.send("Invalid form", 400)
+        if self.path == "/login":
+            if not self.server.sessions.attempt(self.client_address[0]):
+                return self.send(login_page("Too many attempts. Try again in one minute."), 429)
+            valid = check_password(f.get("password", ""), auth_record())
+            if not valid or f.get("username") != "admin":
+                return self.send(login_page("Incorrect username or password."), 401)
+            self.server.sessions.remove(self.token())
+            token, csrf = self.server.sessions.create()
+            return self.render_dashboard(csrf, cookie=self.cookie(token))
+        token = self.token()
+        csrf = self.server.sessions.get(token)
+        if not csrf:
+            if self.path in ("/probe", "/logs"):
+                return self.send("Session expired", 401, plain=True)
+            return self.send("", 303, cookie=self.cookie(""), location="/login")
+        if self.path not in ("/action", "/probe", "/logs"):
+            return self.send("Not found", 404)
+        if not hmac.compare_digest(csrf.encode(), f.pop("csrf", "").encode()):
+            return self.send("Invalid or expired session / CSRF token", 403)
+        action = f.pop("action", "")
+        self.ui_result_page = ui_action_route(action, f.pop("_ui_page", ""))
+        if action == "save_management":
+            f["client"] = self.client_address[0]
+        if self.path == "/logs":
+            if action != "logs":
+                return self.send("Invalid log action.", 400, plain=True)
+            try:
+                return self.send(str(ui_rpc("logs", {})), plain=True)
+            except (ValueError, OSError, KeyError) as e:
+                return self.send(
+                    str(e) if isinstance(e, ValueError) else "Log service unavailable.", 422, plain=True
+                )
+        # A probe endpoint is read-only; never dispatch an arbitrary form action.
+        if self.path == "/probe" or (action == "save_ups" and f.get("probe") == "yes"):
+            if action != "save_ups":
+                return self.send("Invalid UPS test action.", 400)
+            f["probe"] = "yes"
+            try:
+                result = local_probe_rpc(f)
+                return self.send(str(result), plain=True)
+            except (ValueError, OSError, KeyError) as e:
+                # Only broker-defined validation/diagnostic messages are returned.
+                message = (
+                    str(e) if isinstance(e, ValueError) else "Local maintenance service unavailable."
+                )
+                return self.send(message, 422, plain=True)
+        if action in (
+            "manual_shutdown",
+            "enable_protection",
+            "password",
+            "save_management",
+            "save_ssh",
+        ) and not self.server.sessions.attempt(self.client_address[0]):
+            return self.send("Authorization rate limited. Wait one minute.", 429)
+        if action == "logout":
+            self.server.sessions.remove(token)
+            return self.send(login_page(), cookie=self.cookie(""))
+        try:
+            if action == "download_rollback":
+                result = ui_rpc("rollback_script", f)
+                name = "pveups-rollback-" + str(ipaddress.IPv4Address(result["ip"])) + ".sh"
+                return self.send(
+                    "#!/bin/bash\nbash -s -- --remove <<'PVEUPS_HOST_SCRIPT'\n"
+                    + result["script"]
+                    + "PVEUPS_HOST_SCRIPT\n",
+                    attachment=name,
+                )
+            if action == "download":
+                result = rpc("enroll", f)
+                name = "pveups-enroll-" + str(ipaddress.IPv4Address(result["ip"])) + ".sh"
+                return self.send(result["script"], attachment=name)
+            result = ui_rpc(action, f)
+            if action == "password":
+                self.server.sessions.clear()
+                return self.send(login_page("Password updated. Sign in again."), cookie=self.cookie(""))
+            return self.render_dashboard(csrf, result if isinstance(result, str) else "", result=result)
+        except (ValueError, OSError, KeyError) as e:
+            message = (
+                str(e) if isinstance(e, ValueError) else "Management operation failed or timed out."
+            )
+            if action == "manual_shutdown":
+                message += " Check the host independently before sending another request."
+            return self.render_dashboard(csrf, message, True)
+
+
+def serve():
+    s = settings()
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(WCFG / "tls.crt", WCFG / "tls.key")
+    with Server((s["bind"], PORT), Handler, ctx, s) as server:
+        server.live_settings = True
+        server.serve_forever()
+
+
+def backup_files():
+    b = Path("/var/backups/pveups")
+    if b.is_symlink():
+        fail("Unsafe backup directory.")
+    b.mkdir(mode=0o700, exist_ok=True)
+    if b.stat().st_uid != 0 or b.stat().st_mode & 0o077:
+        fail("Unsafe backup permissions.")
+    return b, sorted(b.glob("pveups-*.tar.gz"))
+
+
+def backup():
+    b, files = backup_files()
+    if len(files) >= 10:
+        fail("Ten local backups already exist. Archive or remove old backups from the VM console.")
+    import tarfile
+
+    name = (
+        "pveups-"
+        + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        + "-"
+        + secrets.token_hex(4)
+        + ".tar.gz"
+    )
+    fd, tmp = tempfile.mkstemp(dir=b, prefix=".backup-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            with tarfile.open(fileobj=f, mode="w:gz") as archive:
+                for p in (core().CFG, WCFG):
+                    archive.add(p, arcname=str(p).lstrip("/"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, b / name)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return (
+        "Private backup created: "
+        + str(b / name)
+        + "\nContains sensitive keys and credentials; root-only access, not encrypted."
+    )
+
+
+def selftest():
+    import unittest
+    from unittest.mock import patch
+
+    class Tests(unittest.TestCase):
+        def test_password(self):
+            rec = password_record("test password 12345")
+            self.assertTrue(check_password("test password 12345", rec))
+            self.assertFalse(check_password("wrong", rec))
+            self.assertNotIn("test password", json.dumps(rec))
+
+        def test_sessions(self):
+            s = Sessions()
+            t, c = s.create()
+            self.assertEqual(s.get(t), c)
+            self.assertTrue(all(s.attempt("192.0.2.1") for _ in range(5)))
+            self.assertFalse(s.attempt("192.0.2.1"))
+            s.remove(t)
+            self.assertIsNone(s.get(t))
+
+        def test_credential_validation(self):
+            self.assertEqual(credential("A pass!$%&*()", 8), "A pass!$%&*()")
+            for x in (" badpass123 ", "pass#word", "pass\\word", 'pass"word'):
+                self.assertEqual(credential(x, 8), x)
+            for x in ("short", "a\ninjection", "a\tinjection", "pässword"):
+                with self.assertRaises(ValueError):
+                    credential(x, 8)
+
+        def test_sanitized(self):
+            d = default_config()
+            d["ups"] = [
+                {
+                    "ip": "192.0.2.1",
+                    "name": "A",
+                    "version": "3",
+                    "auth": "SHA",
+                    "user": "SECRET",
+                    "authpass": "SECRET",
+                    "privpass": "SECRET",
+                }
+            ]
+            d["nodes"] = [{"ip": "192.0.2.2", "name": "B", "local": True, "hostkey": "SECRET"}]
+            self.assertNotIn("SECRET", json.dumps(sanitized(d)))
+
+        def test_html_escape(self):
+            self.assertNotIn("<script>", field("name", "<script>", '"><script>'))
+            self.assertIn('name="csrf"', form("test", "start", "", "Start"))
+
+        def test_no_live_action(self):
+            with patch("__main__.core"), patch("__main__.draft", return_value=default_config()):
+                with self.assertRaises(ValueError):
+                    perform("shutdown-live", {})
+
+        def test_dashboard(self):
+            d = sanitized(default_config())
+            d.update(
+                monitor=False,
+                firewall=True,
+                settings={"bind": "192.0.2.1", "interface": "eth0", "clients": "192.0.2.0/24"},
+            )
+            p = dashboard("TOKEN", d, "<script>", True)
+            for t in (
+                "UPS management",
+                "Proxmox management",
+                "Shutdown policy",
+                "Actual shutdown",
+                "TOKEN",
+            ):
+                self.assertIn(t, p)
+            self.assertNotIn("<script>", p)
+
+        def test_https_login_and_csrf(self):
+            import http.client
+            from unittest.mock import patch
+
+            with tempfile.TemporaryDirectory() as d:
+                cert = Path(d) / "cert.pem"
+                key = Path(d) / "key.pem"
+                cmd(
+                    [
+                        "openssl",
+                        "req",
+                        "-x509",
+                        "-newkey",
+                        "rsa:2048",
+                        "-nodes",
+                        "-days",
+                        "1",
+                        "-subj",
+                        "/CN=localhost",
+                        "-keyout",
+                        str(key),
+                        "-out",
+                        str(cert),
+                    ]
+                )
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                ctx.load_cert_chain(cert, key)
+                s = {"bind": "127.0.0.1", "clients": "127.0.0.1/32", "interface": "lo"}
+                record = password_record("test password 12345")
+                status = sanitized(default_config())
+                status.update(monitor=False, firewall=True, settings=s)
+                calls = []
+
+                def fake_rpc(action, fields=None):
+                    calls.append(action)
+                    return status if action == "status" else "test action accepted"
+
+                with Server(("127.0.0.1", 0), Handler, ctx, s) as server:
+                    port = server.server_address[1]
+                    origin = "https://127.0.0.1:" + str(port)
+                    t = threading.Thread(target=server.serve_forever, daemon=True)
+                    t.start()
+
+                    def request(method, path, body=None, cookie=None, source=origin):
+                        conn = http.client.HTTPSConnection(
+                            "127.0.0.1", port, context=ssl._create_unverified_context(), timeout=8
+                        )
+                        headers = {"Host": "127.0.0.1:" + str(port)}
+                        if body is not None:
+                            headers.update(
+                                {"Content-Type": "application/x-www-form-urlencoded", "Origin": source}
+                            )
+                        if cookie:
+                            headers["Cookie"] = cookie
+                        conn.request(
+                            method,
+                            path,
+                            urllib.parse.urlencode(body) if body is not None else None,
+                            headers,
+                        )
+                        response = conn.getresponse()
+                        if response.status == 303:
+                            self.assertIn(response.getheader("Location"), ("/login", "/"))
+                        ans = (
+                            response.status,
+                            response.read().decode(),
+                            response.getheader("Set-Cookie"),
+                        )
+                        (
+                            self.assertEqual(response.getheader("Referrer-Policy"), "same-origin")
+                            if path != "/appearance.js"
+                            else self.assertEqual(response.status, 200)
+                        )
+                        conn.close()
+                        return ans
+
+                    try:
+                        with patch("__main__.PORT", port), patch(
+                            "__main__.auth_record", return_value=record
+                        ), patch("__main__.rpc", side_effect=fake_rpc):
+                            self.assertIn("Sign in", request("GET", "/")[1])
+                            self.assertIn("Sign in", request("GET", "/login")[1])
+                            for path in ("/action", "/missing", "/action?old=1"):
+                                self.assertEqual(request("GET", path)[0], 303)
+                            self.assertEqual(request("GET", "/pveups-local-telemetry")[0], 401)
+                            self.assertEqual(request("GET", "/layout.js")[0], 401)
+                            self.assertEqual(request("GET", "/appearance.js")[0], 200)
+                            self.assertEqual(
+                                request("POST", "/action", {"action": "start", "csrf": "bad"})[0], 303
+                            )
+                            self.assertEqual(
+                                request("POST", "/probe", {"action": "save_ups", "csrf": "bad"})[0], 401
+                            )
+                            self.assertEqual(
+                                request("POST", "/logs", {"action": "logs", "csrf": "bad"})[0], 401
+                            )
+                            self.assertEqual(
+                                request(
+                                    "POST",
+                                    "/login",
+                                    {"username": "admin", "password": "test password 12345"},
+                                    source="null",
+                                )[0],
+                                403,
+                            )
+                            self.assertEqual(
+                                request("POST", "/login", {"username": "admin", "password": "wrong"})[0],
+                                401,
+                            )
+                            code, body, cookie = request(
+                                "POST",
+                                "/login",
+                                {"username": "admin", "password": "test password 12345"},
+                            )
+                            self.assertEqual(code, 200)
+                            self.assertIn("Dashboard", body)
+                            self.assertIn("Secure; HttpOnly; SameSite=Strict", cookie)
+                            cookie = cookie.split(";")[0]
+                            token = cookie.split("=", 1)[1]
+                            csrf = server.sessions.get(token)
+                            self.assertEqual(request("GET", "/login", cookie=cookie)[0], 303)
+                            self.assertEqual(request("GET", "/action", cookie=cookie)[0], 303)
+                            self.assertEqual(request("GET", "/missing", cookie=cookie)[0], 404)
+                            self.assertEqual(
+                                request("POST", "/action", {"action": "start", "csrf": "bad"}, cookie)[
+                                    0
+                                ],
+                                403,
+                            )
+                            self.assertEqual(
+                                request(
+                                    "POST",
+                                    "/action",
+                                    {"action": "start", "csrf": csrf},
+                                    cookie,
+                                    "https://wrong.example",
+                                )[0],
+                                403,
+                            )
+                            self.assertNotIn("start", calls)
+                            self.assertIn(
+                                "test action accepted",
+                                request("POST", "/action", {"action": "start", "csrf": csrf}, cookie)[1],
+                            )
+                            self.assertIn("start", calls)
+                            self.assertEqual(
+                                request("POST", "/action", {"action": "logout", "csrf": csrf}, cookie)[
+                                    0
+                                ],
+                                200,
+                            )
+                            self.assertEqual(
+                                request("POST", "/action", {"action": "start", "csrf": csrf}, cookie)[0],
+                                303,
+                            )
+                            self.assertEqual(request("GET", "/action", cookie=cookie)[0], 303)
+                            self.assertEqual(
+                                request("GET", "/pveups-local-telemetry", cookie=cookie)[0], 401
+                            )
+                    finally:
+                        server.shutdown()
+                        t.join(5)
+
+        def test_broker_output_isolation(self):
+            # Exercise the actual broker with a socketpair; mock UID/core and
+            # operation so this test never needs root or modifies the system.
+            import subprocess
+
+            a, b = socket.socketpair()
+            program = """
+import importlib.util, os, sys, tempfile
+from unittest.mock import patch
+spec=importlib.util.spec_from_file_location('web',sys.argv[1])
+w=importlib.util.module_from_spec(spec); spec.loader.exec_module(w)
+class User: pw_uid=os.getuid()
+def operation(*args):
+    print('unstructured Python output',flush=True)
+    import subprocess
+    subprocess.run(['/bin/echo','unstructured child output'],check=True)
+    return 'saved'
+with tempfile.TemporaryFile() as lock:
+    from unittest.mock import mock_open
+    original_open=open
+    def open_test(path,*args,**kwargs):
+        if path=='/run/pveups-web-broker.lock': return original_open(lock.fileno(),'a',closefd=False)
+        return original_open(path,*args,**kwargs)
+    with patch.object(w,'core'),patch.object(w.pwd,'getpwnam',return_value=User()),patch.object(w,'perform',side_effect=operation),patch.object(w,'open',side_effect=open_test,create=True):
+        w.broker()
+"""
+            try:
+                with subprocess.Popen(
+                    [sys.executable, "-c", program, __file__], stdin=b, stdout=b, stderr=subprocess.PIPE
+                ) as child:
+                    b.close()
+                    a.settimeout(5)
+                    a.sendall(b'{"action":"save_ups","fields":{}}\n')
+                    with a.makefile("rb") as reader:
+                        reply = json.loads(reader.readline())
+                    self.assertEqual(reply, {"ok": True, "result": "saved"})
+                    _, err = child.communicate(timeout=5)
+                    self.assertEqual(child.returncode, 0)
+                    self.assertIn(b"unstructured child output", err)
+            finally:
+                a.close()
+                b.close()
+
+        def test_units(self):
+            self.assertIn("User=pveups-web", WEB_UNIT)
+            self.assertIn("NoNewPrivileges=yes", WEB_UNIT)
+            self.assertIn("SocketMode=0660", SOCKET_UNIT)
+            self.assertNotIn("sudo", WEB_UNIT)
+
+    result = unittest.TextTestRunner(verbosity=2).run(
+        unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
+    )
+    if not result.wasSuccessful():
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    try:
+        mode = sys.argv[1]
+        if mode == "serve":
+            serve()
+        elif mode == "broker":
+            broker()
+        elif mode == "install":
+            install(__file__)
+        elif mode == "reset-password":
+            reset_password()
+        elif mode == "self-test":
+            selftest()
+        else:
+            fail("Unknown command.")
+    except (ValueError, RuntimeError, KeyError, IndexError, OSError, sp.SubprocessError) as e:
+        if "mode" in locals() and mode == "serve" and isinstance(e, OSError):
+            print(
+                "PVEUPS web startup: "
+                + type(e).__name__
+                + "; errno="
+                + str(e.errno)
+                + "; "
+                + str(e.strerror or "TLS or socket initialization failed"),
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "PVEUPS web: "
+                + (str(e) if type(e) is ValueError else "Operation failed; inspect VM service status."),
+                file=sys.stderr,
+            )
+        sys.exit(1)

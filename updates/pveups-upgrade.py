@@ -1,0 +1,191 @@
+"""Install a complete verified payload over a compatible managed appliance."""
+
+import contextlib
+import fcntl
+import importlib.util
+import json
+import os
+from pathlib import Path
+import secrets
+import pwd
+import stat
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+BASE = Path(__file__).resolve().parents[1] / "src"
+SYSTEM = Path("/etc/systemd/system")
+PREVIOUS = "0.5.4-local-lab-web"
+
+
+def module(name):
+    spec = importlib.util.spec_from_file_location(name, BASE / (name + ".py"))
+    result = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(result)
+    return result
+
+
+def migrate(data, enabled):
+    # Legacy installers never recorded administrator intent separately.
+    d = dict(data)
+    d.pop("monitor_mode", None)
+    d.pop("external_host", None)
+    d.pop("authorization", None)
+    d.update(
+        protection=False,
+        monitor_enabled=d.get("monitor_enabled", enabled or not d["ups"]),
+        revision=secrets.token_hex(16),
+        generation=secrets.token_hex(16),
+    )
+    for u in d["ups"]:
+        u.setdefault("port", 161)
+        if u["version"] == "3":
+            u.setdefault("level", "authPriv")
+    for n in d["nodes"]:
+        n.pop("receiver", None)
+    return d
+
+
+def checked(path):
+    st = path.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_uid or st.st_mode & 0o022 or st.st_nlink != 1:
+        raise RuntimeError("Unsafe managed file " + str(path))
+    return st
+
+
+def transaction(c, changes, backup, activate, recover):
+    originals = {}
+    for p in changes:
+        mode = checked(p)
+        originals[p] = (p.read_text(), stat.S_IMODE(mode.st_mode), mode.st_gid)
+        c.put(backup / p.name, originals[p][0], 0o600)
+    try:
+        for p, data in changes.items():
+            c.put(p, data, *originals[p][1:])
+        activate()
+    except BaseException:
+        for p, data in originals.items():
+            c.put(p, *data)
+        recover()
+        raise
+
+
+def upgrade(previous, target):
+    c = module("pveups")
+    w = module("pveups-web")
+    w.CORE = c
+    c.root()
+    c.vm_only()
+    c.administrator()
+    if previous != PREVIOUS or target != c.VERSION or c.RUN.exists():
+        raise RuntimeError("Unsupported migration or unexpected legacy marker.")
+    if not w.firewall_ok():
+        raise RuntimeError("Firewall unavailable.")
+    mark = c.CFG / ".managed"
+    config = c.CFG / "config.json"
+    known = c.CFG / "known_hosts"
+    for p in (
+        mark,
+        config,
+        known,
+        w.WCFG / "settings.json",
+        w.WCFG / "auth.json",
+        w.WCFG / "tls.key",
+        w.WCFG / "tls.crt",
+    ):
+        checked(p)
+    if mark.read_text().strip() != previous:
+        raise RuntimeError("Version changed during download.")
+    enabled = sp.run(["systemctl", "is-enabled", "--quiet", "pveups.service"]).returncode == 0
+    running = w.active("pveups.service")
+    d = migrate(json.loads(config.read_text()), enabled or running)
+    w.validate_draft(d)
+    settings = w.settings()
+    pins = ""
+    for n in d["nodes"]:
+        if n.get("hostkey"):
+            key = c.keypath(n["ip"])
+            st = key.lstat()
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_nlink != 1
+                or st.st_uid != pwd.getpwnam(c.MON).pw_uid
+                or st.st_gid != c.group()
+                or stat.S_IMODE(st.st_mode) != 0o400
+            ):
+                raise RuntimeError("Inspect SSH private key ownership and permissions.")
+            pins += n["ip"] + " " + c.keyline(n["hostkey"]) + "\n"
+    if set(pins.splitlines()) != set(known.read_text().splitlines()):
+        raise RuntimeError("Check configured SSH pins.")
+    rules = "delete table inet pveups_guard\n" + c.firewall_text(d, settings)
+    prior = c.capture(["nft", "list", "table", "inet", "pveups_guard"])
+    restore = "delete table inet pveups_guard\n" + prior + "\n"
+    for batch in (rules, restore):
+        w.cmd(["nft", "-c", "-f", "-"], input=batch)
+    changes = {
+        c.APP: (BASE / "pveups.py").read_text(),
+        w.LIB / "pveups-web.py": (BASE / "pveups-web.py").read_text(),
+        c.UNIT: c.SERVICE,
+        c.FWUNIT: c.FW_SERVICE,
+        SYSTEM / "pveups-web.service": w.WEB_UNIT,
+        SYSTEM / "pveups-web-broker.socket": w.SOCKET_UNIT,
+        SYSTEM / "pveups-web-broker@.service": w.BROKER_UNIT,
+        config: json.dumps(d, indent=2) + "\n",
+        mark: target + "\n",
+    }
+    for p in changes:
+        checked(p)
+    backup = Path(tempfile.mkdtemp(prefix="pveups-pre-" + target + "-", dir="/var/backups"))
+    print("Private rollback backup", backup, flush=True)
+    services = ["pveups-web-broker.socket", "pveups-web.service"]
+
+    def start(batch):
+        w.cmd(["systemctl", "daemon-reload"])
+        w.cmd(["nft", "-f", "-"], input=batch)
+        w.cmd(["systemctl", "start", *services])
+
+    def activate():
+        start(rules)
+        w.reconcile(d)
+        time.sleep(2)
+        expected = services + (["pveups.service"] if d["monitor_enabled"] and d["ups"] else [])
+        if (
+            not all(map(w.active, expected))
+            or not w.firewall_ok()
+            or settings["bind"] + ":8443" not in w.cmd(["ss", "-H", "-lnt"]).split()
+        ):
+            raise RuntimeError("Post-update health checks failed.")
+
+    def recover():
+        w.cmd(["systemctl", "stop", "pveups.service", *services])
+        start(restore)
+        w.cmd(["systemctl", "enable" if enabled else "disable", "pveups.service"])
+        if running:
+            w.cmd(["systemctl", "start", "pveups.service"])
+
+    try:
+        w.cmd(["systemctl", "stop", "pveups.service", *services])
+        transaction(c, changes, backup, activate, recover)
+    except BaseException:
+        if not w.active("pveups-web.service") or running and not w.active("pveups.service"):
+            recover()
+        raise
+    print("Upgrade complete. Protection is off. Verify receivers before enabling it.")
+
+
+if __name__ == "__main__":
+    try:
+        with contextlib.ExitStack() as stack:
+            for path in ("/run/lock/pveups-web-broker.lock", "/run/pveups-web-broker.lock"):
+                fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                stack.callback(os.close, fd)
+                if os.fstat(fd).st_uid != 0:
+                    raise RuntimeError("Unsafe broker lock.")
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            upgrade(*sys.argv[1:])
+    except Exception as exc:
+        print(
+            "Upgrade failed. Check service state from the console.", type(exc).__name__, file=sys.stderr
+        )
+        sys.exit(1)

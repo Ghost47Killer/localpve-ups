@@ -1,0 +1,391 @@
+"""Offline production contracts. No host, SNMP, firewall or system service access."""
+
+from pathlib import Path
+import contextlib
+import copy
+import importlib.util
+import io
+import json
+import os
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch, Mock
+
+
+def module(path):
+    spec = importlib.util.spec_from_file_location(path, path + ".py")
+    obj = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(obj)
+    return obj
+
+
+c = module("src/pveups")
+w = module("src/pveups-web")
+m = module("updates/pveups-upgrade")
+w.CORE = c
+settings = dict(interface="ens18", bind="192.0.2.1", clients="192.0.2.0/24", ssh_enabled=True)
+ups = dict(
+    ip="192.0.2.10",
+    version="3",
+    name="Eaton",
+    auth="MD5",
+    privacy="DES",
+    user="test-user",
+    authpass="test-password",
+    privpass="test-private",
+)
+node = dict(ip="192.0.2.30", name="PVE", hostkey="pin", receiver="live", local=False)
+battery = dict(source=5, seconds=60, battery_status=2, charge=20, runtime=60)
+utility = dict(battery, source=3, seconds=0)
+
+
+class Release(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.d = w.default_config()
+        self.d.update(ups=[ups.copy()], nodes=[node.copy()])
+        self.stub = lambda obj, name, **kwargs: stack.enter_context(patch.object(obj, name, **kwargs))
+        self.stub(c, "STATE", new=self.tmp)
+        self.stub(c, "CFG", new=self.tmp)
+        self.stub(c, "keyline", return_value="pin")
+        self.stub(c, "firewall_apply_config")
+        self.stub(w, "settings", return_value=settings)
+        self.stub(w, "draft", side_effect=lambda: copy.deepcopy(self.d))
+        self.stub(w, "write_config", side_effect=lambda new: self.d.update(copy.deepcopy(new)))
+        self.stub(w, "cmd")
+        self.stub(w, "active", return_value=True)
+        self.stub(w, "auth_record", return_value={})
+        self.stub(w, "check_password", return_value=True)
+        self.stub(w, "monitor_command")
+        self.stub(w, "testing_save", side_effect=lambda x: x)
+        self.stub(c, "ssh", side_effect=AssertionError("No SSH"))
+        self.stub(c.sp, "run", side_effect=AssertionError("No subprocess"))
+
+    def test_prompts(self):
+        w.cmd.return_value = json.dumps(
+            [
+                dict(
+                    ifname="ens18",
+                    addr_info=[dict(local=settings["bind"], prefixlen=24, scope="global")],
+                )
+            ]
+        )
+        for text, expected in [
+            ("", "192.0.2.0/24"),
+            ("192.0.2.7", "192.0.2.7/32"),
+            ("\x1b[200~192.0.2.7/24\x1b[201~", "192.0.2.0/24"),
+            ("192.0.2.0/24,198.51.100.5", "192.0.2.0/24,198.51.100.5/32"),
+        ]:
+            with patch(
+                "builtins.input", side_effect=["x", "\x1b[200~1\x1b[201~", "0.0.0.0/0", "bad", text]
+            ), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(w.select_management(), dict(settings, clients=expected))
+        with self.assertRaises(ValueError):
+            w.normalize_clients("0.0.0.0/1,128.0.0.0/1")
+
+    def test_ssh_toggle(self):
+        state = settings.copy()
+        w.settings.return_value = state
+        self.stub(w, "grp")
+        self.stub(c, "put", side_effect=lambda path, text, *a: state.update(json.loads(text)))
+        for value in ("no", "yes"):
+            w.perform("save_ssh", {"enabled": value})
+            self.assertEqual(
+                "tcp dport 22" in c.firewall_text(dict(ups=[], nodes=[]), state), value == "yes"
+            )
+        w.cmd.assert_not_called()
+
+    def test_profiles(self):
+        for level in ("authPriv", "authNoPriv", "noAuthNoPriv"):
+            u = w.ups_from_form(self.d, dict(ups, level=level, port="1161"))
+            lines = c.profile(u)
+            self.assertEqual("defAuthPassphrase" in lines, level != "noAuthNoPriv")
+            self.assertEqual("defPrivPassphrase" in lines, level == "authPriv")
+
+            def fake(argv, **kw):
+                self.assertEqual(argv[0], "/usr/bin/snmpget")
+                self.assertIn("udp:192.0.2.10:1161", argv)
+                self.assertIn(level, argv)
+                for k in ("user", "authpass", "privpass"):
+                    self.assertNotIn(ups[k], str(argv) + str(w.sanitized(self.d)))
+                return Mock(returncode=0, stdout="42")
+
+            c.sp.run.side_effect = fake
+            self.assertEqual(c.snmp(u, [".1"]), [42])
+        self.assertIn("defCommunity", c.profile(dict(version="2c", community="read-only")))
+        for change in [dict(port=0), dict(level="bogus"), dict(privpass="short"), dict(auth="bad")]:
+            with self.assertRaises(RuntimeError):
+                c.profile(dict(ups, **change))
+
+    def test_firewall(self):
+        rules = c.firewall_text(dict(ups=[dict(ups, port=1161)], nodes=[node]), settings)
+        self.assertEqual(rules.count("policy drop"), 3)
+        self.assertIn('meta skuid "pveups-monitor" ip daddr 192.0.2.10 udp dport 1161', rules)
+        self.assertIn("ip daddr . udp dport @probe_ups", rules)
+        self.assertNotIn("udp dport 161 ", rules)
+        with self.assertRaises(RuntimeError):
+            c.firewall_text(self.d, dict(settings, interface='x" drop'))
+
+    def test_first_save_edit_remove(self):
+        self.d.update(ups=[], nodes=[])
+        for address in ("192.0.2.10", "192.0.2.11", "192.0.2.11"):
+            w.perform("save_ups", dict(ups, ip=address))
+            w.cmd.assert_called_with(["systemctl", "enable", "--now", "pveups.service"])
+        w.perform("remove_ups", dict(ip="192.0.2.11", confirm="yes"))
+        w.cmd.assert_called_with(["systemctl", "enable", "--now", "pveups.service"])
+        self.assertFalse(self.d["protection"])
+        w.perform("remove_ups", dict(ip=ups["ip"], confirm="yes"))
+        w.cmd.assert_called_with(["systemctl", "disable", "--now", "pveups.service"])
+        self.assertTrue(self.d["monitor_enabled"])
+
+    def test_preference(self):
+        w.perform("stop", {})
+        w.perform("save_ups", ups)
+        w.perform("save_node", node)
+        self.assertFalse(self.d["monitor_enabled"])
+        w.cmd.assert_called_with(["systemctl", "disable", "--now", "pveups.service"])
+        w.perform("start_ups", {})
+        self.assertTrue(self.d["monitor_enabled"])
+
+    def test_pin_preserves_monitor(self):
+        (self.tmp / "keys").mkdir()
+        c.keypath(node["ip"]).touch()
+        w.monitor_command.return_value = "live"
+        self.assertIn("Shutdown capability verified", w.perform("pin", node))
+        self.assertNotIn("stop", str(w.cmd.call_args_list))
+
+    def test_safe_verification(self):
+        for cap, expected in [
+            ((0, c.CAPABILITY), "live"),
+            ((126, "PVEUPS_REJECTED"), "legacy"),
+            ((255, ""), "unverified"),
+        ]:
+            c.ssh.side_effect = [
+                (0, "PVEUPS_CHECK_SAFE"),
+                cap,
+                (126, "PVEUPS_REJECTED"),
+                (126, "PVEUPS_REJECTED"),
+            ]
+            self.assertEqual(c.verify_node(node), expected)
+        for call in c.ssh.call_args_list:
+            self.assertIn(call.args[1], ("check", "capabilities-v1", "pveups-denial-check", ""))
+
+    def test_manual(self):
+        self.d.update(ups=[])
+        f = dict(ip=node["ip"], revision=self.d["revision"], phrase=node["ip"], confirm="yes")
+        for change in [dict(phrase=""), dict(revision="stale"), dict(confirm="")]:
+            with self.assertRaises(ValueError):
+                w.perform("manual_shutdown", dict(f, **change))
+        w.monitor_command.assert_not_called()
+        w.monitor_command.side_effect = TimeoutError()
+        self.assertIn("UNCONFIRMED", str(w.perform("manual_shutdown", f)))
+        with self.assertRaises(ValueError):
+            w.perform("manual_shutdown", f)
+        w.monitor_command.assert_called_once_with("manual-internal", node["ip"], timeout=25)
+
+    def test_protection(self):
+        f = dict(phrase="ENABLE", revision=self.d["revision"], confirm="yes")
+        with self.assertRaises(ValueError):
+            w.perform("enable_protection", {})
+        w.monitor_command.return_value = '["legacy"]'
+        with self.assertRaises(ValueError):
+            w.perform("enable_protection", f)
+        w.monitor_command.return_value = '["live"]'
+        w.perform("enable_protection", f)
+        self.assertTrue(self.d["protection"])
+        w.perform("disable_protection", {})
+        self.assertFalse(self.d["protection"])
+        self.assertTrue(self.d["monitor_enabled"])
+        w.cmd.assert_called_with(["systemctl", "enable", "--now", "pveups.service"])
+
+    def test_incident_restart(self):
+        self.d.update(protection=True, authorization="test", ups=[ups, dict(ups, ip="192.0.2.11")])
+
+        def answer(n, command):
+            if command == c.POWER:
+                self.assertIsNotNone(c.read_state()["sent"])
+                return 0, "PVEUPS_ACCEPTED_V1"
+            return 0, c.CAPABILITY
+
+        c.ssh.side_effect = answer
+        for index, r in enumerate([battery] * 5 + [utility, battery, utility, utility] + [battery] * 3):
+            c.automatic_step(self.d, c.read_state(), [(ups["ip"], utility), ("192.0.2.11", r)], index)
+        self.assertEqual(len(c.read_state()["incidents"]), 2)
+        self.assertEqual(sum(x.args[1] == c.POWER for x in c.ssh.call_args_list), 2)
+
+    def test_parallel_partial(self):
+        self.d["nodes"] = [dict(node, ip="192.0.2." + str(i), local=i == 3) for i in (3, 4, 5)]
+        barrier = threading.Barrier(2)
+        done = []
+
+        def send(n, command):
+            if command == c.POWER:
+                return 0, "PVEUPS_ACCEPTED_V1"
+            if not n["local"]:
+                barrier.wait(3)
+            done.append(n["ip"])
+            return (255, "") if n["ip"].endswith("4") else (0, c.CAPABILITY)
+
+        c.ssh.side_effect = send
+        results = c.live_dispatch(self.d)
+        self.assertEqual(done[-1], "192.0.2.3")
+        self.assertIn("NOT SENT", results[0][1])
+        self.assertEqual(str(results).count("ACCEPTED"), 2)
+
+    def test_virtual(self):
+        for (
+            scenario
+        ) in "normal outage battery runtime emergency short recovery loss offline wrong_ack invalid duplicate ups_only custom".split():
+            self.assertEqual(c.simulation_report(self.d, scenario)["status"], "PASS")
+        c.ssh.assert_not_called()
+
+    def test_expiry(self):
+        sessions = w.Sessions()
+        token, _ = sessions.create()
+        with patch("time.monotonic", return_value=float("inf")):
+            self.assertIsNone(sessions.get(token))
+
+    def test_migration(self):
+        for active in (True, False):
+            data = m.migrate(dict(ups=[ups.copy()], nodes=[node.copy()], monitor_mode="cluster"), active)
+            self.assertFalse(data["protection"])
+            self.assertEqual(data["monitor_enabled"], active)
+            self.assertEqual(data["ups"][0], dict(ups, level="authPriv", port=161))
+            self.assertNotIn("receiver", data["nodes"][0])
+            self.assertEqual(data["nodes"][0]["hostkey"], "pin")
+
+    def test_installed_lineages(self):
+        # Exercise the actual updater against complete on-disk fixtures with
+        # different prior source, replacing only privileged system calls.
+        for name, value in [
+            ("APP", self.tmp / "pveups.py"),
+            ("UNIT", self.tmp / "pveups.service"),
+            ("FWUNIT", self.tmp / "pveups-firewall.service"),
+        ]:
+            self.stub(c, name, new=value)
+        self.stub(w, "LIB", new=self.tmp)
+        self.stub(w, "WCFG", new=self.tmp)
+        self.stub(m, "SYSTEM", new=self.tmp)
+        self.stub(m, "module", side_effect=lambda name: c if name == "pveups" else w)
+        self.stub(c, "root")
+        self.stub(c, "vm_only")
+        self.stub(c, "administrator")
+        self.stub(c, "capture", return_value="old rules")
+        self.stub(c, "put", side_effect=lambda path, value, *args: path.write_text(value))
+        self.stub(m, "checked", side_effect=lambda path: path.stat())
+        self.stub(m.time, "sleep")
+        self.stub(m.tempfile, "mkdtemp", return_value=str(self.tmp / "backup"))
+        (self.tmp / "backup").mkdir()
+        c.sp.run.side_effect = None
+        c.sp.run.return_value.returncode = 0
+        w.cmd.return_value = "192.0.2.1:8443"
+        old = dict(w.POLICY, ups=[ups], nodes=[], monitor_mode="ups")
+        files = [
+            "auth.json",
+            "tls.crt",
+            "tls.key",
+            "settings.json",
+            "incident.json",
+            "pveups-web.service",
+            "pveups-web-broker.socket",
+            "pveups-web-broker@.service",
+            "pveups.service",
+            "pveups-firewall.service",
+        ]
+        for name in files:
+            (self.tmp / name).write_text("original")
+        for lineage in ("local-patched", "fresh"):
+            (self.tmp / ".managed").write_text(m.PREVIOUS)
+            (self.tmp / "config.json").write_text(json.dumps(old))
+            (self.tmp / "known_hosts").write_text("")
+            c.APP.write_text(lineage)
+            (self.tmp / "pveups-web.py").write_text(lineage)
+            m.upgrade(m.PREVIOUS, c.VERSION)
+            self.assertEqual((self.tmp / "backup/pveups.py").read_text(), lineage)
+            self.assertEqual(c.APP.read_text(), Path("src/pveups.py").read_text())
+            self.assertEqual((self.tmp / ".managed").read_text().strip(), "1.0.0")
+            for name in files[:5]:
+                self.assertEqual((self.tmp / name).read_text(), "original")
+            self.assertEqual(
+                json.loads((self.tmp / "config.json").read_text())["ups"][0]["authpass"], ups["authpass"]
+            )
+
+    def test_allowlist_lockout(self):
+        with self.assertRaisesRegex(ValueError, "current browser"):
+            w.perform(
+                "save_management",
+                dict(
+                    client="192.0.2.8",
+                    confirm="yes",
+                    management="ens18|192.0.2.1",
+                    clients="198.51.100.1",
+                ),
+            )
+        c.firewall_apply_config.assert_not_called()
+
+    def test_crash_after_intent(self):
+        self.d.update(protection=True, authorization="test")
+        self.stub(c, "live_dispatch", side_effect=RuntimeError("power interrupted"))
+        low = [(ups["ip"], dict(battery, battery_status=3))]
+        with self.assertRaises(RuntimeError):
+            c.automatic_step(self.d, c.read_state(), low, 1)
+        c.automatic_step(self.d, c.read_state(), low, 2)
+        c.live_dispatch.assert_called_once()
+        self.assertIn("unconfirmed", c.read_state()["sent"]["results"])
+
+    def test_no_ambiguous_replay(self):
+        c.ssh.side_effect = [(0, c.CAPABILITY), TimeoutError()]
+        self.assertIn("UNCONFIRMED", c.deliver(node))
+        self.assertEqual([call.args[1] for call in c.ssh.call_args_list], ["capabilities-v1", c.POWER])
+
+    def test_manual_denial(self):
+        fields = dict(confirm="yes", ip=node["ip"], phrase=node["ip"], revision=self.d["revision"])
+        w.check_password.return_value = False
+        with self.assertRaises(ValueError):
+            w.perform("manual_shutdown", fields)
+        w.check_password.return_value = True
+        self.d["nodes"][0]["receiver"] = "legacy"
+        with self.assertRaises(ValueError):
+            w.perform("manual_shutdown", fields)
+        w.monitor_command.assert_not_called()
+
+    def test_monitor_ups_only(self):
+        (self.tmp / "config.json").write_text(json.dumps(self.d))
+        self.stub(c, "read_ups", side_effect=TimeoutError())
+        self.stub(c, "local_metrics_loop")
+        self.stub(c.time, "sleep", side_effect=InterruptedError())
+        with self.assertRaises(InterruptedError):
+            c.monitor()
+        self.assertIsNone(json.loads((self.tmp / "telemetry.json").read_text())["readings"][ups["ip"]])
+        c.ssh.assert_not_called()
+
+    def test_update_rollback(self):
+        file = self.tmp / "app"
+        file.write_text("previous")
+        self.stub(m, "checked", return_value=file.stat())
+        self.stub(c, "put", side_effect=lambda p, v, *a: p.write_text(v))
+        backup = self.tmp / "private"
+        backup.mkdir()
+        recover = Mock()
+        with self.assertRaises(RuntimeError):
+            m.transaction(c, {file: "next"}, backup, Mock(side_effect=RuntimeError()), recover)
+        self.assertEqual(file.read_text(), "previous")
+        self.assertEqual((backup / "app").read_text(), "previous")
+        recover.assert_called_once()
+
+    def test_install_rollback(self):
+        file = self.tmp / "new"
+        file.touch()
+        directory = self.tmp / "config"
+        directory.mkdir()
+        c.sp.run.side_effect = None
+        c.rollback_install([file], [file], [directory], {})
+        self.assertFalse(file.exists() or directory.exists())
+        self.assertIn("daemon-reload", str(c.sp.run.call_args_list))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

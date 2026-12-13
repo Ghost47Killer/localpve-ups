@@ -9,7 +9,7 @@ import threading
 import time
 from playwright.sync_api import sync_playwright, expect
 
-def verify(source, status, low_battery=False, redesign=False, delivery=False):
+def verify(source, status, low_battery=False, redesign=False, delivery=False, production=False):
     ns={'__name__':'telemetry_fixture'}
     exec(compile(source,'telemetry-fixture','exec'),ns)
     with tempfile.TemporaryDirectory() as td:
@@ -18,6 +18,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False):
         ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.load_cert_chain(cert,key)
         config={'bind':'127.0.0.1','interface':'lo','clients':'127.0.0.1/32','ssh_enabled':True}
         status=dict(status,settings=config,monitor=True,mode='ups')
+        if production: status=dict(status,revision='revision',nodes=[{'ip':'192.0.2.20','name':'Fixture PVE','pinned':True,'local':False,'receiver':'live'}],firewall=True)
         if delivery: status=dict(status,nodes=[{'ip':'192.0.2.20','name':'Fixture PVE','pinned':True,'local':True}],firewall=True)
         address=status['ups'][0]['ip']
         mode={'age':2,'failure':False,'running':True,'missing':False}
@@ -25,6 +26,12 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False):
         def rpc(action,fields=None):
             calls.append(action)
             if action=='status': return status
+            if production and action=='manual_shutdown':
+                assert fields==dict(ip='192.0.2.20',revision='revision',current='test password 12345',phrase='192.0.2.20',confirm='yes')
+                return 'SYNTHETIC — ACCEPTED'
+            if production and action=='save_ups':
+                assert fields['probe']=='yes' and fields['port']=='161'
+                return 'Read-only probe complete'
             if delivery and action=='testing_run':
                 assert fields=={'scenario':'shutdown_delivery','ip':'192.0.2.20','confirm':'yes'},fields
                 return 'SYNTHETIC FIXTURE — shutdown_delivery — PASS\nReceiver acknowledgment: PVEUPS_ACK_DRY_RUN'
@@ -59,7 +66,52 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False):
                     expect(page.locator('#online-count')).to_have_text('1 / 1')
                     data=page.request.get(origin+'/pveups-local-telemetry').json()
                     assert 0<=data['server_time']-data['telemetry']['at']<5,data
+                    if production:
+                        expect(page.locator('header')).not_to_contain_text('LAB')
+                        page.locator('#dashboard [data-dialog=add-ups]').click()
+                        modal=page.locator('#ui-dialog')
+                        expect(modal).to_be_visible()
+                        expect(modal.locator('[name=port]')).to_have_value('161')
+                        level=modal.locator('[name=level]')
+                        expect(level).to_have_value('authPriv')
+                        for selection,auth,priv in [('authPriv',True,True),('authNoPriv',True,False),('noAuthNoPriv',False,False)]:
+                            level.select_option(selection)
+                            for key,shown in [('authpass',auth),('privpass',priv)]:
+                                control=modal.locator('[name='+key+']')
+                                assert control.is_visible()==shown and control.evaluate('x=>x.required')==shown
+                        modal.locator('[name=version]').select_option('2c')
+                        expect(level).to_be_hidden()
+                        for k,v in [('name','Device'),('ip','192.0.2.90'),('community','fixture')]:
+                            modal.locator('[name='+k+']').fill(v)
+                        modal.locator('[data-local-probe]').click()
+                        expect(modal.locator('.local-probe-result')).to_contain_text('probe complete')
+                        page.locator('#ui-dialog-close').click()
+                        page.locator('#dashboard [data-dialog=add-node]').click()
+                        expect(modal.locator('input[name=ip]')).to_be_visible()
+                        page.locator('#ui-dialog-close').click()
+                        page.locator('nav a[data-nav=protection]').click()
+                        expect(page.locator('#protection')).not_to_contain_text('Simulation')
+                        page.locator('[data-subnav=policy]').click()
+                        expect(page.get_by_role('button',name='Enable protection')).to_be_visible()
                     page.locator('nav a[data-nav=testing]').click()
+                    if production:
+                        page.set_viewport_size({'width':390,'height':844})
+                        assert page.locator('#testing').evaluate('x=>x.scrollWidth<=x.clientWidth+1')
+                        page.locator('#theme-toggle').click()
+                        assert page.locator('html').get_attribute('data-theme')=='light'
+                        page.locator('#theme-toggle').click()
+                        page.locator('#test-virtual-form select').select_option('custom')
+                        expect(page.locator('#test-virtual-form [name=charge]')).to_be_enabled()
+                        panel=page.locator('#actual-shutdown')
+                        panel.locator('button.danger').click()
+                        assert 'manual_shutdown' not in calls
+                        panel.locator('[name=phrase]').fill('192.0.2.20')
+                        panel.locator('[name=current]').fill('test password 12345')
+                        panel.locator('[name=confirm]').check()
+                        panel.locator('button.danger').click()
+                        expect(page.locator('[data-result-route=testing]')).to_contain_text('SYNTHETIC')
+                        assert calls.count('manual_shutdown')==1
+                        page.set_viewport_size({'width':1440,'height':900})
                     if low_battery:
                         section=page.locator('#low-battery-test')
                         expect(section).to_be_visible()
@@ -133,7 +185,13 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False):
                     server.sessions.clear()
                     expect(page.locator('form[action="/login"]')).to_be_visible(timeout=12000)
                     assert not errors,errors
-                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry'}),calls
+                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry','manual_shutdown','save_ups'} if production else {'status','telemetry'}),calls
                     browser.close()
             finally: server.shutdown();worker.join(5)
     print('PASS: actual authenticated HTTPS + browser DOM, clock skew, genuine staleness, missing reading, broker failure/recovery, stopped monitoring, session expiry; no physical transport.')
+
+
+if __name__=='__main__':
+    verify(Path('src/pveups-web.py').read_text(),
+           dict(ups=[dict(ip='192.0.2.10',name='Demo',version='3')],policy=dict(poll=5,charge=30,runtime=10,confirm=3,loss_timeout=0)),
+           production=True)

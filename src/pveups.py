@@ -1,0 +1,1883 @@
+#!/usr/bin/python3
+"""PVEUPS monitoring engine and restricted enrollment."""
+
+import concurrent.futures as cf
+import grp
+import ipaddress
+import inspect
+import json
+import logging
+import os
+from pathlib import Path
+import pwd
+import re
+import shlex
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+VERSION = "1.0.0"
+APP = Path("/usr/local/libexec/pveups.py")
+CFG = Path("/etc/pveups")
+STATE = Path("/var/lib/pveups")
+RUN = Path("/run/pveups-live")
+MON = "pveups-monitor"
+HOST = "pveups"
+HB = Path("/var/lib/pveups-host")
+SHELL = Path("/usr/local/libexec/pveups-receiver")
+RULE = Path("/etc/sudoers.d/pveups")
+MATCH = Path("/etc/ssh/sshd_config.d/00-pveups.conf")
+KEYDIR = HB / ".ssh"
+AUTHKEY = KEYDIR / "authorized_keys"
+ARM = Path("/run/pveups-host-armed")
+UNIT = Path("/etc/systemd/system/pveups.service")
+FWUNIT = Path("/etc/systemd/system/pveups-firewall.service")
+LOG = logging.getLogger("pveups")
+OIDS = {"battery_status": "2.1", "seconds": "2.2", "runtime": "2.3", "charge": "2.4", "source": "4.1"}
+PREFIX = ".1.3.6.1.2.1.33.1."
+RECEIVER = """#!/bin/sh
+# Forced login shell. Legacy requests always remain inert.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH
+reject() { /usr/bin/logger -t pveups -- 'Rejected unauthorized SSH request'; printf 'PVEUPS_REJECTED\n'; exit 126; }
+[ "$#" -eq 2 ] && [ "$1" = '-c' ] && [ "$2" = 'pveups-receiver' ] || reject
+case "${SSH_ORIGINAL_COMMAND-}" in check|capabilities-v1|pveups-poweroff-v1) ;; *) reject;; esac
+/usr/bin/sudo -n -l -- /usr/bin/systemctl poweroff >/dev/null 2>&1 || { printf 'PVEUPS_SUDO_DENIED\n'; exit 1; }
+if [ "$SSH_ORIGINAL_COMMAND" = check ]; then
+    /usr/bin/logger -t pveups -- 'Authenticated check; sudo policy matched' || exit 1
+    printf 'PVEUPS_CHECK_SAFE\n'
+elif [ "$SSH_ORIGINAL_COMMAND" = capabilities-v1 ]; then
+    printf 'PVEUPS_CAP_GRACEFUL_V1\n'
+elif [ "$SSH_ORIGINAL_COMMAND" = pveups-poweroff-v1 ]; then
+    /usr/bin/logger -t pveups -- 'Authorized graceful poweroff requested' || exit 1
+    /usr/bin/sudo -n -- /usr/bin/systemctl poweroff </dev/null >/dev/null 2>&1 || exit 1
+    printf 'PVEUPS_ACCEPTED_V1\n'
+fi
+"""
+SERVICE = """[Unit]
+Description=PVEUPS isolated UPS monitor
+Wants=network-online.target
+BindsTo=pveups-firewall.service
+After=network-online.target pveups-firewall.service
+[Service]
+Type=simple
+User=pveups-monitor
+Group=pveups-monitor
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/pveups.py monitor
+Restart=on-failure
+RestartSec=5
+UMask=0077
+StateDirectory=pveups
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+[Install]
+WantedBy=multi-user.target
+"""
+FW_SERVICE = """[Unit]
+Description=PVEUPS dedicated VM network allowlist
+After=nftables.service
+Before=pveups.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/pveups.py firewall-apply
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def run(args, **kw):
+    return sp.run([str(x) for x in args], check=True, text=True, **kw)
+
+
+def capture(args, **kw):
+    return run(args, stdout=sp.PIPE, stderr=sp.PIPE, **kw).stdout.strip()
+
+
+def say(s):
+    print(s, flush=True)
+
+
+def fail(s):
+    raise RuntimeError(s)
+
+
+def root():
+    if os.geteuid() != 0:
+        fail("Run as root (sudo).")
+
+
+def administrator():
+    root()
+    try:
+        uid = int(os.environ.get("SUDO_UID", ""))
+        user = pwd.getpwuid(uid)
+    except (ValueError, KeyError):
+        fail("Invoke the installer from a normal administrator account.")
+    if uid <= 0 or user.pw_name != os.environ.get("SUDO_USER") or user.pw_name in (MON, HOST):
+        fail("Invalid invoking administrator.")
+    if not Path(user.pw_dir).is_absolute() or user.pw_dir == "/root":
+        fail("Administrator must have an absolute non-root home directory.")
+    return user
+
+
+SAVE_ENROLL = r"""
+import os, sys, tempfile
+from pathlib import Path
+directory=Path(sys.argv[1])/'pveups-enrollment'
+os.umask(0o077)
+directory.mkdir(mode=0o700,exist_ok=True)
+if directory.is_symlink() or directory.stat().st_uid!=os.getuid() or directory.stat().st_mode & 0o077:
+    raise SystemExit('Enrollment directory must be owned by you, mode 0700, and not a symlink.')
+target=directory/sys.argv[2]
+data=sys.stdin.read()
+if target.is_symlink():
+    raise SystemExit('Refusing symlink enrollment file.')
+if target.exists():
+    if not target.is_file() or target.stat().st_uid!=os.getuid() or target.stat().st_mode & 0o077 or target.read_text()!=data:
+        raise SystemExit('Existing enrollment differs or is unsafe; archive it privately before retrying.')
+else:
+    fd,tmp=tempfile.mkstemp(prefix='.enroll-',dir=directory)
+    try:
+        with os.fdopen(fd,'w') as f:
+            f.write(data); f.flush(); os.fsync(f.fileno())
+        os.chmod(tmp,0o700)
+        os.link(tmp,target)
+    finally:
+        os.unlink(tmp)
+print(target)
+"""
+
+
+def save_enrollment(admin, addr, payload):
+    return capture(
+        [
+            "runuser",
+            "-u",
+            admin.pw_name,
+            "--",
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            SAVE_ENROLL,
+            admin.pw_dir,
+            "pveups-enroll-" + addr + ".sh",
+        ],
+        input=payload,
+    )
+
+
+FORWARD_CONF = Path("/etc/sysctl.d/90-pveups-forwarding.conf")
+FORWARD_TEXT = "# Managed by PVEUPS; dedicated VM only.\nnet.ipv4.ip_forward = 0\nnet.ipv6.conf.all.forwarding = 0\n"
+
+
+def disable_forwarding():
+    root()
+    vm_only()
+    if FORWARD_CONF.is_symlink() or (FORWARD_CONF.exists() and FORWARD_CONF.read_text() != FORWARD_TEXT):
+        fail("Unmanaged forwarding configuration; inspect before continuing.")
+    put(FORWARD_CONF, FORWARD_TEXT)
+    run(["sysctl", "-p", FORWARD_CONF])
+    for name in ("net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding"):
+        if capture(["sysctl", "-n", name]) != "0":
+            fail("IP forwarding remains enabled.")
+
+
+def vm_only():
+    if Path("/usr/bin/pveversion").exists() or Path("/etc/pve").exists():
+        fail("This command is for the isolated Debian VM, not a PVE host.")
+    if capture(["systemd-detect-virt", "--vm"]) == "none":
+        fail("Expected a virtual machine.")
+
+
+def host_only():
+    if not Path("/usr/bin/pveversion").is_file():
+        fail("Run on a Proxmox VE host.")
+
+
+def prompt(s, default=None):
+    v = input(s + (f" [{default}]" if default is not None else "") + ": ").strip()
+    if not v and default is not None:
+        return str(default)
+    if not v:
+        fail("Empty input.")
+    return v
+
+
+def yes(s, default=False):
+    a = input(s + (" [Y/n]: " if default else " [y/N]: ")).strip().lower()
+    return a in ("y", "yes") or (not a and default)
+
+
+def ip(s):
+    a = ipaddress.IPv4Address(s)
+    if a.is_unspecified or a.is_multicast or a.is_loopback or a.is_link_local or int(a) == 0xFFFFFFFF:
+        fail("Expected a unicast management IPv4 address.")
+    return str(a)
+
+
+def number(s, lo, hi):
+    n = int(s)
+    if not lo <= n <= hi:
+        fail(f"Expected {lo}–{hi}.")
+    return n
+
+
+def keyline(s):
+    a = s.split()
+    if len(a) < 2 or a[0] != "ssh-ed25519" or not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", a[1]):
+        fail("Expected an Ed25519 public key.")
+    k = " ".join(a[:2])
+    capture(["ssh-keygen", "-lf", "/dev/stdin"], input=k + "\n")
+    return k
+
+
+def group():
+    return grp.getgrnam(MON).gr_gid
+
+
+def mkdir_mode(p, mode):
+    p.mkdir(mode=mode)
+    p.chmod(mode)  # Explicitly restore intended mode despite umask 077.
+
+
+def put(p, data, mode=0o644, gid=0):
+    p = Path(p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix="." + p.name + ".", dir=p.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            os.fchmod(f.fileno(), mode)
+            os.fchown(f.fileno(), 0, gid)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(name, p)
+        dirfd = os.open(p.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def load():
+    c = json.loads((CFG / "config.json").read_text())
+    validate(c)
+    return c
+
+
+def validate(c):
+    if not c["ups"] or not c["nodes"]:
+        fail("At least one UPS and one node required.")
+    if len(c["ups"]) > 16 or len(c["nodes"]) > 32:
+        fail("Limit: 16 UPS / 32 nodes.")
+    for xs in (c["ups"], c["nodes"]):
+        ids = [ip(x["ip"]) for x in xs]
+        if len(set(ids)) != len(ids):
+            fail("Duplicate endpoint.")
+    if sum(bool(n["local"]) for n in c["nodes"]) > 1:
+        fail("Only one VM-hosting node allowed.")
+    if set(x["ip"] for x in c["ups"]) & set(x["ip"] for x in c["nodes"]):
+        fail("UPS and host IPs overlap.")
+    number(c["poll"], 5, 60)
+    number(c["charge"], 1, 100)
+    number(c["runtime"], 1, 120)
+    number(c["confirm"], 2, 10)
+    number(c["loss_timeout"], 0, 3600)
+    if 0 < c["loss_timeout"] < 30:
+        fail("Loss timeout must be zero or at least 30 s.")
+    for u in c["ups"]:
+        profile(u)
+    return c
+
+
+def install_dependencies():
+    packages = ("python3", "openssh-client", "snmp", "nftables", "openssl")
+    say("\n===== INSTALLING REQUIRED DEPENDENCIES =====")
+    say("  python3        - application runtime")
+    say("  openssh-client - secure Proxmox communication")
+    say("  snmp           - UPS monitoring")
+    say("  nftables       - VM firewall")
+    say("  openssl        - HTTPS certificate generation")
+    say("Temporary access to Debian package repositories is required.")
+    say("Updating package lists...")
+    run(["apt-get", "update"])
+    say("Installing required packages...")
+    run(["apt-get", "install", "-y", "--no-install-recommends", *packages])
+    say("Dependencies ready.\n")
+
+
+def vm_init(source):
+    root()
+    vm_only()
+    administrator()
+    if RUN.exists():
+        fail("Disarm the VM before installing or updating.")
+    if sp.run(["systemctl", "is-active", "--quiet", "pveups-firewall.service"]).returncode == 0:
+        fail("Disable the PVEUPS firewall for maintenance before reinstalling.")
+    if any(p.is_symlink() for p in (CFG, STATE, APP, UNIT, FWUNIT, CFG / ".managed")):
+        fail("Unexpected symlink in managed paths.")
+    if not (CFG / ".managed").is_file() and any(p.exists() for p in (APP, UNIT, FWUNIT)):
+        fail("Existing unmanaged application or units; inspect before installing.")
+    if CFG.exists() or STATE.exists():
+        fail("Existing PVEUPS directories. Refusing reinstallation.")
+    try:
+        pwd.getpwnam(MON)
+        fail("Existing unmanaged service account.")
+    except KeyError:
+        pass
+    run(
+        [
+            "useradd",
+            "--system",
+            "--user-group",
+            "--no-create-home",
+            "--home-dir",
+            str(STATE),
+            "--shell",
+            "/usr/sbin/nologin",
+            MON,
+        ]
+    )
+    mkdir_mode(CFG, 0o750)
+    os.chown(CFG, 0, group())
+    mkdir_mode(CFG / "keys", 0o750)
+    os.chown(CFG / "keys", 0, group())
+    STATE.mkdir(mode=0o700)
+    os.chown(STATE, pwd.getpwnam(MON).pw_uid, group())
+    disable_forwarding()
+    if not APP.parent.exists():
+        mkdir_mode(APP.parent, 0o755)
+    put(APP, Path(source).read_text(), 0o755)
+    put(UNIT, SERVICE)
+    put(FWUNIT, FW_SERVICE)
+    put(CFG / ".managed", VERSION + "\n", 0o600)
+    run(["systemctl", "daemon-reload"])
+    say("Monitoring engine installed. Preparing web management.")
+    return True
+
+
+def keypath(addr):
+    return CFG / "keys" / ip(addr)
+
+
+def vm_key(addr):
+    root()
+    vm_only()
+    addr = ip(addr)
+    p = keypath(addr)
+    if not p.exists():
+        run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "pveups-" + addr, "-f", p])
+        os.chown(p, 0, group())
+        p.chmod(0o440)
+    say(capture(["runuser", "-u", MON, "--", "ssh-keygen", "-y", "-f", p]))
+    say("\nVM source IP for this host:")
+    run(["ip", "-4", "route", "get", addr])
+
+
+def verify_ssh_policy(lines):
+    effective = dict(line.split(" ", 1) for line in lines if " " in line)
+    required = {
+        "pubkeyauthentication": "yes",
+        "kbdinteractiveauthentication": "no",
+        "hostbasedauthentication": "no",
+        "gssapiauthentication": "no",
+        "authorizedkeyscommand": "none",
+        "trustedusercakeys": "none",
+        "forcecommand": "none",
+        "permituserenvironment": "no",
+        "strictmodes": "yes",
+        "usepam": "yes",
+        "permittunnel": "no",
+    }
+    for k, v in required.items():
+        if effective.get(k) != v:
+            fail(f"Existing SSH policy incompatible: {k} (requires {v}). No SSH changes will be made.")
+    if effective.get("authenticationmethods") not in ("any", "publickey"):
+        fail("Existing SSH authentication methods require review.")
+    keys = effective.get("authorizedkeysfile", "").split()
+    if (
+        not keys
+        or ".ssh/authorized_keys" not in keys
+        or not set(keys) <= {".ssh/authorized_keys", ".ssh/authorized_keys2"}
+    ):
+        fail("Existing SSH authorized-key paths are not the expected local per-user paths.")
+    if not set(word for line in lines if line.startswith("acceptenv ") for word in line.split()[1:]) <= {
+        "LANG",
+        "LC_*",
+        "COLORTERM",
+        "NO_COLOR",
+    }:
+        fail("Custom SSH AcceptEnv policy requires review.")
+
+
+def host_verify(src):
+    run(["sshd", "-t"])
+    verify_ssh_policy(capture(["sshd", "-T", "-C", f"user={HOST},host={src},addr={src}"]).splitlines())
+    account = pwd.getpwnam(HOST)
+    if (
+        account.pw_shell != str(SHELL)
+        or account.pw_dir != str(HB)
+        or len(os.getgrouplist(HOST, account.pw_gid)) != 1
+    ):
+        fail("Unexpected account home, shell or supplemental groups.")
+    shadow = [
+        line.split(":")[1]
+        for line in Path("/etc/shadow").read_text().splitlines()
+        if line.split(":", 1)[0] == HOST
+    ]
+    if len(shadow) != 1 or not shadow[0].startswith("!"):
+        fail("Local password is not locked.")
+    for p in (HB, KEYDIR, AUTHKEY, SHELL, RULE, HB / ".managed"):
+        st = p.lstat()
+        if p.is_symlink() or st.st_uid != 0 or st.st_mode & 0o022:
+            fail(f"Unsafe ownership or permissions: {p}")
+    if not AUTHKEY.read_text().startswith(
+        f'from="{src}",restrict,command="pveups-receiver" ssh-ed25519 '
+    ):
+        fail("Unexpected authorized key policy.")
+    if len(AUTHKEY.read_text().splitlines()) != 1 or (KEYDIR / "authorized_keys2").exists():
+        fail("Unexpected additional authorized keys.")
+    run(["visudo", "-c"])
+    listing = capture(["sudo", "-l", "-U", HOST])
+    say(listing)
+    commands = listing.split("may run the following commands", 1)
+    if (
+        len(commands) != 2
+        or commands[1].split(":", 1)[-1].strip() != "(root) NOPASSWD: /usr/bin/systemctl poweroff"
+    ):
+        fail("Unexpected effective sudo permissions; refusing setup.")
+    capture(["sudo", "-l", "-U", HOST, "--", "/usr/bin/systemctl", "poweroff"])
+    for cmd in (
+        ["/usr/bin/systemctl", "reboot"],
+        ["/usr/bin/systemctl", "poweroff", "--force"],
+        ["/bin/sh"],
+        ["/usr/bin/pvecm", "expected", "1"],
+    ):
+        if (
+            sp.run(
+                ["sudo", "-l", "-U", HOST, "--", *cmd], stdout=sp.DEVNULL, stderr=sp.DEVNULL
+            ).returncode
+            == 0
+        ):
+            fail("Unexpected sudo authorization.")
+
+
+def ensure_host_sudo():
+    import shutil
+
+    if shutil.which("sudo") and shutil.which("visudo"):
+        say("[OK] sudo already installed.")
+        return
+    if shutil.which("sudo") or shutil.which("visudo"):
+        fail("Incomplete sudo installation; repair the package before enrollment.")
+    if not shutil.which("apt-get"):
+        fail("APT unavailable; cannot install the required sudo package.")
+    say("[DEPENDENCY] sudo is missing; installing from configured APT repositories.")
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    try:
+        run(["apt-get", "-o", "APT::Update::Error-Mode=any", "update"], env=env)
+        run(
+            [
+                "apt-get",
+                "-o",
+                "DPkg::Lock::Timeout=30",
+                "install",
+                "-y",
+                "--no-install-recommends",
+                "--no-remove",
+                "sudo",
+            ],
+            env=env,
+        )
+    except sp.CalledProcessError:
+        fail(
+            "sudo installation failed. Check the host APT repositories, subscription, connectivity and package locks. No repository changes were made."
+        )
+    if not shutil.which("sudo") or not shutil.which("visudo"):
+        fail("sudo package did not provide the required executables.")
+    say("[OK] sudo installed.")
+
+
+def host_setup(src=None, key=None, target=None):
+    root()
+    host_only()
+    os.environ["LC_ALL"] = "C"
+    import shutil
+
+    say("[1/4] Detecting Proxmox host and prerequisites")
+    for c in ("sshd", "ssh-keygen", "systemctl", "ip", "ss", "useradd", "userdel", "passwd", "logger"):
+        if not shutil.which(c):
+            fail("Missing host prerequisite: " + c + ". No SSH or cluster settings changed.")
+    src = ip(src or prompt("PVEUPS VM management source IPv4"))
+    key = keyline(key or prompt("Paste VM public key"))
+    say("Host: " + capture(["hostname"]) + " | " + capture(["pveversion"]))
+    say("Controller source: " + src)
+    if target is not None:
+        target = ip(target)
+        addresses = [
+            line.split()[3].split("/")[0]
+            for line in capture(["ip", "-4", "-o", "addr", "show"]).splitlines()
+            if len(line.split()) >= 4
+        ]
+        if target not in addresses:
+            fail("Wrong Proxmox node: target IP not assigned locally.")
+        say("Target: " + target + " | TCP 22")
+    say("Return route: " + capture(["ip", "-4", "route", "get", src]))
+    run(["sshd", "-t"])
+    sockets = capture(["ss", "-H", "-lnt"]).splitlines()
+    listeners = {line.split()[3] for line in sockets if len(line.split()) > 3}
+    if not ({"0.0.0.0:22", "*:22", "[::]:22"} & listeners or (target and target + ":22" in listeners)):
+        fail("No compatible SSH listener on TCP 22. Check the host SSH configuration; no changes made.")
+    hostkey = keyline(Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text())
+    say("[2/4] Checking sudo dependency")
+    ensure_host_sudo()
+    run(["visudo", "-c"])
+    if (HB / ".managed").is_file() and not MATCH.exists() and not MATCH.is_symlink():
+        # A repeated enrollment is accepted only if it is precisely the existing managed installation.
+        if (
+            (HB / ".managed").read_text().strip() != src
+            or AUTHKEY.read_text() != f'from="{src}",restrict,command="pveups-receiver" {key}\n'
+            or SHELL.read_text() != RECEIVER
+            or RULE.read_text() != "pveups ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff\n"
+        ):
+            fail(
+                "Existing enrollment differs; remove using the original saved script before reenrolling."
+            )
+        host_verify(src)
+        say("Existing matching enrollment verified. HOST public key:")
+        say(hostkey)
+        return
+    for p in (HB, SHELL, RULE, MATCH):
+        if p.exists() or p.is_symlink():
+            fail(
+                f"Existing {p}; refusing to overwrite. If installed with v0.2.0, remove with that version first."
+            )
+    try:
+        pwd.getpwnam(HOST)
+        fail("Existing account; refusing to modify it.")
+    except KeyError:
+        pass
+    # Preflight checks again after account creation to account for Match User/Group rules.
+    say("[3/4] Creating restricted local enrollment (no SSH reload or cluster edits)")
+    made_user = False
+    made_home = False
+    try:
+        ARM.unlink(missing_ok=True)
+        HB.mkdir(mode=0o755)
+        made_home = True
+        HB.chmod(0o755)
+        KEYDIR.mkdir(mode=0o755)
+        KEYDIR.chmod(0o755)
+        put(HB / ".managed", src + "\n", 0o600)
+        if not SHELL.parent.exists():
+            SHELL.parent.mkdir(mode=0o755, parents=True)
+            SHELL.parent.chmod(0o755)
+        if (
+            SHELL.parent.is_symlink()
+            or SHELL.parent.stat().st_uid != 0
+            or SHELL.parent.stat().st_mode & 0o022
+        ):
+            fail("Unsafe receiver directory; inspect " + str(SHELL.parent))
+        put(SHELL, RECEIVER, 0o755)
+        run(
+            [
+                "useradd",
+                "--system",
+                "--user-group",
+                "--no-create-home",
+                "--home-dir",
+                HB,
+                "--shell",
+                SHELL,
+                HOST,
+            ]
+        )
+        made_user = True
+        run(["passwd", "-l", HOST])
+        put(AUTHKEY, f'from="{src}",restrict,command="pveups-receiver" {key}\n', 0o644)
+        verify_ssh_policy(
+            capture(["sshd", "-T", "-C", f"user={HOST},host={src},addr={src}"]).splitlines()
+        )
+        put(RULE, "pveups ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff\n", 0o440)
+        run(["sudo", "-n", "-u", HOST, "--", "/usr/bin/test", "-x", str(SHELL)])
+        run(["sudo", "-n", "-u", HOST, "--", "/usr/bin/test", "-r", str(AUTHKEY)])
+        say("[4/4] Verifying restricted account and sudo policy")
+        host_verify(src)
+    except BaseException:
+        for p in (RULE, SHELL, AUTHKEY, HB / ".managed"):
+            p.unlink(missing_ok=True)
+        if made_user:
+            sp.run(["userdel", HOST], check=False)
+        if made_home:
+            if KEYDIR.exists():
+                KEYDIR.rmdir()
+            HB.rmdir()
+        raise
+    say(
+        "LIVE RECEIVER: authorized requests initiate graceful shutdown. SSH daemon configuration unchanged.\nCopy this HOST public key from the trusted console:"
+    )
+    say(hostkey)
+
+
+def managed_receiver():
+    import hashlib
+
+    return (
+        SHELL.read_text() == RECEIVER
+        or hashlib.sha256(SHELL.read_bytes()).hexdigest()
+        == "b2129674a12b155ce4cd6c89bd60f3bddd686afe448cd7100aa41a5256e102c4"
+    )
+
+
+def host_remove():
+    root()
+    host_only()
+    import shutil
+
+    if MATCH.exists() or MATCH.is_symlink() or (HB / "authorized_keys").exists():
+        fail("Old host installation detected; use its original installer to remove it.")
+    expected = {HB, KEYDIR, AUTHKEY, SHELL, RULE, HB / ".managed"}
+    for p in expected:
+        if p.is_symlink() or not p.exists() or p.lstat().st_uid != 0 or p.lstat().st_mode & 0o022:
+            fail("Enrollment file missing or unsafe; refusing automatic removal: " + str(p))
+    if (
+        not HB.is_dir()
+        or not KEYDIR.is_dir()
+        or set(HB.iterdir()) != {KEYDIR, HB / ".managed"}
+        or set(KEYDIR.iterdir()) != {AUTHKEY}
+    ):
+        fail("Unexpected contents in the managed enrollment directory; inspect before removal.")
+    if (
+        not SHELL.is_file()
+        or not managed_receiver()
+        or not RULE.is_file()
+        or RULE.read_text() != "pveups ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff\n"
+    ):
+        fail(
+            "Receiver or sudo rule differs from this managed version; refusing to overwrite or delete it."
+        )
+    account = pwd.getpwnam(HOST)
+    if (
+        account.pw_dir != str(HB)
+        or account.pw_shell != str(SHELL)
+        or len(os.getgrouplist(HOST, account.pw_gid)) != 1
+    ):
+        fail("Unexpected account properties; inspect before removal.")
+    for name in ("visudo", "userdel"):
+        if not shutil.which(name):
+            fail("Missing removal prerequisite: " + name)
+    run(["visudo", "-c"])
+    say("===== PVEUPS ENROLLMENT ROLLBACK =====")
+    say(
+        "Remove the dedicated account, public key, receiver and exact sudo rule. Keep shared packages and existing SSH configuration."
+    )
+    if not yes("Remove dedicated PVEUPS account and rules?", False):
+        say("Cancelled; no changes made.")
+        return
+    AUTHKEY.unlink()
+    RULE.unlink()
+    run(["visudo", "-c"])
+    run(["userdel", HOST])
+    ARM.unlink(missing_ok=True)
+    SHELL.unlink()
+    (HB / ".managed").unlink()
+    KEYDIR.rmdir()
+    HB.rmdir()
+    say("[OK] PVEUPS enrollment removed. No SSH daemon restart or cluster changes.")
+    say("Remove the node from the controller after confirming this result.")
+
+
+def enrollment_text(target, src, key):
+    # Embed only the host-side prerequisites, setup, validation and removal.
+    header = """import os, pwd, re, ipaddress, subprocess as sp, sys, tempfile
+from pathlib import Path
+HOST='pveups'
+HB=Path('/var/lib/pveups-host')
+SHELL=Path('/usr/local/libexec/pveups-receiver')
+RULE=Path('/etc/sudoers.d/pveups')
+MATCH=Path('/etc/ssh/sshd_config.d/00-pveups.conf')
+KEYDIR=HB/'.ssh'
+AUTHKEY=KEYDIR/'authorized_keys'
+ARM=Path('/run/pveups-host-armed')
+"""
+    header += "RECEIVER=" + repr(RECEIVER) + "\n"
+    header += "TARGET, SOURCE, PUBLIC_KEY = " + repr((target, src, key)) + "\n"
+    for fn in (
+        run,
+        capture,
+        say,
+        fail,
+        root,
+        host_only,
+        prompt,
+        yes,
+        ip,
+        keyline,
+        put,
+        verify_ssh_policy,
+        host_verify,
+        ensure_host_sudo,
+        host_setup,
+        managed_receiver,
+        host_remove,
+    ):
+        header += "\n" + inspect.getsource(fn) + "\n"
+    header += "\ndef say(s):\n    color=''\n    if sys.stdout.isatty() and os.environ.get('TERM')!='dumb' and 'NO_COLOR' not in os.environ:\n        if s.startswith(('[1/4]','[2/4]','[3/4]','[4/4]')): color='36'\n        elif s.startswith(('[OK]','Existing matching')): color='32'\n        elif s.startswith(('[DEPENDENCY]','LIVE RECEIVER:')): color='33'\n        elif s.startswith(('Host:','Controller source:','Target:','Return route:')): color='94'\n    print(('\\033['+color+'m'+s+'\\033[0m') if color else s,flush=True)\n"
+    header += """
+if __name__=='__main__':
+    try:
+        root(); host_only()
+        addresses=[line.split()[3].split('/')[0] for line in capture(['ip','-4','-o','addr','show']).splitlines() if len(line.split())>=4]
+        if TARGET not in addresses: fail('Wrong Proxmox node: target IP not assigned locally.')
+        if sys.argv[1:]==['--remove']:
+            paths=(HB,SHELL,RULE,MATCH)
+            if not any(p.exists() or p.is_symlink() for p in paths):
+                try: pwd.getpwnam(HOST)
+                except KeyError:
+                    say('[OK] No PVEUPS enrollment found; nothing to remove.'); sys.exit(0)
+                fail('Unexpected existing account; refusing removal.')
+            if not (HB/'.managed').is_file() or (HB/'.managed').read_text().strip()!=SOURCE or AUTHKEY.read_text()!=f'from="{SOURCE}",restrict,command="pveups-receiver" {PUBLIC_KEY}\\n':
+                fail('Enrollment does not match this script; refusing removal.')
+            host_remove()
+        elif not sys.argv[1:]:
+            say('PVEUPS graceful shutdown enrollment: '+TARGET+' from '+SOURCE)
+            if not yes('Authorize this controller key to request real poweroff?',False): fail('Cancelled.')
+            host_setup(SOURCE,PUBLIC_KEY,TARGET)
+        else: fail('Usage: enrollment script [--remove]')
+    except (RuntimeError,ValueError,KeyError,OSError,sp.SubprocessError) as e:
+        print('ERROR:',str(e),file=sys.stderr); sys.exit(1)
+"""
+    return (
+        "#!/bin/bash\nset -Eeuo pipefail\numask 077\nexport PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C\nclear 2>/dev/null || true\nif [[ $EUID != 0 ]]; then\n  command -v sudo >/dev/null || { echo 'sudo missing: use the Proxmox root console; the script will install sudo automatically'; exit 1; }\n  sudo -v\nfi\ncommand -v python3 >/dev/null || { echo 'Python 3 required; no packages installed'; exit 1; }\nwork=$(mktemp -d)\ntrap 'rm -rf -- \"$work\"' EXIT\ncat > \"$work/enroll.py\" <<'PVEUPS_HOST_PY'\n"
+        + header
+        + 'PVEUPS_HOST_PY\nif [[ $EUID == 0 ]]; then\n  /usr/bin/python3 -I "$work/enroll.py" "$@" </dev/tty\nelse\n  sudo -- /usr/bin/python3 -I "$work/enroll.py" "$@" </dev/tty\nfi\n'
+    )
+
+
+def vm_enroll(addr):
+    root()
+    vm_only()
+    admin = administrator()
+    addr = ip(addr)
+    if not (CFG / ".managed").is_file():
+        fail("Run vm-init first.")
+    vm_key(addr)
+    route = json.loads(capture(["ip", "-j", "-4", "route", "get", addr]))
+    if len(route) != 1:
+        fail("Ambiguous route to node.")
+    src = ip(route[0].get("prefsrc") or route[0].get("src") or "")
+    key = keyline(capture(["runuser", "-u", MON, "--", "ssh-keygen", "-y", "-f", keypath(addr)]))
+    payload = enrollment_text(addr, src, key)
+    dest = save_enrollment(admin, addr, payload)
+    say("Enrollment script saved: " + dest)
+    say(
+        "Copy the entire block below to the intended Proxmox console (root or sudo administrator). Save the enrollment file for removal."
+    )
+    say("bash <<'PVEUPS_HOST_SCRIPT'\n" + payload + "PVEUPS_HOST_SCRIPT")
+
+
+def snmp_token(v):
+    if not isinstance(v, str) or not 1 <= len(v) <= 255 or not all(32 <= ord(c) < 127 for c in v):
+        fail("Invalid SNMP credential; use printable ASCII without control characters.")
+    # Net-SNMP double-quoted config strings support escaping quotes and backslashes.
+    return json.dumps(v, ensure_ascii=True)
+
+
+def profile(u):
+    number(u.get("port", 161), 1, 65535)
+    if u["version"] == "2c":
+        return {"defVersion": "2c", "defCommunity": snmp_token(u["community"])}
+    if u["version"] != "3":
+        fail("Invalid SNMP version.")
+    level = u.get("level", "authPriv")
+    if level not in ("authPriv", "authNoPriv", "noAuthNoPriv"):
+        fail("Invalid security level.")
+    lines = {"defVersion": "3", "defSecurityName": snmp_token(u["user"]), "defSecurityLevel": level}
+    if level != "noAuthNoPriv":
+        if u["auth"] not in ("SHA", "SHA-256", "MD5") or len(u["authpass"]) < 8:
+            fail("Invalid authentication profile.")
+        lines.update(defAuthType=u["auth"], defAuthPassphrase=snmp_token(u["authpass"]))
+    if level == "authPriv":
+        if u.get("privacy", "AES") not in ("AES", "DES") or len(u["privpass"]) < 8:
+            fail("Invalid privacy profile.")
+        lines.update(defPrivType=u.get("privacy", "AES"), defPrivPassphrase=snmp_token(u["privpass"]))
+    return lines
+
+
+def snmp(u, oids, numeric=True):
+    with tempfile.TemporaryDirectory(prefix="pveups-snmp-") as d:
+        conf = Path(d) / "snmp.conf"
+        lines = profile(u)
+        conf.write_text("".join(k + " " + v + "\n" for k, v in lines.items()))
+        conf.chmod(0o600)
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "LC_ALL": "C",
+            "HOME": d,
+            "SNMPCONFPATH": d,
+            "SNMP_PERSISTENT_DIR": d,
+            "MIBS": "",
+        }
+        security = []
+        for key, flag in [("defSecurityLevel", "-l"), ("defAuthType", "-a"), ("defPrivType", "-x")]:
+            if key in lines:
+                security.extend([flag, lines[key]])
+        result = sp.run(
+            [
+                "/usr/bin/snmpget",
+                "-v",
+                u["version"],
+                *security,
+                "-Oqve",
+                "-t",
+                "2",
+                "-r",
+                "1",
+                "udp:" + ip(u["ip"]) + ":" + str(number(u.get("port", 161), 1, 65535)),
+                *oids,
+            ],
+            text=True,
+            capture_output=True,
+            timeout=8,
+            env=env,
+        )
+        if result.returncode:
+            fail("SNMP request failed (check credentials, ACL, routing and MIB support).")
+        out = result.stdout.strip().splitlines()
+        if len(out) != len(oids) or any("No Such" in x for x in out):
+            fail("Incomplete UPS MIB response.")
+        if numeric:
+            if not all(re.fullmatch(r"[0-9]+", x.strip()) for x in out):
+                fail("Unexpected non-integer UPS value.")
+            return [int(x) for x in out]
+        return out
+
+
+def read_ups(u):
+    r = dict(zip(OIDS, snmp(u, [PREFIX + s + ".0" for s in OIDS.values()])))
+    return validate_reading(r)
+
+
+def validate_reading(r):
+    if not isinstance(r, dict) or any(type(r.get(k)) is not int for k in OIDS):
+        fail("Invalid UPS reading.")
+    if (
+        r["battery_status"] not in (2, 3, 4)
+        or r["source"] not in (1, 2, 3, 4, 5, 6, 7)
+        or not 0 <= r["charge"] <= 100
+        or not 0 <= r["runtime"] <= 10080
+        or r["seconds"] < 0
+    ):
+        fail("Invalid UPS reading.")
+    if r["source"] == 1:
+        fail("Unknown UPS output source.")
+    if r["source"] == 3 and r["seconds"] > 0:
+        fail("Inconsistent utility-power reading.")
+    return r
+
+
+def ssh(n, command):
+    if command not in ("check", "capabilities-v1", "pveups-denial-check", "", POWER):
+        fail("Invalid SSH request.")
+    a = ip(n["ip"])
+    args = [
+        "/usr/bin/ssh",
+        "-F",
+        "/dev/null",
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "PreferredAuthentications=publickey",
+        "-o",
+        "PasswordAuthentication=no",
+        "-o",
+        "IdentityAgent=none",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "GlobalKnownHostsFile=/dev/null",
+        "-o",
+        f"UserKnownHostsFile={CFG}/known_hosts",
+        "-o",
+        "HostKeyAlgorithms=ssh-ed25519",
+        "-o",
+        "UpdateHostKeys=no",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "ConnectTimeout=4",
+        "-o",
+        "ConnectionAttempts=1",
+        "-o",
+        "LogLevel=ERROR",
+        "-i",
+        str(keypath(a)),
+        HOST + "@" + a,
+        command,
+    ]
+    try:
+        p = sp.run(args, text=True, capture_output=True, timeout=8)
+        return p.returncode, p.stdout.removesuffix("\n")
+    except (sp.TimeoutExpired, OSError, UnicodeError):
+        return 255, ""
+
+
+def parallel(items, fn):
+    if not items:
+        return []
+    with cf.ThreadPoolExecutor(max_workers=len(items)) as ex:
+        return list(ex.map(fn, items))
+
+
+POWER = "pveups-poweroff-v1"
+CAPABILITY = "PVEUPS_CAP_GRACEFUL_V1"
+
+
+def verify_node(n):
+    # No reboot, shutdown, quorum or other potentially destructive probes.
+    if not n.get("hostkey"):
+        return "unverified"
+    if ssh(n, "check") != (0, "PVEUPS_CHECK_SAFE"):
+        return "unverified"
+    result = ssh(n, "capabilities-v1")
+    denied = (126, "PVEUPS_REJECTED")
+    if result not in ((0, CAPABILITY), denied):
+        return "unverified"
+    for probe in ("pveups-denial-check", ""):
+        if ssh(n, probe) != denied:
+            return "unverified"
+    return "legacy" if result == denied else "live"
+
+
+def deliver(n):
+    # First recheck capability over pinned SSH, even after successful enrollment.
+    # The last step is deliberately outside every retry loop.
+    try:
+        if (
+            n.get("receiver") != "live"
+            or not n.get("hostkey")
+            or ssh(n, "capabilities-v1") != (0, CAPABILITY)
+        ):
+            return "NOT SENT — capability or SSH unavailable"
+    except Exception:
+        return "NOT SENT — preflight failed"
+    try:
+        if ssh(n, POWER) == (0, "PVEUPS_ACCEPTED_V1"):
+            return "SENT — ACCEPTED — physical poweroff unverified"
+    except Exception:
+        pass
+    return "SEND ATTEMPTED — DELIVERY UNCONFIRMED — verify independently, no automatic retry"
+
+
+def live_dispatch(c, deliver_one=deliver):
+    def target(n):
+        outcome = deliver_one(n)
+        if deliver_one is deliver:
+            LOG.warning("Shutdown %s %s", n["ip"], outcome)
+        return n["ip"], outcome
+
+    results = []
+    for local in (False, True):
+        results.extend(parallel([n for n in c["nodes"] if n["local"] == local], target))
+    return results
+
+
+def evaluate(c, history, addr, r, now):
+    h = history.setdefault(
+        addr, {"battery_count": 0, "threshold_count": 0, "last_battery": None, "confirmed": False}
+    )
+    if r is not None:
+        try:
+            validate_reading(r)
+        except RuntimeError:
+            h.update(threshold_count=0, battery_count=0)
+            return False, "invalid reading"
+    if r is None:
+        h["threshold_count"] = 0
+        h["battery_count"] = 0
+        last = h["last_battery"]
+        elapsed = now - last if last is not None else -1
+        return (
+            bool(c["loss_timeout"] and h["confirmed"] and elapsed >= c["loss_timeout"]),
+            "communication lost during confirmed outage",
+        )
+    on = r["source"] == 5
+    if not on:
+        # Other sources (bypass, booster, reducer, off) do not establish battery outage.
+        h.update(battery_count=0, threshold_count=0, last_battery=None, confirmed=False)
+        return False, "not on battery"
+    h["battery_count"] += 1
+    h["last_battery"] = now
+    if h["battery_count"] >= 2:
+        h["confirmed"] = True
+    if r["battery_status"] in (3, 4):
+        return True, "UPS reports low/depleted battery while on battery"
+    critical = r["charge"] <= c["charge"] or r["runtime"] <= c["runtime"]
+    h["threshold_count"] = h["threshold_count"] + 1 if critical else 0
+    return h["threshold_count"] >= c["confirm"], "battery charge/runtime threshold"
+
+
+def read_state():
+    p = STATE / "incident.json"
+    if not p.exists():
+        return {"history": {}, "sent": None}
+    s = json.loads(p.read_text())
+    if not isinstance(s.get("history"), dict) or "sent" not in s:
+        fail("Invalid incident state; inspect before restarting.")
+    return s
+
+
+def save_state(s, filename="incident.json"):
+    p = STATE / filename
+    fd, tmp = tempfile.mkstemp(dir=STATE, prefix=".incident-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(s, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, p)
+        dirfd = os.open(STATE, os.O_DIRECTORY)
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def incident_step(c, state, readings, now, mode):
+    # Shared by the monitor and isolated tests. Never performs network I/O.
+    if mode != "cluster":
+        return []
+    reasons = []
+    for address, r in readings:
+        trip, reason = evaluate(c, state["history"], address, r, now)
+        if trip:
+            reasons.append(address + " " + reason)
+    restored = bool(readings) and all(r is not None and r["source"] == 3 for _, r in readings)
+    state["recovery"] = min(2, state.get("recovery", 0) + 1) if restored else 0
+    if state["recovery"] >= 2:
+        state["sent"] = None
+    return reasons if state["sent"] is None else []
+
+
+def simulation_report(policy, scenario, charge=25, runtime=8):
+    # Only synthetic addresses and a fake transport. No config/state writes,
+    # real SSH, SNMP, subprocesses, or global monkeypatches.
+    from threading import Lock
+
+    c = {k: int(policy[k]) for k in ("poll", "charge", "runtime", "confirm", "loss_timeout")}
+    c["nodes"] = [
+        {"ip": "192.0.2.11", "local": False},
+        {"ip": "192.0.2.12", "local": False},
+        {"ip": "192.0.2.13", "local": True},
+    ]
+    normal = dict(source=3, battery_status=2, charge=100, runtime=120, seconds=0)
+    high = dict(source=5, battery_status=2, charge=100, runtime=121, seconds=30)
+    # Strictly above policy, including a configured 100% threshold, is
+    # impossible at that boundary. Use utility or report a skipped scenario.
+    low = dict(high, charge=c["charge"], runtime=c["runtime"])
+    n = c["confirm"]
+    base = 1000
+    poll = c["poll"]
+    cases = {
+        "normal": ([dict(normal, charge=0)] * n, False, "cluster"),
+        "battery": ([dict(high, charge=c["charge"])] * n, True, "cluster"),
+        "runtime": ([dict(high, runtime=c["runtime"])] * n, True, "cluster"),
+        "emergency": ([dict(high, battery_status=3)], True, "cluster"),
+        "short": ([low] * (n - 1) + [normal], False, "cluster"),
+        "recovery": ([low] * (n - 1) + [normal] + [low] * (n - 1), False, "cluster"),
+        "duplicate": ([low] * (n + 2), True, "cluster"),
+        "offline": ([low] * n, True, "cluster"),
+        "wrong_ack": ([low] * n, True, "cluster"),
+        "ups_only": ([low] * (n + 2), False, "ups"),
+        "invalid": ([dict(high, charge=101)] * n, False, "cluster"),
+        "outage": ([high] * n, c["charge"] == 100, "cluster"),
+        "loss": ([high, high, None], bool(c["loss_timeout"]), "cluster"),
+        "custom": (
+            [dict(high, charge=charge, runtime=runtime)] * n,
+            charge <= c["charge"] or runtime <= c["runtime"],
+            "cluster",
+        ),
+    }
+    if scenario not in cases:
+        fail("Unknown test scenario.")
+    readings, expected, mode = cases[scenario]
+    if scenario == "loss" and c["charge"] == 100:
+        return {
+            "scenario": scenario,
+            "status": "SKIP",
+            "events": ["100% charge threshold can trigger before loss is isolated."],
+        }
+    state = {"history": {}, "sent": None}
+    events = []
+    dispatches = []
+    calls = []
+    lock = Lock()
+
+    def fake_send(node):
+        with lock:
+            calls.append(node["ip"])
+        if scenario in ("offline", "wrong_ack") and node["ip"] == "192.0.2.11":
+            return "UNCONFIRMED"
+        return "ACCEPTED"
+
+    for index, r in enumerate(readings):
+        now = base + index * poll
+        if scenario == "loss" and r is None:
+            now = base + poll + max(poll, c["loss_timeout"])
+        if r is not None:
+            try:
+                r = validate_reading(dict(r))
+            except RuntimeError:
+                events.append("Invalid reading rejected")
+                r = None
+        reasons = incident_step(c, state, [("192.0.2.20", r)], now, mode)
+        events.append(
+            "Reading "
+            + str(index + 1)
+            + ": "
+            + ("; ".join(reasons) if reasons else "no new shutdown incident")
+        )
+        if reasons:
+            results = live_dispatch(c, fake_send)
+            state["sent"] = {"mode": "test", "results": results, "at": now}
+            dispatches.append(results)
+            events.extend("SIMULATED " + a + " " + status for a, status in results)
+    ok = len(dispatches) == int(expected)
+    if dispatches:
+        expected_results = ["ACCEPTED"] * 3
+        if scenario in ("offline", "wrong_ack"):
+            expected_results[0] = "UNCONFIRMED"
+        ok = ok and [x[1] for x in dispatches[0]] == expected_results
+        ok = ok and len(calls) == 3 and calls[-1] == "192.0.2.13"
+    else:
+        ok = ok and not calls
+    events.append("Simulated dispatches: " + str(len(dispatches)) + "; expected: " + str(int(expected)))
+    events.append("No physical network requests or production state writes.")
+    return {"scenario": scenario, "status": "PASS" if ok else "FAIL", "events": events}
+
+
+def automatic_step(c, state, readings, now):
+    if c.get("protection") is not True or not c.get("authorization"):
+        return
+    if state.get("authorization") != c["authorization"]:
+        state.update(history={}, recovery=0, authorization=c["authorization"])
+    reasons = incident_step(c, state, readings, now, "cluster")
+    if not reasons:
+        save_state(state)
+        return
+    # Durable intent before any I/O. A crash may lose delivery, never replay it.
+    record = {"at": now, "reasons": reasons, "results": "Dispatch started — delivery unconfirmed"}
+    state["sent"] = record
+    state["incidents"] = (state.get("incidents", []) + [record])[-20:]
+    save_state(state)
+    LOG.warning("Automatic graceful shutdown: %s", reasons)
+    record["results"] = live_dispatch(c)
+    save_state(state)
+
+
+def monitor():
+    c = json.loads((CFG / "config.json").read_text())
+    if not c.get("monitor_enabled", True) or not c["ups"]:
+        fail("Monitoring disabled or no UPS configured.")
+    number(c["poll"], 5, 60)
+    armed = c.get("protection") is True and bool(c.get("authorization"))
+    if armed:
+        validate(c)
+        if any(not n.get("hostkey") or n.get("receiver") != "live" for n in c["nodes"]):
+            fail("Unverified shutdown receiver.")
+    import fcntl
+
+    with open(STATE / "monitor.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        monitor_loop(c, armed)
+
+
+def monitor_loop(c, armed):
+    state = read_state() if armed else None
+    LOG.info("PVEUPS %s started. Automatic protection enabled: %s", VERSION, armed)
+    import threading
+
+    threading.Thread(target=local_metrics_loop, args=(c,), daemon=True).start()
+
+    def poll(u):
+        try:
+            return u["ip"], read_ups(u)
+        except Exception:
+            LOG.warning("UPS %s: SNMP read failed", u["ip"])
+            return u["ip"], None
+
+    while True:
+        start = time.monotonic()
+        readings = parallel(c["ups"], poll)
+        now = time.time()
+        save_state(
+            {"generation": c.get("generation"), "at": now, "readings": dict(readings)}, "telemetry.json"
+        )
+        for address, r in readings:
+            if r is not None:
+                LOG.info("UPS %s %s", address, r)
+        if armed:
+            automatic_step(c, state, readings, now)
+        time.sleep(max(0, c["poll"] - (time.monotonic() - start)))
+
+
+def firewall_text(c, web=None):
+    inp = [
+        'iifname "lo" accept',
+        "ip protocol udp udp sport 67 udp dport 68 accept",
+        "ip protocol icmp ct state established,related accept",
+    ]
+    out = ['oifname "lo" accept', "ip protocol udp udp sport 68 udp dport 67 accept"]
+    for endpoints, protocol in [(c["ups"], "udp"), (c["nodes"], "tcp")]:
+        for target in endpoints:
+            address = ip(target["ip"])
+            port = 22 if protocol == "tcp" else number(target.get("port", 161), 1, 65535)
+            inp.append(f"ip saddr {address} {protocol} sport {port} ct state established accept")
+            out.append(f'meta skuid "pveups-monitor" ip daddr {address} {protocol} dport {port} accept')
+    if web:
+        bind = ip(web["bind"])
+        nets = [ipaddress.IPv4Network(x.strip(), strict=False) for x in web["clients"].split(",")]
+        if not 1 <= len(nets) <= 16 or any(x.prefixlen == 0 for x in ipaddress.collapse_addresses(nets)):
+            fail("Invalid web network policy.")
+        nets = list(ipaddress.collapse_addresses(nets))
+        clients = str(nets[0]) if len(nets) == 1 else "{ " + ", ".join(map(str, nets)) + " }"
+        interface = web["interface"]
+        if clients == "0.0.0.0/0" or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", interface):
+            fail("Invalid web network policy.")
+        inp.append("ip saddr . udp sport @probe_ups ct state established accept")
+        out.append('meta skuid "pveups-monitor" ip daddr . udp dport @probe_ups accept')
+        inp.append(
+            f'iifname "{interface}" ip saddr {clients} ip daddr {bind} tcp dport 8443 ct state new,established accept'
+        )
+        out.append(
+            f'oifname "{interface}" ip saddr {bind} ip daddr {clients} tcp sport 8443 ct state established accept'
+        )
+        if web.get("ssh_enabled", False) is True:
+            inp.append(
+                f'iifname "{interface}" ip saddr {clients} ip daddr {bind} tcp dport 22 ct state new,established accept'
+            )
+            out.append(
+                f'oifname "{interface}" ip saddr {bind} ip daddr {clients} tcp sport 22 ct state established accept'
+            )
+    return (
+        "table inet pveups_guard {\n"
+        + (
+            " set probe_ups { type ipv4_addr . inet_service; flags timeout; timeout 90s; }\n"
+            if web
+            else ""
+        )
+        + " chain input { type filter hook input priority 0; policy drop;\n  "
+        + "\n  ".join(inp)
+        + "\n }\n chain output { type filter hook output priority 0; policy drop;\n  "
+        + "\n  ".join(out)
+        + "\n }\n chain forward { type filter hook forward priority 0; policy drop; }\n}\n"
+    )
+
+
+def firewall_apply_config(c):
+    root()
+    vm_only()
+    prefix = ""
+    disable_forwarding()
+    webpath = Path("/etc/pveups-web/settings.json")
+    web = json.loads(webpath.read_text()) if webpath.is_file() else None
+    if (
+        sp.run(
+            ["nft", "list", "table", "inet", "pveups_guard"], stdout=sp.DEVNULL, stderr=sp.DEVNULL
+        ).returncode
+        == 0
+    ):
+        prefix = "delete table inet pveups_guard\n"
+    text = prefix + firewall_text(c, web)
+    run(["nft", "-c", "-f", "-"], input=text)
+    run(["nft", "-f", "-"], input=text)
+
+
+def firewall_apply():
+    root()
+    vm_only()
+    c = json.loads((CFG / "config.json").read_text())
+    firewall_apply_config(c)
+
+
+def workflow(source):
+    root()
+    vm_only()
+    administrator()
+    import fcntl
+
+    lock = open("/run/pveups-install.lock", "a")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    web = Path("/etc/pveups-web")
+    units = [UNIT, FWUNIT] + [
+        UNIT.parent / x
+        for x in ("pveups-web.service", "pveups-web-broker.socket", "pveups-web-broker@.service")
+    ]
+    files = [APP, APP.with_name("pveups-web.py"), FORWARD_CONF, *units]
+    for p in [web, CFG, STATE, *files]:
+        if p.exists() or p.is_symlink():
+            fail("Existing files. Inspect before installation.")
+    for user in (MON, "pveups-web"):
+        try:
+            pwd.getpwnam(user)
+        except KeyError:
+            continue
+        fail("Existing service account.")
+    install_dependencies()
+    if sp.run(["nft", "list", "table", "inet", "pveups_guard"], capture_output=True).returncode == 0:
+        fail("Existing firewall table.")
+    forwarding = {
+        k: capture(["sysctl", "-n", k]) for k in ("net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding")
+    }
+    try:
+        vm_init(source)
+        run(
+            ["/usr/bin/python3", "-I", Path(source).with_name("pveups-web.py"), "install", *sys.argv[2:]]
+        )
+    except BaseException:
+        rollback_install(files, units, [CFG, web, STATE], forwarding)
+        raise
+
+
+def rollback_install(files, units, dirs, forwarding):
+    import shutil
+
+    say("Installation failed. Rolling back new appliance files. Verify the VM console.")
+    for unit in units:
+        sp.run(["systemctl", "disable", "--now", unit.name], capture_output=True, timeout=60)
+    sp.run(["nft", "delete", "table", "inet", "pveups_guard"], capture_output=True)
+    for p in files:
+        p.unlink(missing_ok=True)
+    for p in dirs:
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p)
+    for user in (MON, "pveups-web"):
+        sp.run(["userdel", user], capture_output=True)
+    for k, v in forwarding.items():
+        sp.run(["sysctl", "-w", k + "=" + v], capture_output=True)
+    sp.run(["systemctl", "daemon-reload"])
+
+
+def local_read_metrics(u):
+    metrics = {}
+    for name, oid in [
+        ("input_voltage", "3.3.1.3.1"),
+        ("output_voltage", "4.4.1.2.1"),
+        ("load", "4.4.1.5.1"),
+    ]:
+        try:
+            values = snmp(u, [PREFIX + oid])
+            if values and isinstance(values[0], int) and values[0] >= 0:
+                metrics[name] = values[0]
+        except Exception:
+            pass
+    return metrics
+
+
+def local_metrics_loop(c):
+    while True:
+        try:
+            metrics = dict(parallel(c["ups"], lambda u: (u["ip"], local_read_metrics(u))))
+            save_state(
+                {"generation": c.get("generation"), "at": time.time(), "metrics": metrics},
+                "metrics.json",
+            )
+        except Exception:
+            LOG.warning("Optional UPS metrics unavailable.")
+        time.sleep(30)
+
+
+def local_test_all_ups():
+    c = json.loads((CFG / "config.json").read_text())
+    if not c["ups"]:
+        fail("Add at least one UPS first.")
+
+    def read(u):
+        try:
+            return u["ip"], read_ups(u)
+        except Exception:
+            return u["ip"], None
+
+    results = parallel(c["ups"], read)
+    for a, r in results:
+        say(
+            "UPS "
+            + a
+            + ": "
+            + (
+                json.dumps(r)
+                if r is not None
+                else "FAILED — check SNMP credentials, algorithm and network"
+            )
+        )
+    if any(r is None for _, r in results):
+        fail("One or more UPS connection tests failed.")
+    say("PASS: all UPS connections. No SSH requests sent.")
+
+
+def local_probe_ups(u):
+    a = ip(u["ip"])
+    profile(u)
+    try:
+        r = read_ups(u)
+    except Exception:
+        fail("SNMP read failed; check UPS credentials, security algorithms and network.")
+    say("PASS: UPS " + a + " reachable. Configuration not saved.")
+    say(json.dumps(r, indent=2))
+
+
+def local_telemetry():
+    p = STATE / "telemetry.json"
+    data = json.loads(p.read_text()) if p.is_file() else {}
+    generation = json.loads((CFG / "config.json").read_text()).get("generation")
+    if data.get("generation") != generation:
+        data = {}
+    p = STATE / "metrics.json"
+    if p.is_file():
+        extra = json.loads(p.read_text())
+        if extra.get("generation") == generation and 0 <= time.time() - extra.get("at", 0) < 90:
+            data["metrics"] = extra.get("metrics", {})
+    say(json.dumps(data))
+
+
+def web_test_ups(a):
+    d = json.loads((CFG / "config.json").read_text())
+    u = next(x for x in d["ups"] if x["ip"] == ip(a))
+    r = read_ups(u)
+    say("UPS " + a + " reachable: " + json.dumps(r, indent=2))
+    for name, oid in [
+        ("Manufacturer", "1.1.0"),
+        ("Model", "1.2.0"),
+        ("Input voltage (line 1)", "3.3.1.3.1"),
+        ("Output voltage (line 1)", "4.4.1.2.1"),
+        ("Output load % (line 1)", "4.4.1.5.1"),
+        ("Active alarm count", "6.1.0"),
+    ]:
+        try:
+            say(name + ": " + str(snmp(u, [PREFIX + oid], False)[0]))
+        except Exception:
+            say(name + ": unavailable on this device")
+
+
+def web_test_node(a):
+    d = json.loads((CFG / "config.json").read_text())
+    n = next(x for x in d["nodes"] if x["ip"] == ip(a))
+    say(verify_node(n))
+
+
+def selftest():
+    import unittest
+    from unittest.mock import patch
+    import threading
+
+    class Tests(unittest.TestCase):
+        def setUp(self):
+            self.c = {
+                "charge": 30,
+                "runtime": 10,
+                "confirm": 3,
+                "loss_timeout": 0,
+                "nodes": [
+                    {"ip": "10.0.0.1", "local": True},
+                    {"ip": "10.0.0.2", "local": False},
+                    {"ip": "10.0.0.3", "local": False},
+                ],
+            }
+            self.h = {}
+
+        def reading(self, **kw):
+            return dict(
+                {"source": 5, "battery_status": 2, "charge": 70, "runtime": 40, "seconds": 30}, **kw
+            )
+
+        def tick(self, r, t=100):
+            return evaluate(self.c, self.h, "10.0.0.4", r, t)[0]
+
+        def test_normal_low_charge(self):
+            self.assertFalse(self.tick(self.reading(source=3, charge=1, seconds=0)))
+
+        def test_short_outage(self):
+            self.assertFalse(self.tick(self.reading(charge=20)))
+            self.assertFalse(self.tick(self.reading(source=3, seconds=0)))
+            self.assertFalse(self.tick(self.reading(charge=20)))
+
+        def test_charge_threshold(self):
+            self.assertEqual(
+                [self.tick(self.reading(charge=30)) for _ in range(3)], [False, False, True]
+            )
+
+        def test_runtime_threshold(self):
+            self.assertEqual(
+                [self.tick(self.reading(runtime=10)) for _ in range(3)], [False, False, True]
+            )
+
+        def test_emergency(self):
+            self.assertTrue(self.tick(self.reading(battery_status=3)))
+
+        def test_depleted_utility(self):
+            self.assertFalse(self.tick(self.reading(source=3, battery_status=4, seconds=0)))
+
+        def test_loss_default(self):
+            self.tick(self.reading())
+            self.tick(self.reading())
+            self.assertFalse(self.tick(None, 10000))
+
+        def test_loss_confirmed(self):
+            self.c["loss_timeout"] = 60
+            self.tick(self.reading(), 100)
+            self.tick(self.reading(), 105)
+            self.assertFalse(self.tick(None, 164))
+            self.assertTrue(self.tick(None, 165))
+
+        def test_loss_unconfirmed(self):
+            self.c["loss_timeout"] = 60
+            self.tick(self.reading())
+            self.assertFalse(self.tick(None, 1000))
+
+        def test_loss_resets_threshold(self):
+            self.tick(self.reading(charge=30))
+            self.tick(self.reading(charge=30))
+            self.tick(None)
+            self.assertFalse(self.tick(self.reading(charge=30)))
+
+        def test_normal_resets_outage(self):
+            self.c["loss_timeout"] = 60
+            self.tick(self.reading())
+            self.tick(self.reading())
+            self.tick(self.reading(source=3, seconds=0))
+            self.assertFalse(self.tick(None, 1000))
+
+        def test_invalid_readings(self):
+            for change in (
+                {"charge": 101},
+                {"runtime": -1},
+                {"source": 1},
+                {"battery_status": 0},
+                {"source": 3, "seconds": 50},
+            ):
+                with self.assertRaises(RuntimeError):
+                    validate_reading(self.reading(**change))
+
+        def test_parallel_local_last(self):
+            barrier = threading.Barrier(2)
+            done = []
+            lock = threading.Lock()
+
+            def send(n):
+                if not n["local"]:
+                    barrier.wait(2)
+                else:
+                    self.assertEqual(len(done), 2)
+                with lock:
+                    done.append(n["ip"])
+                return "ACCEPTED"
+
+            self.assertTrue(all(x[1] == "ACCEPTED" for x in live_dispatch(self.c, send)))
+            self.assertEqual(done[-1], "10.0.0.1")
+
+        def test_unauthorized_dispatch_disabled(self):
+            with patch("__main__.ssh") as send:
+                automatic_step(self.c, {}, [], 0)
+                self.assertTrue(all("NOT SENT" in x[1] for x in live_dispatch(self.c)))
+                send.assert_not_called()
+
+        def test_no_retry_no_ack(self):
+            with patch("__main__.ssh", side_effect=[(0, CAPABILITY), (255, "")]) as send:
+                self.assertIn("UNCONFIRMED", deliver(dict(receiver="live", hostkey="key")))
+                self.assertEqual(send.call_count, 2)
+
+        def test_admin_identity(self):
+            from types import SimpleNamespace
+
+            u = SimpleNamespace(pw_name="admin-test", pw_dir="/home/admin-test")
+            with patch("__main__.root"), patch("pwd.getpwuid", return_value=u), patch.dict(
+                os.environ, {"SUDO_UID": "1234", "SUDO_USER": "admin-test"}, clear=True
+            ):
+                self.assertEqual(administrator(), u)
+                with patch.dict(os.environ, {"SUDO_UID": "0"}):
+                    with self.assertRaises(RuntimeError):
+                        administrator()
+                with patch.dict(os.environ, {"SUDO_USER": "wrong"}):
+                    with self.assertRaises(RuntimeError):
+                        administrator()
+            with patch("__main__.root"), patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(RuntimeError):
+                    administrator()
+
+        def test_enrollment_save(self):
+            with tempfile.TemporaryDirectory() as d:
+                args = [sys.executable, "-I", "-c", SAVE_ENROLL, d, "pveups-enroll-test.sh"]
+                path = Path(capture(args, input="test payload"))
+                self.assertEqual(path.read_text(), "test payload")
+                self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(capture(args, input="test payload"), str(path))
+                with self.assertRaises(sp.CalledProcessError):
+                    capture(args, input="different")
+                self.assertEqual(path.read_text(), "test payload")
+                path.unlink()
+                path.symlink_to(Path(d) / "other")
+                with self.assertRaises(sp.CalledProcessError):
+                    capture(args, input="test payload")
+
+        def test_dependencies_automatic(self):
+            from unittest.mock import call
+
+            with patch("__main__.run") as runner, patch(
+                "builtins.input", side_effect=AssertionError("Unexpected dependency prompt")
+            ), patch("__main__.say") as output:
+                install_dependencies()
+                self.assertEqual(
+                    runner.call_args_list,
+                    [
+                        call(["apt-get", "update"]),
+                        call(
+                            [
+                                "apt-get",
+                                "install",
+                                "-y",
+                                "--no-install-recommends",
+                                "python3",
+                                "openssh-client",
+                                "snmp",
+                                "nftables",
+                                "openssl",
+                            ]
+                        ),
+                    ],
+                )
+                for package in ("python3", "openssh-client", "snmp", "nftables", "openssl"):
+                    self.assertTrue(any(package in str(c) for c in output.call_args_list))
+
+        def test_firewall_dependency(self):
+            self.assertIn("BindsTo=pveups-firewall.service", SERVICE)
+            self.assertIn("net.ipv4.ip_forward = 0", FORWARD_TEXT)
+            self.assertIn("net.ipv6.conf.all.forwarding = 0", FORWARD_TEXT)
+
+        def test_wrong_ack(self):
+            with patch("__main__.ssh", side_effect=[(0, CAPABILITY), (0, "PVEUPS_ACK_QUEUED")]):
+                self.assertIn("UNCONFIRMED", deliver(dict(receiver="live", hostkey="key")))
+
+        def test_receiver(self):
+            with tempfile.TemporaryDirectory() as d:
+                d = Path(d)
+                log = d / "log"
+                sudo = d / "sudo"
+                logger = d / "logger"
+                arm = d / "arm"
+                shell = d / "receiver"
+                sudo.write_text(
+                    '#!/bin/sh\nprintf "%s\\n" "$*" >> ' + shlex.quote(str(log)) + "\nexit 0\n"
+                )
+                sudo.chmod(0o700)
+                logger.write_text("#!/bin/sh\nexit 0\n")
+                logger.chmod(0o700)
+                shell.write_text(
+                    RECEIVER.replace("/usr/bin/sudo", str(sudo))
+                    .replace("/usr/bin/logger", str(logger))
+                    .replace("/run/pveups-host-armed", str(arm))
+                )
+                shell.chmod(0o700)
+                run(["/bin/sh", "-n", shell])
+
+                def req(cmd):
+                    return sp.run(
+                        [str(shell), "-c", "pveups-receiver"],
+                        env=dict(os.environ, SSH_ORIGINAL_COMMAND=cmd),
+                        text=True,
+                        capture_output=True,
+                    )
+
+                for cmd in ("id", "reboot", "shutdown --force", "pvecm expected 1", "shutdown; id", ""):
+                    self.assertEqual(req(cmd).returncode, 126)
+                self.assertFalse(log.exists())
+                self.assertEqual(req("check").stdout.strip(), "PVEUPS_CHECK_SAFE")
+                self.assertEqual(req("shutdown-live").returncode, 126)
+                arm.touch()
+                self.assertEqual(req("shutdown").returncode, 126)
+                self.assertEqual(req("check").stdout.strip(), "PVEUPS_CHECK_SAFE")
+                self.assertEqual(req("shutdown-live").returncode, 126)
+                self.assertTrue(all("-l" in x for x in log.read_text().splitlines()))
+                self.assertEqual(req("capabilities-v1").stdout.strip(), "PVEUPS_CAP_GRACEFUL_V1")
+                self.assertTrue(all("-l" in x for x in log.read_text().splitlines()))
+                self.assertEqual(req("pveups-poweroff-v1").stdout.strip(), "PVEUPS_ACCEPTED_V1")
+                self.assertEqual(
+                    [x for x in log.read_text().splitlines() if "-l" not in x],
+                    ["-n -- /usr/bin/systemctl poweroff"],
+                )
+
+        def test_enrollment_payload(self):
+            payload = enrollment_text("10.0.0.1", "10.0.0.2", "ssh-ed25519 TESTKEY")
+            self.assertIn("10.0.0.1", payload)
+            self.assertIn("10.0.0.2", payload)
+            self.assertIn("ssh-ed25519 TESTKEY", payload)
+            self.assertIn("sudo -v", payload)
+            self.assertIn("sudo -- /usr/bin/python3 -I", payload)
+            self.assertNotIn("def monitor(", payload)
+            self.assertNotIn("def arm_host(", payload)
+            self.assertIn("apt-get", payload)
+            self.assertIn("--no-remove", payload)
+            self.assertNotIn("apt-get upgrade", payload)
+            self.assertEqual(payload.count("/usr/bin/sudo -n -- /usr/bin/systemctl poweroff"), 1)
+            run(["/bin/bash", "-n"], input=payload)
+            compile(
+                payload.split("<<'PVEUPS_HOST_PY'\n", 1)[1].split("\nPVEUPS_HOST_PY", 1)[0],
+                "enroll.py",
+                "exec",
+            )
+
+        def ssh_policy(self):
+            return [
+                "pubkeyauthentication yes",
+                "kbdinteractiveauthentication no",
+                "hostbasedauthentication no",
+                "gssapiauthentication no",
+                "authorizedkeyscommand none",
+                "trustedusercakeys none",
+                "forcecommand none",
+                "permituserenvironment no",
+                "strictmodes yes",
+                "usepam yes",
+                "permittunnel no",
+                "authenticationmethods any",
+                "authorizedkeysfile .ssh/authorized_keys .ssh/authorized_keys2",
+                "acceptenv LANG LC_*",
+            ]
+
+        def test_minimal_ssh_policy(self):
+            verify_ssh_policy(self.ssh_policy())
+
+        def test_minimal_ssh_policy_rejects_alternate_auth(self):
+            for entry in (
+                "authorizedkeyscommand /bin/true",
+                "trustedusercakeys /etc/ca",
+                "gssapiauthentication yes",
+                "kbdinteractiveauthentication yes",
+                "hostbasedauthentication yes",
+                "authorizedkeysfile /etc/ssh/shared_keys",
+                "acceptenv PATH",
+            ):
+                with self.assertRaises(RuntimeError):
+                    verify_ssh_policy(self.ssh_policy() + [entry])
+
+        def test_minimal_ssh_policy_rejects_forced_command(self):
+            with self.assertRaises(RuntimeError):
+                verify_ssh_policy(self.ssh_policy() + ["forcecommand internal-sftp"])
+
+        def test_directory_modes_under_restrictive_umask(self):
+            with tempfile.TemporaryDirectory() as tmp:
+                previous = os.umask(0o077)
+                try:
+                    for name, mode in [("config", 0o750), ("keys", 0o750), ("libexec", 0o755)]:
+                        path = Path(tmp) / name
+                        mkdir_mode(path, mode)
+                        self.assertEqual(path.stat().st_mode & 0o777, mode)
+                finally:
+                    os.umask(previous)
+
+        def test_snmp_token(self):
+            for v in ('a# b"c\\d', " leading trailing ", "!$%^&*()"):
+                self.assertEqual(json.loads(snmp_token(v)), v)
+            for v in ("", "a\ninjection", "a\tb"):
+                with self.assertRaises(RuntimeError):
+                    snmp_token(v)
+
+        def test_web_firewall_empty(self):
+            w = {"bind": "192.0.2.1", "clients": "192.0.2.0/24", "interface": "eth1"}
+            t = firewall_text({"ups": [], "nodes": []}, w)
+            self.assertIn('iifname "eth1" ip saddr 192.0.2.0/24 ip daddr 192.0.2.1 tcp dport 8443', t)
+            self.assertNotIn("{  }", t)
+            self.assertIn("ip daddr . udp dport @probe_ups", t)
+            with self.assertRaises(RuntimeError):
+                firewall_text({"ups": [], "nodes": []}, dict(w, clients="0.0.0.0/0"))
+
+        def test_firewall_targets(self):
+            txt = firewall_text(dict(self.c, ups=[{"ip": "10.0.0.4"}]))
+            self.assertIn("policy drop", txt)
+            self.assertIn("udp dport 161", txt)
+            self.assertIn("tcp dport 22", txt)
+            self.assertNotIn("flush ruleset", txt)
+
+    result = unittest.TextTestRunner(verbosity=2).run(
+        unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
+    )
+    if not result.wasSuccessful():
+        sys.exit(1)
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "help"
+    args = sys.argv[2:]
+    if cmd == "self-test":
+        selftest()
+    elif cmd == "install":
+        workflow(__file__)
+    elif cmd == "reset-web-password":
+        root()
+        vm_only()
+        administrator()
+        run(["/usr/bin/python3", "-I", "/usr/local/libexec/pveups-web.py", "reset-password"])
+    elif cmd == "vm-enroll":
+        vm_enroll(args[0])
+    elif cmd == "incident-status-internal":
+        state = read_state()
+        say(json.dumps({"current": state["sent"], "history": state.get("incidents", [])}, indent=2))
+    elif cmd == "manual-internal":
+        d = json.loads((CFG / "config.json").read_text())
+        n = next(n for n in d["nodes"] if n["ip"] == ip(args[0]))
+        say(deliver(n))
+    elif cmd == "verify-all":
+        d = json.loads((CFG / "config.json").read_text())
+        say(json.dumps(parallel(d["nodes"], verify_node)))
+    elif cmd == "web-test-ups":
+        web_test_ups(args[0])
+    elif cmd == "web-test-all-ups":
+        local_test_all_ups()
+    elif cmd == "web-probe-ups":
+        raw = sys.stdin.read(8193)
+        if len(raw) > 8192:
+            fail("UPS probe too large.")
+        local_probe_ups(json.loads(raw))
+    elif cmd == "web-test-node":
+        web_test_node(args[0])
+    elif cmd == "web-telemetry":
+        local_telemetry()
+    elif cmd == "monitor":
+        monitor()
+    elif cmd == "firewall-apply":
+        firewall_apply()
+    else:
+        fail("Unknown command.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, ValueError, KeyError, IndexError, OSError, sp.SubprocessError) as e:
+        # Avoid dumping command output (potentially sensitive).
+        print("ERROR:", str(e), file=sys.stderr)
+        sys.exit(1)
