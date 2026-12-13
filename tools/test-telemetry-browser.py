@@ -9,7 +9,7 @@ import threading
 import time
 from playwright.sync_api import sync_playwright, expect
 
-def verify(source, status):
+def verify(source, status, low_battery=False):
     ns={'__name__':'telemetry_fixture'}
     exec(compile(source,'telemetry-fixture','exec'),ns)
     with tempfile.TemporaryDirectory() as td:
@@ -56,6 +56,14 @@ def verify(source, status):
                     data=page.request.get(origin+'/pveups-local-telemetry').json()
                     assert 0<=data['server_time']-data['telemetry']['at']<5,data
                     page.locator('nav a[data-nav=testing]').click()
+                    if low_battery:
+                        section=page.locator('#low-battery-test')
+                        expect(section).to_be_visible()
+                        expect(section).to_contain_text('30%')
+                        expect(section).to_contain_text('10 min')
+                        expect(section).to_contain_text('journalctl -t pveups -f -n 0')
+                        expect(section.get_by_role('button',name='Run real SSH dry run')).to_be_visible()
+                        expect(section.get_by_role('button',name='Simulate critical battery')).to_be_visible()
                     page.locator('nav a[data-nav=dashboard]').click()
                     expect(card).to_contain_text('100%')
                     mode['age']=36

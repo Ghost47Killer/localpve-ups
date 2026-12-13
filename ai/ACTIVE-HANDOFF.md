@@ -1,3 +1,7 @@
+## v0.5.2 candidate — low-battery physical acceptance panel
+
+Testing → Low-battery shutdown simulation displays saved policy thresholds, a virtual critical battery test, the existing confirmed real SSH dry run, and a read-only Proxmox journal-follow command. The existing receiver logs `Shutdown request received; DRY RUN; poweroff not executed` before acknowledging. No receiver update, new SSH command, sudo change or reenrollment is required. The real report now includes the synthetic values and actual decision-engine reason. Stop monitoring first; restart UPS-only after testing. Live shutdown remains locked. v0.5.1's complete CI passed (run 49151028408); physical telemetry acceptance is still required. v0.5.2 requires v0.5.1 and remains a candidate until validated.
+
 ## v0.5.1 candidate — controller-side telemetry freshness
 
 Browser diagnostics showed valid authenticated HTTP 200 telemetry, one rendered UPS card and a browser-calculated age of 36.05 seconds against a 25-second limit. The controller previously reported fresh readings. The candidate sends controller time with each telemetry response, uses retry-aware read-only RPC, retains the existing freshness threshold and rejects missing/invalid timestamps. No SNMP or Proxmox changes. Real browser regression uses a synthetic broker and genuine HTTPS/login. CI and physical acceptance are required before stable designation.
