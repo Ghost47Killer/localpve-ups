@@ -183,7 +183,7 @@ def patch_web(s):
     s=replace_assignment(s,'CSS',lambda v:v+AUDIT_CSS)
     def layout(js):
         js=once(js,"let selection='dashboard',resultPage=null;","let selection='dashboard',initial=true;")
-        js=once(js," let target=location.hash.slice(1);"," let target=location.hash.slice(1);\n const result=document.querySelector('[data-result-route]');\n if(initial&&result){target=result.dataset.resultRoute;location.replace('#'+target);}\n initial=false;")
+        js=once(js," let target=location.hash.slice(1);"," let target=location.hash.slice(1);\n const result=document.querySelector('[data-result-route]');\n if(initial&&result){target=result.dataset.resultRoute;history.replaceState(null,'',location.pathname+location.search+'#'+target);}\n initial=false;")
         js=once(js," const result=document.getElementById('ui-action-result');\n if(result){if(resultPage===null)resultPage=page;result.hidden=resultPage!==page;}","")
         js=once(js," try{sessionStorage.setItem('pveups-page',selection)}catch{}"," const source=form.querySelector('input[name=\"_ui_page\"]')||document.createElement('input');\n source.type='hidden';source.name='_ui_page';source.value=selection;if(!source.isConnected)form.appendChild(source);\n try{sessionStorage.setItem('pveups-page',selection)}catch{}")
         start=js.index("const log=document.getElementById('local-action-result')")
@@ -205,7 +205,7 @@ def patch_web(s):
         t=once(t,"    out+='<div data-page=\"dashboard\"","    feedback=out; out=''\n    out+='<div data-page=\"dashboard\"")
         a=t.index("    out+='<div data-page=\"events\"")
         b=t.index("\n",a)
-        event=EVENT_PAGE.replace('__LOG_FORM__', "'+form(csrf,'logs','','Refresh logs','secondary',True)+'").replace('__INCIDENT__'," <pre>'+esc(s.get('incident') or 'No incident recorded')+'</pre>")
+        event=EVENT_PAGE.replace('__LOG_FORM__', "'+form(csrf,'logs','','Refresh logs','secondary',True)+'").replace('__INCIDENT__'," <pre>'+esc('No incident recorded' if s.get('incident') in (None,'null','') else s.get('incident'))+'</pre>")
         t=t[:a]+"    out+='"+event+"'"+t[b:]
         t=once(t,"    return wrap(out,csrf=csrf)","    out=ui_place_feedback(out,feedback,page)\n    return wrap(out,csrf=csrf)")
         t=once(t,'<script src="/layout.js" defer></script>','<script src="/layout.js" defer></script><script src="/events.js" defer></script>')
