@@ -31,7 +31,7 @@ bash pveups-installer-v0.2.3.sh self-test
 bash pveups-installer-v0.2.3.sh install
 ```
 
-Expected: 25 tests pass. The install workflow invokes vm-init, then optionally configures UPS units, generates each node's enrollment, asks for the verified host keys, runs diagnostics, offers firewall activation and dry-run monitoring. Stop if any step fails. The individual maintenance commands below remain available; do not repeat completed steps. vm-init installs Python 3, OpenSSH client, SNMP utilities and nftables; creates the monitor service account, installs the application and systemd units inside this VM only. Monitoring is initially stopped. Both poweroff arming commands are disabled in this revision.
+Expected: 26 tests pass. The install workflow invokes vm-init, then optionally configures UPS units, generates each node's enrollment, asks for the verified host keys, runs diagnostics, offers firewall activation and dry-run monitoring. Stop if any step fails. The individual maintenance commands below remain available; do not repeat completed steps. Required dependencies are installed automatically without a confirmation prompt; the installer lists each package and its purpose before running apt. Temporary Debian repository access is necessary. vm-init installs Python 3, OpenSSH client, SNMP utilities and nftables; creates the monitor service account, installs the application and systemd units inside this VM only. Monitoring is initially stopped. Both poweroff arming commands are disabled in this revision.
 
 Check VM interfaces and forwarding:
 ```bash
@@ -156,6 +156,6 @@ Or use the original printed paste block, replacing its opening bash heredoc line
 
 ## 8. Acceptance
 
-25 embedded tests are not physical validation. Complete [VALIDATION.md](VALIDATION.md) before production. Live shutdown is unavailable in this release. Do not test mains loss in production or attempt to bypass the lab receiver.
+26 embedded tests are not physical validation. Complete [VALIDATION.md](VALIDATION.md) before production. Live shutdown is unavailable in this release. Do not test mains loss in production or attempt to bypass the lab receiver.
 
 References: [RFC 1628](https://www.rfc-editor.org/rfc/rfc1628), [OpenSSH authorized_keys](https://man.openbsd.org/sshd#AUTHORIZED_KEYS_FILE_FORMAT), [Proxmox cluster manager](https://pve.proxmox.com/pve-docs/pvecm.1.html).
