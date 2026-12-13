@@ -97,7 +97,25 @@ w=once(w,"def settings():",'''def normalize_clients(value):
 
 def settings():''')
 w=once(w,"return dict(POLICY,ups=[],nodes=[])","return dict(POLICY,ups=[],nodes=[],monitor_mode='ups',external_host=False)")
-w=once(w,"return {'interface':nic,'bind':a,'clients':str(allowed)}","return {'interface':nic,'bind':a,'clients':str(allowed),'ssh_enabled':False}")
+# Normalize terminal paste markers and use the same allowlist parser as the web settings.
+w=once(w,"    nets=[ipaddress.IPv4Network(x.strip(),strict=False) for x in value.split(',')]","    value=value.replace('\\x1b[200~','').replace('\\x1b[201~','').strip()\n    nets=[ipaddress.IPv4Network(x.strip(),strict=False) for x in value.split(',')]")
+w=once(w,'''            allowed=ipaddress.IPv4Network(v,strict=False)
+            if allowed.prefixlen==0: raise ValueError()
+            break
+        except ValueError: print('Enter a specific IPv4 address or CIDR; unrestricted access is forbidden.')
+    return {'interface':nic,'bind':a,'clients':str(allowed)}''','''            allowed=normalize_clients(v)
+            break
+        except ValueError as exc: print('Invalid browser network: '+str(exc))
+    print('HTTPS 8443 and SSH 22 will be allowed from: '+allowed)
+    print('SSH can be disabled later in Settings > Network.')
+    return {'interface':nic,'bind':a,'clients':allowed,'ssh_enabled':True}''')
+# Use the same current allowlist in the application and firewall. The web service
+# can read settings.json; no root rights or restart are needed for allowlist edits.
+w=once(w,"        return ipaddress.IPv4Address(address[0]) in ipaddress.IPv4Network(self.config['clients'])","        try:\n            return any(ipaddress.IPv4Address(address[0]) in ipaddress.IPv4Network(n) for n in (settings() if getattr(self,'live_settings',False) else self.config)['clients'].split(','))\n        except (ValueError,OSError,KeyError,TypeError): return False")
+# Preserve the old self-test fixtures, which exercise an isolated HTTPS server
+# using its own supplied settings rather than the installed settings file.
+w=once(w,"    with Server((s['bind'],PORT),Handler,ctx,s) as server:\n        server.serve_forever()","    with Server((s['bind'],PORT),Handler,ctx,s) as server:\n        server.live_settings=True\n        server.serve_forever()")
+w=once(w,"    s=select_management()\n    print(","    s=select_management()\n    cmd(['systemctl','enable','--now','ssh.service'])\n    print(")
 w=once(w,"def perform(action,f):",'''def fresh_save_network(action,d,f):
     if not check_password(f.get('current',''),auth_record()): fail('Current password is incorrect.')
     if not active('pveups-firewall.service'): fail('Managed firewall must be active.')
@@ -157,6 +175,33 @@ assert '198.51.100.0/24' in rules
 try: env['firewall_text'](empty,dict(policy,clients='0.0.0.0/0'))
 except (ValueError,RuntimeError): pass
 else: raise AssertionError('Unrestricted browser allowlist accepted')
+# Exercise the exact generated interactive installer and SSH toggle without
+# accessing real networking, services, or configuration.
+from unittest.mock import patch, Mock
+import ipaddress, contextlib, io
+web={'__name__':'fresh_web'};exec(compile(w,'fresh-web','exec'),web)
+nic=json.dumps([{'ifname':'ens18','addr_info':[{'scope':'global','local':'192.168.202.12','prefixlen':27}]}])
+for supplied,expected in [('192.168.202.0/27','192.168.202.0/27'),('192.168.202.17','192.168.202.17/32'),('','192.168.202.0/27'),('\x1b[200~192.168.202.0/27\x1b[201~','192.168.202.0/27'),('192.168.202.17,198.51.100.0/24','192.168.202.17/32,198.51.100.0/24')]:
+    with patch.dict(web,{'cmd':Mock(return_value=nic)}),patch('builtins.input',side_effect=['1',supplied]),contextlib.redirect_stdout(io.StringIO()):
+        s=web['select_management']()
+    assert s=={'interface':'ens18','bind':'192.168.202.12','clients':expected,'ssh_enabled':True},s
+    rules=env['firewall_text'](empty,s)
+    assert 'tcp dport 22' in rules and 'tcp sport 22' in rules and 'tcp dport 8443' in rules
+    assert 'tcp dport 22' not in env['firewall_text'](empty,dict(s,ssh_enabled=False))
+with patch.dict(web,{'cmd':Mock(return_value=nic)}),patch('builtins.input',side_effect=['1','0.0.0.0/0','192.168.202.17']),contextlib.redirect_stdout(io.StringIO()):
+    assert web['select_management']()['clients']=='192.168.202.17/32'
+server=Mock(config={'clients':'192.168.202.0/27,198.51.100.0/24'},live_settings=False)
+assert web['Server'].verify_request(server,None,('192.168.202.17',1234))
+assert web['Server'].verify_request(server,None,('198.51.100.3',1234))
+assert not web['Server'].verify_request(server,None,('203.0.113.3',1234))
+settings_fixture={'interface':'ens18','bind':'192.168.202.12','clients':'192.168.202.17/32','ssh_enabled':True}
+fake_core=Mock()
+with patch.dict(web,{'settings':Mock(return_value=settings_fixture),'check_password':Mock(return_value=True),'auth_record':Mock(return_value={}), 'active':Mock(return_value=True),'core':Mock(return_value=fake_core),'grp':Mock(),'stop_monitor':Mock()}):
+    web['fresh_save_network']('save_ssh',empty,{'current':'test','enabled':'no'})
+    saved=json.loads(fake_core.put.call_args.args[1])
+    assert saved['ssh_enabled'] is False and saved['clients']==settings_fixture['clients']
+    fake_core.firewall_apply_config.assert_called_once_with(empty)
+print('PASS: actual installer IPv4/CIDR/default/paste validation, default SSH, restricted firewall, web SSH disable and multiple browser networks.',flush=True)
 print('PASS: complete v0.5.4 fresh application prepared; no privileged application operations executed.',flush=True)
 PVEUPS_BUILD_PY
 echo '===== BUILDING AND TESTING COMPLETE APPLICATION ====='
@@ -175,6 +220,10 @@ if [[ "$mode" == --build-only ]]; then
 fi
 echo '===== INSTALLING PVEUPS V0.5.4 ====='
 sudo -v
+if ! sudo test -x /usr/sbin/sshd; then
+    sudo apt-get update
+    sudo apt-get install -y --no-install-recommends openssh-server
+fi
 sudo -- /usr/bin/python3 -I "$work/build/pveups.py" install
 if [[ ! -e "$HOME/pveups-update.sh" ]]; then
     install -m 700 "$source/pveups-update.sh" "$HOME/pveups-update.sh"
