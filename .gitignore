@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+config.json
+known_hosts
+*.pem
+*.key
+id_ed25519*
+incident.json
+.env
+keys/
