@@ -13,6 +13,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Verify installer and source checksums
         run: sha256sum -c SHA256SUMS
+      - name: Verify release updater launcher
+        run: |
+          bash -n pveups-update.sh
+          bash pveups-update.sh --self-test
+          python3 -m json.tool release-channel.json >/dev/null
       - name: Re-run baseline and web candidate tests without sudo
         run: |
           for v in 0.2.2 0.2.3 0.3.0 0.3.1; do

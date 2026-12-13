@@ -1,3 +1,7 @@
+## GitHub-hosted updater
+
+The verified release channel currently points to v0.5.4 and successful CI run 49164291676. `pveups-update.sh` reads the installed local marker, checks the channel and exact commit CI result, downloads only needed sequential migrations with SHA-256 verification and removes temporary egress before installation. Run as a normal administrator in the dedicated VM. Install a reviewed copy of the launcher in your home directory once, then run `bash ~/pveups-update.sh` for future updates. The launcher refuses unknown versions and never downgrades or installs a fresh appliance. Its own code is pinned at bootstrap; future releases beyond its known migration list require a new reviewed launcher. GitHub HTTPS and manifest integrity are not independent signatures. Live shutdown is not included in this release.
+
 # Local appliance development — v0.3.3
 
 The installed local v0.3.2-local-lab-web appliance diverged from the public v0.3.1 installer. Do not downgrade or overwrite its source with the public installer. The repository now includes the exact source-pinned local migration, pveups-local-update-v0.3.3.sh.

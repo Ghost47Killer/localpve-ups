@@ -1,3 +1,7 @@
+## GitHub-hosted updater
+
+The verified release channel currently points to v0.5.4 and successful CI run 49164291676. `pveups-update.sh` reads the installed local marker, checks the channel and exact commit CI result, downloads only needed sequential migrations with SHA-256 verification and removes temporary egress before installation. Run as a normal administrator in the dedicated VM. Install a reviewed copy of the launcher in your home directory once, then run `bash ~/pveups-update.sh` for future updates. The launcher refuses unknown versions and never downgrades or installs a fresh appliance. Its own code is pinned at bootstrap; future releases beyond its known migration list require a new reviewed launcher. GitHub HTTPS and manifest integrity are not independent signatures. Live shutdown is not included in this release.
+
 ## v0.5.4 candidate — standalone shutdown delivery
 
 Testing → Test shutdown delivery selects one pinned node and requires confirmation. Existing UPS-only monitoring may remain active. Firewall active and no live marker are mandatory. The monitor account performs the existing restricted `check` followed by exactly one `shutdown` request; PASS requires exit zero and exact `PVEUPS_ACK_DRY_RUN`. No retries or negative security probes in this shortcut, no changes to incident state, receiver, credentials, or cluster settings. Full low-battery simulation remains separate. History records PASS/FAIL. v0.5.3 full CI passed (run 49153426070).
