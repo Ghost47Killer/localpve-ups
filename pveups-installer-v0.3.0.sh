@@ -1450,7 +1450,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header('Cache-Control','no-store')
         self.send_header('X-Content-Type-Options','nosniff')
         self.send_header('X-Frame-Options','DENY')
-        self.send_header('Referrer-Policy','no-referrer')
+        # no-referrer causes browser form POST Origin to become null.
+        self.send_header('Referrer-Policy','same-origin')
         self.send_header('Content-Security-Policy',"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
         self.send_header('Content-Length',str(len(data)))
         if cookie: self.send_header('Set-Cookie',cookie)
@@ -1606,12 +1607,13 @@ def selftest():
                         if body is not None: headers.update({'Content-Type':'application/x-www-form-urlencoded','Origin':source})
                         if cookie: headers['Cookie']=cookie
                         conn.request(method,path,urllib.parse.urlencode(body) if body is not None else None,headers)
-                        response=conn.getresponse(); ans=(response.status,response.read().decode(),response.getheader('Set-Cookie')); conn.close()
+                        response=conn.getresponse(); ans=(response.status,response.read().decode(),response.getheader('Set-Cookie')); self.assertEqual(response.getheader('Referrer-Policy'),'same-origin'); conn.close()
                         return ans
                     try:
                         with patch('__main__.PORT',port),patch('__main__.auth_record',return_value=record),patch('__main__.rpc',side_effect=fake_rpc):
                             self.assertIn('Sign in',request('GET','/')[1])
                             self.assertEqual(request('POST','/action',{'action':'start','csrf':'bad'})[0],403)
+                            self.assertEqual(request('POST','/login',{'username':'admin','password':'test password 12345'},source='null')[0],403)
                             self.assertEqual(request('POST','/login',{'username':'admin','password':'wrong'})[0],401)
                             code,body,cookie=request('POST','/login',{'username':'admin','password':'test password 12345'})
                             self.assertEqual(code,200); self.assertIn('Cluster overview',body)
