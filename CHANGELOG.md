@@ -1,6 +1,10 @@
 # Changelog
 
-## 0.2.2 (lab, current)
+## 0.2.3 (lab, development)
+
+Normal sudo administrator entry point and guided install workflow; admin-owned private enrollment output; host root or sudo administrator support; repeat matching host enrollment; explicit forwarding sysctls and required firewall service; live dispatch removed from monitor and legacy markers cannot arm it. 25 embedded tests provided; CI and physical validation status must be checked separately. No new host packages, SSH configuration or API access.
+
+## 0.2.2 (older lab version)
 
 VM-first workflow: vm-enroll generates a node-specific standalone connecting script with a public key and detected source IP, saves it on the VM, and prints a paste-ready block for the Proxmox root console. Host receiver no longer has a live poweroff code path; shutdown-live rejected and host-arm disabled. Full application is not installed on Proxmox. Old host-setup/remove modes replaced by generated enrollment scripts. 23 local regression tests passed, including payload syntax and isolation. Physical validation pending.
 
