@@ -1,6 +1,10 @@
 # Changelog
 
-## 0.2.1 (lab, current)
+## 0.2.2 (lab, current)
+
+VM-first workflow: vm-enroll generates a node-specific standalone connecting script with a public key and detected source IP, saves it on the VM, and prints a paste-ready block for the Proxmox root console. Host receiver no longer has a live poweroff code path; shutdown-live rejected and host-arm disabled. Full application is not installed on Proxmox. Old host-setup/remove modes replaced by generated enrollment scripts. 23 local regression tests passed, including payload syntax and isolation. Physical validation pending.
+
+## 0.2.1 (older lab version)
 
 Minimal Proxmox footprint: custom restricted login shell, root-owned local key directory, exact sudo rule; no sshd configuration edits or reload. Existing policy is checked; incompatible configurations refuse installation. VM live arming disabled; host-arm remains available and must not be used during dry-run tests. 22 local regression tests passed when republished. Physical validation pending.
 

@@ -1,68 +1,79 @@
-# Installation and lab test guide — v0.2.1
+# VM-first installation — PVEUPS v0.2.2
 
-> LAB ONLY. Do not arm either endpoint or install on production clusters until the validation checklist is completed. This guide starts with one home Proxmox node and an Eaton 5PX 1500. It never requests a live shutdown.
+> Lab release only. The entire PVEUPS application runs on the Debian VM. The generated host receiver acknowledges shutdown requests but rejects all live shutdown requests. No production deployment yet.
 
-## 1. Prerequisites
+## 1. Prepare the dedicated VM
 
-- Dedicated fresh Debian 13 minimal VM, 1 vCPU, 512 MB RAM, 8 GB disk. No desktop, Docker, web server or inbound SSH required. Use the Proxmox VM console.
-- Two vNICs: UPS VLAN (UDP 161 to UPS cards), and management VLAN (TCP 22 to selected PVE nodes). Existing IP addressing, VLANs and routes must be configured by the administrator. Use stable IPv4 addresses; source-IP restrictions will fail if the VM address changes.
-- Keep the network switch and UPS card powered throughout an outage. Prefer independent external network ACLs. Ensure IP forwarding is disabled (verify below); the installer firewall blocks forwarding but does not change kernel forwarding sysctls.
-- Temporary Debian package repository access during installation. No routine internet access required after the VM firewall is enabled.
-- On each PVE node: existing working OpenSSH server on TCP 22, Python 3, sudo/visudo, ssh-keygen, systemctl and an Ed25519 host key. Console/root access. The installer does not install packages on PVE or change sshd configuration.
-- Configure the UPS network card with a read-only SNMP account restricted to the monitor's UPS-side IP. Prefer v3 authPriv (SHA or SHA-256 with AES, as supported by the card). v2c is plaintext and supported only if the card permits it. Some Eaton cards support v1/v3 but not v2c; v1 is intentionally unsupported.
-- Record the actual UPS-to-cluster power relationships; the current ANY policy assumes a critical UPS warrants stopping every node in that configured cluster, not that UPS feeds are fully redundant.
+Recommended: Debian 13 minimal, 1 vCPU, 512 MB RAM, 8 GB disk, no desktop or inbound SSH needed. Use the VM console. Add an interface in the UPS VLAN and an interface in the Proxmox management network. Configure stable IPv4 addresses and routes yourself; the installer does not change DHCP or VLANs. Keep the UPS network card and network switches powered during an outage.
 
-## 2. Obtain the installer
+Allow temporary Debian repository access and HTTPS to GitHub for installation; routine Internet access is not required. On the network card configure read-only SNMP v3 authPriv where supported (SHA or SHA-256, AES). v2c is plaintext and should only be used with an isolated network and read-only community. SNMP v1 is not supported. Verify your Eaton 5PX network card model and firmware. Manufacturer-specific MIBs may require later development.
 
-Download from the repository on a trusted workstation. For reproducibility, select a specific reviewed commit rather than a moving branch. The example below retrieves the current main files; use a trusted commit reference instead when available. Inspect the script before executing it.
+On each Proxmox host, the existing OpenSSH service, Python 3, sudo, visudo, ssh-keygen, systemctl and Ed25519 host key must be present. The enrollment script never installs packages on Proxmox and refuses incompatible SSH configuration. Use the host root console. No separate workstation or privileged SSH connection from the VM is required.
+
+## 2. Install everything on the Debian VM
+
+Open a root console inside the VM. Download from the repository directly on that VM. For repeatable deployment, replace main in both URLs with the same reviewed commit. Inspect the script before execution; the manifest checks integrity, not an independent signature. If wget is absent, install it inside the VM using apt.
 
 ```bash
 clear
-curl -fLO https://raw.githubusercontent.com/Ghost47Killer/localpve-ups/main/pveups-installer-v0.2.1.sh
-curl -fLO https://raw.githubusercontent.com/Ghost47Killer/localpve-ups/main/SHA256SUMS
-grep '  pveups-installer-v0.2.1.sh$' SHA256SUMS | sha256sum -c -
-bash -n pveups-installer-v0.2.1.sh
-bash pveups-installer-v0.2.1.sh self-test
+cd /root
+wget -O pveups-installer-v0.2.2.sh https://raw.githubusercontent.com/Ghost47Killer/localpve-ups/main/pveups-installer-v0.2.2.sh
+wget -O SHA256SUMS https://raw.githubusercontent.com/Ghost47Killer/localpve-ups/main/SHA256SUMS
+grep '  pveups-installer-v0.2.2.sh$' SHA256SUMS | sha256sum -c -
+bash -n pveups-installer-v0.2.2.sh
 ```
 
-Expected: 22 tests pass. A checksum checks integrity relative to the manifest; it is not a signature or independent publisher authentication. Transfer the identical installer to the VM and PVE host using your existing trusted administration channel. No internet or Git installation is needed on PVE.
+Do not proceed if the checksum or syntax check fails. Inspect the installer, then:
 
-All remaining examples run in a root console on the indicated machine (use sudo if available to obtain a root shell). Replace PROXMOX_IP with the actual address; do not type the placeholder literally.
+```bash
+clear
+bash pveups-installer-v0.2.2.sh vm-init
+bash pveups-installer-v0.2.2.sh self-test
+```
 
-## 3. Prepare Debian VM
+Expected: 23 tests pass. vm-init installs Python 3, OpenSSH client, SNMP utilities and nftables; creates the monitor service account, installs the application and systemd units inside this VM only. Monitoring is initially stopped. Both poweroff arming commands are disabled in this revision.
 
+Check VM interfaces and forwarding:
 ```bash
 clear
 ip -br -4 addr
 ip -4 route
 sysctl net.ipv4.ip_forward net.ipv6.conf.all.forwarding
-bash pveups-installer-v0.2.1.sh vm-init
 ```
+Both forwarding sysctls should be 0; correct them manually in this dedicated VM if needed. The dedicated firewall blocks forwarding but does not set the sysctls.
 
-Both forwarding settings should be 0; correct manually inside the dedicated VM if necessary. The installer prompts for apt access, installs Python 3, OpenSSH client, Net-SNMP utilities and nftables, creates the unprivileged monitor account, and installs the monitor and firewall systemd units. The monitor is not started automatically during initial installation. No DHCP or VLAN changes are made.
+## 3. Generate the Proxmox connecting script (VM)
+
+Run on the Debian VM, substituting the actual IPv4 management address of the Proxmox node:
 
 ```bash
 clear
-bash pveups-installer-v0.2.1.sh vm-key PROXMOX_IP
+bash pveups-installer-v0.2.2.sh vm-enroll PROXMOX_IP
 ```
 
-Repeat once per protected node. Copy each public key and the source IP shown by the route lookup. Never copy the private key to the host or repository. The VM's UPS NIC IP is not necessarily the management-side SSH source IP.
+This automatically generates or reuses a unique Ed25519 key for that node, obtains the VM source IPv4 from its route, embeds the target IPv4 and PUBLIC key in a standalone enrollment script, and saves that script as /root/pveups-enroll-PROXMOX_IP.sh on the VM. The private key stays under /etc/pveups/keys/ on the VM. A copy-paste block beginning with bash and a heredoc is printed.
 
-## 4. Prepare each lab Proxmox host
+Repeat per node. Review the printed destination/source before enrolling. If the source IP changes, coordinate revocation and re-enrollment rather than bypassing the restriction. Do not expose the generated script publicly.
 
-Use the physical host's console as root, not the Debian VM.
+## 4. Connect the Proxmox host (host console only)
 
-```bash
-clear
-command -v python3 sudo visudo sshd ssh-keygen systemctl
-sshd -t
-visudo -c
-bash pveups-installer-v0.2.1.sh host-setup
-```
+Copy the entire printed bash heredoc block (from its first bash line to the final PVEUPS_HOST_SCRIPT delimiter). Paste it into the intended Proxmox **root console**, not into the monitoring VM. Review and confirm the Y/n prompt.
 
-Enter the management-side source IP from Step 3, then the VM public key for this specific node. Accept creation of the dedicated account. The installer validates effective SSH policy and sudo privileges, refuses conflicting existing account/files and attempts rollback on failure. No sshd reload, packages or PVE API changes are performed. Copy the printed HOST Ed25519 public key from the trusted console, not a network scan.
+Alternatively transfer just the generated enrollment script through your existing trusted administrative channel and run bash on that file. Never copy the full PVEUPS installer or private key to the host.
 
-Verify the local permissions (listing authorization does not execute the command):
+The script checks that the target IP belongs to the local host and checks prerequisites, existing SSH policy, root-owned files, account properties and sudo authorization. It refuses pre-existing managed/unmanaged account conflicts rather than overwriting them. It attempts rollback of its own additions on failure.
+
+Expected:
+- Restricted user pveups created, password locked, no supplemental groups.
+- Root-owned authorized key restricted to the actual VM source IPv4.
+- Exact sudo command: /usr/bin/systemctl poweroff.
+- Lab receiver accepts check and dry-run shutdown; rejects shutdown-live.
+- Existing SSH configuration unchanged; no restart/reload or package installation.
+- Host Ed25519 PUBLIC key displayed.
+
+Copy the HOST public key from this trusted console for the VM configuration. This is distinct from the VM key embedded in the connecting script.
+
+Optional independent host validation:
 
 ```bash
 clear
@@ -71,140 +82,80 @@ sudo -l -U pveups
 sudo -l -U pveups -- /usr/bin/systemctl poweroff
 sudo -l -U pveups -- /usr/bin/systemctl reboot
 ```
+The last command must be denied. These sudo listing commands do not execute shutdown. If you enrolled a host using v0.2.0 or v0.2.1, first remove it using that version's documented host removal procedure during maintenance; do not overwrite the old receiver. See the history in commit 486aeb42cc7deaaab225e418265c6b34af324483.
 
-The final command must be denied. The only effective sudo command should be the exact poweroff invocation. Keep host disarmed: never run host-arm in this guide. See SECURITY.md for why this is necessary.
-
-## 5. Configure the VM
+## 5. Configure and test from the Debian VM
 
 ```bash
 clear
-bash pveups-installer-v0.2.1.sh vm-config
+bash pveups-installer-v0.2.2.sh vm-config
+bash pveups-installer-v0.2.2.sh vm-test
 ```
 
 | Prompt | Initial lab choice |
 |---|---|
-| Number of UPS units | 1 |
-| UPS IP | Actual Eaton network card address |
-| SNMP version | 3 preferred; 2c only if supported |
-| Security name | Read-only SNMP account |
-| Authentication | SHA or SHA-256, match card |
-| Privacy | AES; match card |
-| Number of PVE nodes | 1 for standalone lab |
-| Node IP | Actual host management IP |
-| Hosting node | Y only for the node running this VM |
+| UPS count | 1 (Eaton 5PX) |
+| UPS IP | Actual UPS network-card address |
+| SNMP version | 3 preferred |
+| Auth/privacy | Card-specific read-only account; SHA or SHA-256, AES |
+| Proxmox nodes | 1 for home lab; repeat per actual node |
+| Node IP | Same address used for vm-enroll |
+| Hosting node | Yes only for physical host running this VM |
 | Host public key | Key copied at trusted host console |
 | Poll interval | 5 seconds |
-| Charge threshold | 30 percent |
-| Runtime threshold | 10 minutes |
-| Confirmation | 3 consecutive critical readings |
-| Communication loss timeout | 0 (disabled for initial lab) |
+| Charge/runtime | 30%, 10 minutes |
+| Confirmation | 3 consecutive readings |
+| Communication loss timeout | 0 initially |
 
-For multiple nodes, generate keys and set up each host first. For multiple UPSs, enter each UPS separately. Only one hosting node may be marked; mark none only if the VM is outside all protected nodes. Reconfigure if the VM moves to another physical node. Do not enable routine migration of the monitor without a validated placement strategy.
+The VM keeps the root-owned configuration in /etc/pveups/config.json and pinned keys in /etc/pveups/known_hosts. Credentials are entered without echo; conservative allowed-character restrictions apply. The monitor has read access by design. Do not publish config or keys.
 
-The app stores credentials in /etc/pveups/config.json (root-owned, monitor group readable). Secrets are entered without echo; allowed character restrictions are enforced by the installer. They are written temporarily in a protected Net-SNMP configuration, not passed on its command line. Do not publish these files or terminal output containing secrets.
+Expected SSH check: PVEUPS_CHECK_SAFE; shutdown receives PVEUPS_ACK_DRY_RUN. The tests reject id, reboot, shutdown --force, pvecm expected 1, shutdown-live and empty shell. UPS readings should show battery status, seconds on battery, runtime, charge and output source. Do not proceed if any test fails.
 
-## 6. Confirm communication before applying firewall
-
-```bash
-clear
-bash pveups-installer-v0.2.1.sh vm-test
-```
-
-Expected UPS response: battery_status, seconds, runtime (minutes), charge (percent), source (3 utility, 5 battery). Manufacturer/model are optional identification fields.
-
-Expected SSH results per host:
-
-- PVEUPS_CHECK_SAFE
-- shutdown (always dry-run): ACK
-- id, reboot, shutdown --force, pvecm expected 1 and shell: REJECTED
-
-On each PVE host, independently inspect local receipt:
-
+Independently check the physical Proxmox host:
 ```bash
 clear
 journalctl -t pveups -n 30 --no-pager
 ```
+Look for "Shutdown request received; DRY RUN; poweroff not executed". This proves receipt, not real poweroff behavior.
 
-Look for "Shutdown request received; DRY RUN; poweroff not executed". The test validates receipt and authorization; it does not prove actual shutdown sequencing. If any test fails, stop here.
+## 6. Firewall and dry-run monitoring (VM only)
 
-## 7. Enable VM-only network isolation
-
-Run from the Debian VM console; the default-deny firewall blocks inbound SSH and Internet access.
-
+From the VM console after successful communication tests:
 ```bash
 clear
-bash pveups-installer-v0.2.1.sh vm-firewall-on
+bash pveups-installer-v0.2.2.sh vm-firewall-on
 nft list table inet pveups_guard
-bash pveups-installer-v0.2.1.sh vm-test
-```
-
-The installer owns only the pveups_guard table; it does not flush the ruleset. It permits configured UPS UDP 161, configured host TCP 22, selected ICMP, DHCP and loopback. Validate existing rules coexist, test reboot persistence and check actual outbound/inbound reachability before production. Configure independent hypervisor/network ACLs as defense in depth.
-
-If communication breaks, use the VM console:
-
-```bash
-clear
-bash pveups-installer-v0.2.1.sh vm-firewall-off
-```
-
-This stops monitoring and removes the PVEUPS table. Other rules are not intentionally changed.
-
-## 8. Simulate and observe
-
-```bash
-clear
-bash pveups-installer-v0.2.1.sh vm-simulate
-bash pveups-installer-v0.2.1.sh vm-start
-bash pveups-installer-v0.2.1.sh vm-status
+bash pveups-installer-v0.2.2.sh vm-test
+bash pveups-installer-v0.2.2.sh vm-simulate
+bash pveups-installer-v0.2.2.sh vm-start
+bash pveups-installer-v0.2.2.sh vm-status
 journalctl -u pveups -f
 ```
 
-Simulation sends the dry-run command regardless of UPS battery state. Monitoring runs read-only SNMP polls and dispatches dry-run requests if a real threshold is reached. All remote nodes are dispatched concurrently; the hosting node is last after bounded retries. The first critical event is latched until all UPS readings show normal utility. Failed dispatches have bounded retries and do not automatically repeat indefinitely in the same incident. vm-start resets the incident state.
+Default-deny VM firewall permits selected UPS UDP 161 and Proxmox TCP 22, selected ICMP, DHCP and loopback. It blocks inbound SSH and Internet traffic, so use the console. It owns only its own nftables table. Configure independent network/hypervisor ACLs as defense in depth and test actual reboot persistence. Simulation never requests a live shutdown. The incident engine latches the first critical event until all UPS readings show utility; remote nodes dispatch concurrently, the VM-hosting node last. Bounded retries can leave unconfirmed nodes. No automatic quorum override. Confirm cluster power topology and storage/guest shutdown ordering before any future live mode.
 
-Do not pull mains on a production UPS to test. For a future controlled lab outage, follow the acceptance checklist and keep endpoints disarmed until a separate live procedure has been reviewed.
+If communication breaks, use the VM console to run vm-firewall-off; this stops monitoring and removes only the dedicated table. For troubleshooting, verify routes, source IP, SNMP version/auth and card ACL, host key, journal, existing SSH restrictions and effective sudo policy. Never weaken host SSH policy or disable host-key verification merely to make a test pass.
 
-## 9. Troubleshooting
+## 7. Stop, update, remove
 
-| Symptom | Check |
-|---|---|
-| No SNMP response | Correct card IP/VLAN, route, UDP 161, card access ACL, credentials, SNMP version, authentication and privacy settings |
-| Unsupported or inconsistent UPS MIB | Card firmware and RFC 1628 scalar support; collect sanitized readings, do not guess missing values |
-| SSH check no ACK | VM source IP, TCP 22 reachability, host key, correct per-node public key, existing sshd account restrictions and server logs |
-| SSH policy incompatible | Existing sshd -T output; do not weaken production SSH policy to force installation |
-| Missing sudo or Python | Stop and review prerequisites manually; no automatic host package changes |
-| Unexpected sudo rights | Inspect sudo -l -U pveups and existing global rules; refuse broad access |
-| Host key changed | Verify replacement from trusted host console, then reconfigure known_hosts via vm-config; never disable checking |
-| Firewall blocks traffic | Use VM console and vm-firewall-off, inspect routes and other nftables rules |
-| Service not running | systemctl status pveups; journalctl -u pveups -n 100 --no-pager |
-
-Do not post real IPs, credentials, full configuration or private keys in public issues.
-
-## 10. Stop, update or remove
-
-Stop/disarm VM and optionally disable its firewall before maintenance:
-
+All normal upgrades take place on the VM. Stop and disable monitoring for maintenance:
 ```bash
 clear
-bash pveups-installer-v0.2.1.sh vm-disarm
+bash pveups-installer-v0.2.2.sh vm-disarm
 systemctl disable pveups.service
-bash pveups-installer-v0.2.1.sh vm-firewall-off
+bash pveups-installer-v0.2.2.sh vm-firewall-off
 ```
+Re-run vm-init with a reviewed update, reconfigure if necessary and repeat diagnostics. The VM has no full uninstall command; revoke host credentials before deleting/rebuilding the VM.
 
-vm-disarm stops the service but does not itself disable boot activation. Use the explicit disable above if you want it stopped after reboot. Re-run vm-init for a reviewed VM update, then vm-config if needed, vm-test, firewall-on and dry-run monitoring. This build has no full VM-uninstall command; delete a dedicated disposable test VM only after revoking its keys on all hosts, or preserve it offline.
-
-On each host, from root console:
-
+For host removal, use the saved node-specific enrollment script. Transfer ONLY that file through a trusted admin channel and run on the corresponding host console:
 ```bash
 clear
-bash pveups-installer-v0.2.1.sh host-disarm
-bash pveups-installer-v0.2.1.sh host-remove
+bash pveups-enroll-PROXMOX_IP.sh --remove
 ```
+Or use the original printed paste block, replacing its opening bash heredoc line with bash -s -- --remove followed by the same heredoc delimiter. The removal mode checks that source and key match the enrolled account. Confirm removal; verify getent passwd pveups returns nothing and visudo -c succeeds. No sshd reload. Save enrollment files securely on the VM and revoke all host keys before disposing of the VM. v0.2.1 enrollments require the old removal script, not this new workflow.
 
-Confirm removal with y. This removes dedicated account, key directory, receiver and sudo rule; it does not reload SSH. Verify getent passwd pveups produces no account, and visudo -c succeeds. If using v0.2.0, remove using that version first because it installed different SSH files; review existing state before cleanup. Do not blindly overwrite or delete unmanaged files.
+## 8. Acceptance
 
-## Reference material
+23 local tests are not physical validation. Complete [VALIDATION.md](VALIDATION.md) before production. Live shutdown is unavailable in this release. Do not test mains loss in production or attempt to bypass the lab receiver.
 
-- RFC 1628 UPS MIB: https://www.rfc-editor.org/rfc/rfc1628
-- OpenSSH authorized_keys and restrictions: https://man.openbsd.org/sshd#AUTHORIZED_KEYS_FILE_FORMAT
-- Proxmox cluster manager: https://pve.proxmox.com/pve-docs/pvecm.1.html
-- Proxmox VM management: https://pve.proxmox.com/pve-docs/qm.1.html
+References: [RFC 1628](https://www.rfc-editor.org/rfc/rfc1628), [OpenSSH authorized_keys](https://man.openbsd.org/sshd#AUTHORIZED_KEYS_FILE_FORMAT), [Proxmox cluster manager](https://pve.proxmox.com/pve-docs/pvecm.1.html).

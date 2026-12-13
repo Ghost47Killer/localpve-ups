@@ -1,79 +1,32 @@
 # PVEUPS (localpve-ups)
 
-**Version 0.2.1 — LAB ONLY. Not approved for production shutdowns.**
+**v0.2.2 — VM-first lab release. Not approved for production.**
 
-PVEUPS monitors network UPS equipment from an isolated Debian VM and sends restricted SSH requests to Proxmox VE nodes. It is an independent implementation, not the upstream PVE-UPS API-based application. It is intended for three non-HA clusters, one independent monitoring VM per cluster, with Eaton, APC and CyberPower UPS support subject to hardware validation.
+PVEUPS is an independent UPS monitoring appliance for Proxmox VE. Install the complete application only on a dedicated Debian VM. It polls Eaton, APC and CyberPower network UPS devices using read-only SNMP and sends narrowly restricted SSH requests to configured Proxmox nodes. No PVE API token or reboot privilege is required. Real UPS interoperability and production shutdown behavior are not yet validated.
 
 ## Start here
 
-- [Installation and lab testing guide](docs/INSTALL.md)
-- [Security model and host changes](docs/SECURITY.md)
+- [VM-first installation guide](docs/INSTALL.md)
+- [Security boundaries](docs/SECURITY.md)
 - [Production acceptance checklist](docs/VALIDATION.md)
-- [Current self-contained installer](pveups-installer-v0.2.1.sh)
-- [Release history](CHANGELOG.md)
+- [Current single-file installer](pveups-installer-v0.2.2.sh)
+- [Change history](CHANGELOG.md)
 
-**Do not run host-arm or vm-arm.** The VM's normal live-arming command is disabled in this revision, but host-arm still exists and can authorize a real remote poweroff. The normal shutdown request is a dry run. Keep all endpoints disarmed until an approved maintenance-window test.
+## VM-first installation
 
-## Architecture
+1. From the Debian VM console, download and verify the installer and run `vm-init`.
+2. Run `vm-enroll PROXMOX_IP` in that VM. It creates a unique key for the node and prints a ready-to-paste enrollment script. The script is saved under /root on the VM.
+3. Paste the generated block into the intended Proxmox root console. Confirm the local account creation; copy the PVE host public key from that trusted console.
+4. Back on the VM, run `vm-config` and `vm-test`. Verify the host journal and denied operations before enabling the VM firewall and dry-run monitoring.
 
-```text
-Read-only SNMP UDP/161
-Eaton / APC / CyberPower UPS network
-                |
-       isolated Debian VM
-       monitoring + decisions
-                |
-        SSH TCP/22, per-node key
-        /       |       \
-     PVE 1    PVE 2    PVE 3
-```
+No intermediate workstation, root SSH from the VM, or full installer on Proxmox is required. Repeat enrollment for each node. All private keys, UPS credentials, monitoring code, thresholds, firewall and logs stay on the Debian VM. Proxmox receives only a small enrollment utility with public-key material. It installs a restricted local account, root-owned key directory, restricted login shell and exact sudo rule; it does not install packages or change/reload sshd configuration.
 
-Poll all assigned UPS devices concurrently. ANY confirmed critical UPS triggers the entire configured cluster (for distributed, nonredundant power). Dispatch remote-node SSH requests concurrently; contact the VM-hosting node last after bounded retries. No HA handling or automatic quorum manipulation. Do not treat ping failure as proof of poweroff.
+**Lab safety:** v0.2.2's generated receiver accepts only check and shutdown (dry run); shutdown-live is explicitly rejected, even if an old arming marker exists. Neither host nor VM arming is available through this version. The sudo rule itself still grants the exact poweroff invocation, so validate the real SSH/PAM and local-account boundaries. Never use the archived versions to enroll a new host.
 
-## Minimal Proxmox footprint
+## Architecture and status
 
-The host installer adds a dedicated local user, a root-owned key directory and restricted login shell, and one sudoers rule:
+One monitoring VM per independent non-HA cluster. Multiple UPS devices monitored concurrently; ANY confirmed critical UPS triggers the configured cluster. Remote nodes are dispatched in parallel, the VM-hosting node last. No automatic quorum overrides, HA changes or UPS write commands. Defaults: 30% charge, 10-minute runtime, 5-second polling, three critical readings. Confirm the actual power mapping and measured shutdown times before any future live release.
 
-```sudoers
-pveups ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff
-```
+23 local regression tests passed, including generated enrollment shell/Python syntax and rejection of live requests with a mocked sudo. Live SSH, SNMP, nftables and shutdown behavior still need physical testing. See the acceptance checklist.
 
-No new host service, monitoring agent, Proxmox API token, SSH daemon configuration change or reload, automatic package installation, network change or /etc/pve modification. An incompatible existing SSH policy or missing sudo causes setup to stop. The host receiver is the only custom host code.
-
-## Lab quick start
-
-Download the installer on a trusted workstation, inspect it, verify its SHA-256 against [SHA256SUMS](SHA256SUMS), then transfer the same file to the fresh Debian VM and each lab host using existing administrative access. Do not pipe unreviewed remote scripts into a root shell.
-
-Run on Debian VM (root, or use sudo if configured):
-
-```bash
-clear
-bash pveups-installer-v0.2.1.sh self-test
-bash pveups-installer-v0.2.1.sh vm-init
-bash pveups-installer-v0.2.1.sh vm-key PROXMOX_IP
-```
-
-Replace PROXMOX_IP with the actual management IPv4. Repeat vm-key for each node. On each Proxmox console as root:
-
-```bash
-clear
-bash pveups-installer-v0.2.1.sh host-setup
-```
-
-Enter the VM source IP and its node-specific public key. Copy the host Ed25519 public key from the trusted console. Back on the VM as root:
-
-```bash
-clear
-bash pveups-installer-v0.2.1.sh vm-config
-bash pveups-installer-v0.2.1.sh vm-test
-```
-
-Do not proceed if any check fails. See the full guide for firewall, simulation, monitoring, removal and troubleshooting.
-
-## Status
-
-The current installer passed Bash syntax checks and 22 local regression tests. These are mocked/unit tests, not physical-device, SSH daemon, nftables, or actual Proxmox shutdown validation. The first target is an Eaton 5PX 1500 with an SNMP-capable network card. No production readiness claim is made.
-
-Older versions are retained under archive/ for history and migration only. Do not use them for a new installation.
-
-Never commit actual UPS credentials, private keys, inventory, live configuration or production network details to this public repository.
+This repository is public: never commit actual generated enrollment scripts, inventory, IPs, private keys, credentials or configuration. Older installers are preserved for migration/removal and history only.

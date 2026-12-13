@@ -8,3 +8,5 @@ id_ed25519*
 incident.json
 .env
 keys/
+
+pveups-enroll-*.sh
