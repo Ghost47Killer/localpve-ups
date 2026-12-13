@@ -102,6 +102,7 @@ jobs:
           bash -n pveups-local-update-v0.4.6.sh
           bash -n pveups-local-update-v0.4.7.sh
           bash -n pveups-local-update-v0.4.8.sh
+          bash -n pveups-local-update-v0.4.9.sh
           python3 - <<'PY'
           from pathlib import Path
           import subprocess
@@ -372,4 +373,29 @@ jobs:
               dom=subprocess.check_output([browser,'--headless','--no-sandbox','--disable-gpu','--disable-dev-shm-usage','--allow-file-access-from-files','--virtual-time-budget=4000','--dump-dom',path.as_uri()],text=True,stderr=subprocess.DEVNULL,timeout=45)
               assert 'data-separate="PASS"' in dom,dom[dom.find('<body'):dom.find('<body')+300]
           print('v0.4.8 separate web actions and rollback-only dialog passed.')
+          fullcopy=load('0.4.9')
+          c10,w10=fullcopy['prepare'](c9,w9)
+          with tempfile.TemporaryDirectory() as td:
+              dpath=Path(td)
+              for name,source in [('pveups.py',c10),('pveups-web.py',w10)]:
+                  path=dpath/name;path.write_text(source)
+                  subprocess.run(['python3','-I',str(path),'self-test'],check=True)
+              ns={'__name__':'fullcopy_web'};exec(compile(w10,'fullcopy-web','exec'),ns)
+              js=dpath/'layout.js';js.write_text(ns['UI_LAYOUT_JS'])
+              subprocess.run(['node','--check',str(js)],check=True)
+              for mode in (False,True):
+                  page=ns['dashboard']('TOKEN',d,result={'ip':'192.0.2.5','script':command,'rollback_only':mode},page='nodes')
+                  scripts={'/appearance.js':ns['UI_THEME_JS'],'/layout.js':ns['UI_LAYOUT_JS'],'/events.js':ns['UI_LOG_JS'],'/pveups-local.js':ns['LOCAL_DASHBOARD_JS']}
+                  page=page.replace('</head>',stub+'</head>')
+                  for url,code in scripts.items():
+                      page=re.sub(r'<script src="'+re.escape(url)+r'"(?: defer)?></script>',lambda _: '<script>'+code+'</script>' if url=='/appearance.js' else '<script>document.addEventListener("DOMContentLoaded",()=>{'+code+'});</script>',page)
+                  expected=("bash -s -- --remove" if mode else "bash")+" <<'PVEUPS_HOST_SCRIPT'\n"+command+"PVEUPS_HOST_SCRIPT\n"
+                  selector='[data-copy-rollback]' if mode else '[data-copy-enrollment]'
+                  preview='rollback-command' if mode else 'enroll-command'
+                  check="<script>document.addEventListener('DOMContentLoaded',async()=>{try{let captured;Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async t=>{captured=t}}});const b=document.querySelector("+__import__('json').dumps(selector)+"),p=document.getElementById("+__import__('json').dumps(preview)+");if(!(b.compareDocumentPosition(p)&Node.DOCUMENT_POSITION_FOLLOWING))throw Error('button position');b.click();await Promise.resolve();if(captured!=="+__import__('json').dumps(expected)+")throw Error('incomplete clipboard');document.body.dataset.fullcopy='PASS'}catch(e){document.body.dataset.fullcopy='FAIL '+e.message}});</script>"
+                  page=page.replace('</body>',check+'</body>')
+                  path=dpath/('copy-'+str(mode)+'.html');path.write_text(page)
+                  dom=subprocess.check_output([browser,'--headless','--no-sandbox','--disable-gpu','--disable-dev-shm-usage','--virtual-time-budget=4000','--dump-dom',path.as_uri()],text=True,stderr=subprocess.DEVNULL,timeout=45)
+                  assert 'data-fullcopy="PASS"' in dom,dom[dom.find('<body'):dom.find('<body')+300]
+          print('v0.4.9 complete clipboard payloads and button placement verified.')
           PY
