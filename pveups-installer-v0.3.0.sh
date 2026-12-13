@@ -15,13 +15,14 @@ if (( privileged )); then
   command -v sudo >/dev/null || { echo 'sudo is required; ask your Debian administrator to configure it.' >&2; exit 1; }
   sudo -v
 fi
-if ! command -v python3 >/dev/null; then
-  [[ $mode == install || $mode == vm-init ]] || { echo 'Python 3 required; run install first.' >&2; exit 1; }
-  echo '===== INSTALLING BOOTSTRAP DEPENDENCY ====='
+if ! command -v python3 >/dev/null || ! command -v openssl >/dev/null; then
+  [[ $mode == install ]] || { echo 'Python 3 and OpenSSL are required; run install first.' >&2; exit 1; }
+  echo '===== INSTALLING BOOTSTRAP DEPENDENCIES ====='
   echo '  python3 - Python runtime'
+  echo '  openssl - HTTPS certificates and validation'
   echo 'Temporary access to Debian package repositories is required.'
   sudo -- /usr/bin/apt-get update
-  sudo -- /usr/bin/apt-get install -y --no-install-recommends python3
+  sudo -- /usr/bin/apt-get install -y --no-install-recommends python3 openssl
 fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
