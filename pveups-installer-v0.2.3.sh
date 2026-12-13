@@ -17,8 +17,11 @@ if (( privileged )); then
 fi
 if ! command -v python3 >/dev/null; then
   [[ $mode == install || $mode == vm-init ]] || { echo 'Python 3 required; run install first.' >&2; exit 1; }
-  read -r -p 'Install Python 3 using apt (temporary internet access required)? [Y/n]: ' reply
-  case ${reply,,} in ''|y|yes) sudo -- /usr/bin/apt-get update; sudo -- /usr/bin/apt-get install -y --no-install-recommends python3;; *) exit 1;; esac
+  echo '===== INSTALLING BOOTSTRAP DEPENDENCY ====='
+  echo '  python3 - Python runtime'
+  echo 'Temporary access to Debian package repositories is required.'
+  sudo -- /usr/bin/apt-get update
+  sudo -- /usr/bin/apt-get install -y --no-install-recommends python3
 fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -229,14 +232,27 @@ def validate(c):
         if u['version']=='3' and u['auth'] not in ('SHA','SHA-256'): fail('Invalid auth algorithm.')
     return c
 
+def install_dependencies():
+    packages=('python3','openssh-client','snmp','nftables')
+    say('\n===== INSTALLING REQUIRED DEPENDENCIES =====')
+    say('  python3        - application runtime')
+    say('  openssh-client - secure Proxmox communication')
+    say('  snmp           - UPS monitoring')
+    say('  nftables       - VM firewall')
+    say('Temporary access to Debian package repositories is required.')
+    say('Updating package lists...')
+    run(['apt-get','update'])
+    say('Installing required packages...')
+    run(['apt-get','install','-y','--no-install-recommends',*packages])
+    say('Dependencies ready.\n')
+
 def vm_init(source):
     root(); vm_only(); administrator()
     if RUN.exists(): fail('Disarm the VM before installing or updating.')
     if sp.run(['systemctl','is-active','--quiet','pveups-firewall.service']).returncode==0: fail('Disable the PVEUPS firewall for maintenance before reinstalling.')
     if any(p.is_symlink() for p in (CFG,STATE,APP,UNIT,FWUNIT,CFG/'.managed')): fail('Unexpected symlink in managed paths.')
     if not (CFG/'.managed').is_file() and any(p.exists() for p in (APP,UNIT,FWUNIT)): fail('Existing unmanaged application or units; inspect before installing.')
-    if not yes('Install minimal packages (temporary package egress needed)?',True): return False
-    run(['apt-get','update']); run(['apt-get','install','-y','--no-install-recommends','python3','openssh-client','snmp','nftables'])
+    install_dependencies()
     if not Path('/etc/pveups/.managed').exists():
         if CFG.exists() or STATE.exists(): fail('Existing unmanaged PVEUPS directories; inspect before continuing.')
         try: pwd.getpwnam(MON); fail('Existing unmanaged service account.')
@@ -677,6 +693,13 @@ def selftest():
                 self.assertEqual(path.read_text(),'test payload')
                 path.unlink(); path.symlink_to(Path(d)/'other')
                 with self.assertRaises(sp.CalledProcessError): capture(args,input='test payload')
+        def test_dependencies_automatic(self):
+            from unittest.mock import call
+            with patch('__main__.run') as runner, patch('builtins.input',side_effect=AssertionError('Unexpected dependency prompt')), patch('__main__.say') as output:
+                install_dependencies()
+                self.assertEqual(runner.call_args_list,[call(['apt-get','update']),call(['apt-get','install','-y','--no-install-recommends','python3','openssh-client','snmp','nftables'])])
+                for package in ('python3','openssh-client','snmp','nftables'):
+                    self.assertTrue(any(package in str(c) for c in output.call_args_list))
         def test_firewall_dependency(self):
             self.assertIn('BindsTo=pveups-firewall.service',SERVICE)
             self.assertIn('net.ipv4.ip_forward = 0',FORWARD_TEXT)
