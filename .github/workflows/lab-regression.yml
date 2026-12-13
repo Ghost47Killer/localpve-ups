@@ -103,6 +103,7 @@ jobs:
           bash -n pveups-local-update-v0.4.7.sh
           bash -n pveups-local-update-v0.4.8.sh
           bash -n pveups-local-update-v0.4.9.sh
+          bash -n pveups-local-update-v0.4.10.sh
           python3 - <<'PY'
           from pathlib import Path
           import subprocess
@@ -398,4 +399,16 @@ jobs:
                   dom=subprocess.check_output([browser,'--headless','--no-sandbox','--disable-gpu','--disable-dev-shm-usage','--virtual-time-budget=4000','--dump-dom',path.as_uri()],text=True,stderr=subprocess.DEVNULL,timeout=45)
                   assert 'data-fullcopy="PASS"' in dom,dom[dom.find('<body'):dom.find('<body')+300]
           print('v0.4.9 complete clipboard payloads and button placement verified.')
+          loginfix=load('0.4.10')
+          c11,w11=loginfix['prepare'](c10,w10)
+          with tempfile.TemporaryDirectory() as td:
+              dpath=Path(td)
+              for name,source in [('pveups.py',c11),('pveups-web.py',w11)]:
+                  path=dpath/name;path.write_text(source)
+                  subprocess.run(['python3','-I',str(path),'self-test'],check=True)
+              ns={'__name__':'loginfix_web'};exec(compile(w11,'loginfix-web','exec'),ns)
+              for name in ('LOCAL_DASHBOARD_JS','UI_LOG_JS'):
+                  js=dpath/(name+'.js');js.write_text(ns[name])
+                  subprocess.run(['node','--check',str(js)],check=True)
+          print('v0.4.10 HTTPS login redirects, session expiry, CSRF protection and client JavaScript checks passed.')
           PY
