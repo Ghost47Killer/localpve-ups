@@ -442,13 +442,20 @@ def vm_config(enroll=False):
     say('Saved; monitor remains stopped and disarmed. ANY UPS critical -> entire cluster.')
     return True
 
+def snmp_token(v):
+    if not isinstance(v,str) or not 1<=len(v)<=255 or not all(32<=ord(c)<127 for c in v):
+        fail('Invalid SNMP credential; use printable ASCII without control characters.')
+    # Net-SNMP double-quoted config strings support escaping quotes and backslashes.
+    return json.dumps(v,ensure_ascii=True)
+
 def snmp(u, oids, numeric=True):
     with tempfile.TemporaryDirectory(prefix='pveups-snmp-') as d:
         conf=Path(d)/'snmp.conf'
         if u['version']=='3':
             lines={'defVersion':'3','defSecurityName':u['user'],'defSecurityLevel':'authPriv','defAuthType':u['auth'],'defAuthPassphrase':u['authpass'],'defPrivType':'AES','defPrivPassphrase':u['privpass']}
         else: lines={'defVersion':'2c','defCommunity':u['community']}
-        conf.write_text(''.join(k+' '+v+'\n' for k,v in lines.items())); conf.chmod(0o600)
+        secret_keys={'defSecurityName','defAuthPassphrase','defPrivPassphrase','defCommunity'}
+        conf.write_text(''.join(k+' '+(snmp_token(v) if k in secret_keys else v)+'\n' for k,v in lines.items())); conf.chmod(0o600)
         env={'PATH':'/usr/bin:/bin','LC_ALL':'C','HOME':d,'SNMPCONFPATH':d,'SNMP_PERSISTENT_DIR':d,'MIBS':''}
         result=sp.run(['/usr/bin/snmpget','-v',u['version'],'-Oqve','-t','2','-r','1','udp:'+u['ip']+':161',*oids],text=True,capture_output=True,timeout=8,env=env)
         if result.returncode: fail('SNMP request failed (check credentials, ACL, routing and MIB support).')
@@ -762,6 +769,11 @@ def selftest():
                 with self.assertRaises(RuntimeError): verify_ssh_policy(self.ssh_policy()+[entry])
         def test_minimal_ssh_policy_rejects_forced_command(self):
             with self.assertRaises(RuntimeError): verify_ssh_policy(self.ssh_policy()+['forcecommand internal-sftp'])
+        def test_snmp_token(self):
+            for v in ('a# b"c\\d',' leading trailing ','!$%^&*()'):
+                self.assertEqual(json.loads(snmp_token(v)),v)
+            for v in ('','a\ninjection','a\tb'):
+                with self.assertRaises(RuntimeError): snmp_token(v)
         def test_web_firewall_empty(self):
             w={'bind':'192.0.2.1','clients':'192.0.2.0/24','interface':'eth1'}
             t=firewall_text({'ups':[],'nodes':[]},w)
@@ -897,11 +909,9 @@ def text(v, maximum=128):
     return v
 
 def credential(v, minimum=1):
-    # Net-SNMP uses line-oriented config. Do not silently reinterpret ambiguous tokens.
+    # Core encodes every secret as a quoted Net-SNMP token; reject controls.
     v=text(v,255)
     if len(v)<minimum: fail('SNMP passphrases require at least '+str(minimum)+' characters.')
-    if v!=v.strip() or any(x in v for x in ('#','"',"'",'\\')):
-        fail('SNMP credential cannot start/end with whitespace or contain quotes, # or backslash in this lab build.')
     return v
 
 def label(v):
@@ -1075,7 +1085,7 @@ def perform(action,f):
         save_config(d); return 'Policy saved. Monitoring stopped.'
     if action=='test_ups':
         a=addr(f['ip']); find(d['ups'],a)
-        return monitor_command('web-test-ups',a,timeout=25)
+        return monitor_command('web-test-ups',a,timeout=75)
     if action=='test_node':
         a=addr(f['ip']); n=find(d['nodes'],a)
         if not n.get('hostkey'): fail('Pin the host key first.')
@@ -1527,7 +1537,9 @@ def selftest():
             s.remove(t); self.assertIsNone(s.get(t))
         def test_credential_validation(self):
             self.assertEqual(credential('A pass!$%&*()',8),'A pass!$%&*()')
-            for x in ('short','a\ninjection',' badpass123','pass#word','pass\\word','pass"word'):
+            for x in (' badpass123 ','pass#word','pass\\word','pass"word'):
+                self.assertEqual(credential(x,8),x)
+            for x in ('short','a\ninjection','a\tinjection','pässword'):
                 with self.assertRaises(ValueError): credential(x,8)
         def test_sanitized(self):
             d=default_config(); d['ups']=[{'ip':'192.0.2.1','name':'A','version':'3','auth':'SHA','user':'SECRET','authpass':'SECRET','privpass':'SECRET'}]
@@ -1545,6 +1557,49 @@ def selftest():
             for t in ('UPS management','Proxmox management','Shutdown policy','DRY RUN','TOKEN'):
                 self.assertIn(t,p)
             self.assertNotIn('<script>',p)
+        def test_https_login_and_csrf(self):
+            import http.client
+            from unittest.mock import patch
+            with tempfile.TemporaryDirectory() as d:
+                cert=Path(d)/'cert.pem'; key=Path(d)/'key.pem'
+                cmd(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=localhost','-keyout',str(key),'-out',str(cert)])
+                ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(cert,key)
+                s={'bind':'127.0.0.1','clients':'127.0.0.1/32','interface':'lo'}
+                record=password_record('test password 12345')
+                status=sanitized(default_config()); status.update(monitor=False,firewall=True,settings=s)
+                calls=[]
+                def fake_rpc(action,fields=None):
+                    calls.append(action)
+                    return status if action=='status' else 'test action accepted'
+                with Server(('127.0.0.1',0),Handler,ctx,s) as server:
+                    port=server.server_address[1]; origin='https://127.0.0.1:'+str(port)
+                    t=threading.Thread(target=server.serve_forever,daemon=True); t.start()
+                    def request(method,path,body=None,cookie=None,source=origin):
+                        conn=http.client.HTTPSConnection('127.0.0.1',port,context=ssl._create_unverified_context(),timeout=8)
+                        headers={'Host':'127.0.0.1:'+str(port)}
+                        if body is not None: headers.update({'Content-Type':'application/x-www-form-urlencoded','Origin':source})
+                        if cookie: headers['Cookie']=cookie
+                        conn.request(method,path,urllib.parse.urlencode(body) if body is not None else None,headers)
+                        response=conn.getresponse(); ans=(response.status,response.read().decode(),response.getheader('Set-Cookie')); conn.close()
+                        return ans
+                    try:
+                        with patch('__main__.PORT',port),patch('__main__.auth_record',return_value=record),patch('__main__.rpc',side_effect=fake_rpc):
+                            self.assertIn('Sign in',request('GET','/')[1])
+                            self.assertEqual(request('POST','/action',{'action':'start','csrf':'bad'})[0],403)
+                            self.assertEqual(request('POST','/login',{'username':'admin','password':'wrong'})[0],401)
+                            code,body,cookie=request('POST','/login',{'username':'admin','password':'test password 12345'})
+                            self.assertEqual(code,200); self.assertIn('Cluster overview',body)
+                            self.assertIn('Secure; HttpOnly; SameSite=Strict',cookie)
+                            cookie=cookie.split(';')[0]
+                            token=cookie.split('=',1)[1]; csrf=server.sessions.get(token)
+                            self.assertEqual(request('POST','/action',{'action':'start','csrf':'bad'},cookie)[0],403)
+                            self.assertEqual(request('POST','/action',{'action':'start','csrf':csrf},cookie,'https://wrong.example')[0],403)
+                            self.assertNotIn('start',calls)
+                            self.assertIn('test action accepted',request('POST','/action',{'action':'start','csrf':csrf},cookie)[1])
+                            self.assertIn('start',calls)
+                            self.assertEqual(request('POST','/action',{'action':'logout','csrf':csrf},cookie)[0],200)
+                            self.assertEqual(request('POST','/action',{'action':'start','csrf':csrf},cookie)[0],403)
+                    finally: server.shutdown(); t.join(5)
         def test_units(self):
             self.assertIn('User=pveups-web',WEB_UNIT); self.assertIn('NoNewPrivileges=yes',WEB_UNIT)
             self.assertIn('SocketMode=0660',SOCKET_UNIT)
