@@ -1,56 +1,31 @@
-# PVEUPS production acceptance checklist
+# Physical acceptance for v1.0.0
 
-**Status: lab only, not production approved.** CI runs historical baseline and candidate regression suites, including actual loopback HTTPS login, cookies, origin/CSRF and logout checks with a mocked maintenance broker. CI does not prove physical device or operating system service behavior.
+**Open.** The administrator performs these checks. Automated tests use inert transports. Prior operator evidence covers Eaton 5PX polling (including MD5/DES), SSH pinning, restricted checks, old receiver receipt and a previous fresh install. Those results do not establish graceful poweroff or v1.0.0 installation.
 
-## Current lab evidence — 2026-12-13
+## Before using real equipment
 
-These are operator-reported observations, not complete production gates.
+- [ ] Record the deployed commit, date, operator, maintenance window and rollback plan privately. Back up affected guests and verify independent management access.
+- [ ] Install on a fresh Debian 13 VM. Confirm SSH remains reachable from a second authorized session, HTTPS 8443 responds and the TLS fingerprint matches. Verify unauthorized clients are blocked.
+- [ ] Check multiple networks, management interface, source routes, firewall persistence, default-deny egress and service identities. Disable and re-enable management SSH from the website with a console open.
+- [ ] Add the UPS, test its read-only profile, verify real charge, runtime, source, input/output voltage and load. Check automatic startup, reboot recovery, an unreachable device, telemetry expiry and an intentional monitoring stop across saves and reboot. Resume monitoring.
+- [ ] On disposable VM copies, compare the locally patched and consolidated 0.5.4 upgrades. Confirm credentials, pins, TLS, firewall, network, history and backups survive. Verify restoration after a failed update and removal of temporary egress rules.
 
-- [x] Local v0.5.0 upgrade completed.
-- [x] One physical Eaton 5PX UPS read successfully; five-second monitoring and fresh telemetry confirmed.
-- [x] One physical controller-hosting Proxmox node enrolled, pinned, restricted check/dry-run ACK and six unauthorized commands rejected.
-- [x] CI virtual scenario and browser Testing page checks passed.
-- [ ] Resolve dashboard telemetry regression and verify authenticated end-to-end rendering with live appliance readings.
-- [ ] Physical Testing Center execution/history, state isolation, real dry-run through new UI.
-- [ ] Complete multi-node tests and full enrolled-host rollback, independent security review and all production gates below.
+## Actual shutdown on the disposable R620
 
-See [active handoff](../ai/ACTIVE-HANDOFF.md) for details and next actions.
+1. Schedule downtime and keep automatic protection off. Check the target's physical asset identity and IPv4 in the trusted console. For the first test enroll only the disposable R620. Move unrelated guests and verify independent BMC access.
+2. For an existing legacy enrollment follow [receiver replacement](LOCAL-APPLIANCE.md#receiver-replacement). Otherwise use Dashboard → **+ Add Proxmox**, save and run the connecting script on the R620 console. Confirm live authorization. Pin the HOST Ed25519 public key from that console.
+3. In **Testing → Connection tests**, select **Verify** for this host. Confirm pinned key, authentication, receiver, shutdown capability, unauthorized-command rejection and blocked shell. Verification cannot request poweroff. Stop if capability is unavailable. Optionally observe the host with `journalctl -t pveups -f -n 0`.
+4. Open **Testing → Actual shutdown**. Select the R620, compare its IP with the independent console, type that exact IPv4 address, enter the current PVEUPS administrator password and check the authorization box. Press **Shut down selected node** once. This sends a real graceful poweroff request. A UPS, simulated outage, cluster, VM-host selection and stopped monitoring are unnecessary.
+5. Check **Testing → View test history**. A preflight failure means the shutdown command was not sent. An accepted request means the receiver returned success after systemctl accepted poweroff. Missing, late or invalid acknowledgments leave delivery unconfirmed. Never infer power state from the ACK, loss of SSH or ping. Do not resubmit until the outcome is independently established.
+6. Verify orderly guest termination, host shutdown and physical power state through iDRAC or direct observation. Check that all other systems stayed up. Restart the R620 manually and verify guests, pinned SSH, dashboard, logs and polling. Record the results privately.
 
-## v0.5.4 candidate — standalone shutdown delivery
+- [ ] Receiver installation, safe verification, mismatched key/source rejection, shell/PTY/forwarding restrictions and matching disconnect/re-enrollment confirmed.
+- [ ] Actual website request, graceful guest and host shutdown, independent power-off evidence, unaffected hosts and restart verified.
 
-Testing → Test shutdown delivery selects one pinned node and requires confirmation. Existing UPS-only monitoring may remain active. Firewall active and no live marker are mandatory. The monitor account performs the existing restricted `check` followed by exactly one `shutdown` request; PASS requires exit zero and exact `PVEUPS_ACK_DRY_RUN`. No retries or negative security probes in this shortcut, no changes to incident state, receiver, credentials, or cluster settings. Full low-battery simulation remains separate. History records PASS/FAIL. v0.5.3 full CI passed (run 49153426070).
+## Controlled automatic test
 
-Operator physical evidence on 2026-12-13: controller `web-test-node` returned safe check, dry-run ACK, and six rejected unauthorized requests. Independent RFam01 journal at 14:31:13 confirmed `Shutdown request received; DRY RUN; poweroff not executed`, followed by six rejection entries. This establishes physical command receipt for the existing receiver, not yet for the new website button or full battery simulation. Full CI and live dashboard/browser acceptance remain required. Live shutdown disabled.
-
-## Gate 1 — fresh isolated VM
-- [ ] Verify pinned installer and SHA-256 manifest; run complete embedded suites.
-- [ ] Install from normal Debian administrator, no root login; verify package progress and no UPS questions in terminal.
-- [ ] Verify chosen management interface and client CIDR, TLS fingerprint, initial password, password change/reset and login throttling.
-- [ ] Verify web and monitor service accounts, groups, filesystem modes, root broker peer checks and denial of arbitrary actions.
-- [ ] Verify firewall syntax, persistence, client range/interface restrictions, blocked forwarding and unrelated traffic; confirm external network ACLs.
-- [ ] Verify reboot persistence of HTTPS, firewall and configured monitoring; test console recovery.
-- [ ] Verify invalid form values do not overwrite valid configuration; inspect credential encoding with actual card.
-- [ ] Verify UPS add/edit/remove, no secret redisplay, read-only v3 authPriv, optional telemetry, communication failures and v2c restrictions.
-- [ ] Verify Proxmox enrollment generated/downloaded, trusted host-key pinning, wrong source/key and changed-key refusal, actual SSH/PAM/sudo boundaries, SFTP/SCP/PTY/forwarding denial, shutdown-live rejection and matching host removal.
-- [ ] Verify monitoring remains stopped when configuration incomplete, firewall fails, host key invalid or any diagnostics fail.
-- [ ] Verify policies, simulated critical battery, incident logging, concurrent remote dispatch, hosting node last, bounded retries and no quorum override.
-- [ ] Verify root-only backup contents/mode, recovery from backup on a disposable VM, revoke old keys before VM deletion.
-- [ ] Verify restart/incident recovery, stale telemetry, malformed requests, broker concurrency and interrupted configuration writes.
-
-## Gate 2 — controlled live lab, separate approval
-- [ ] Implement and independently review explicit live controls; current version must reject actual shutdown.
-- [ ] Schedule maintenance and backups; validate QEMU guest agent/ACPI and LXC shutdown.
-- [ ] Measure worst-case guest and host shutdown timing, storage/service dependencies and runtime threshold safety margin.
-- [ ] Verify actual physical power state independently of ACK or ping.
-- [ ] Test utility restoration mid-incident and recovery without automatic quorum manipulation.
-
-## Gate 3 — cluster interoperability
-- [ ] Test Eaton 5PX card model/firmware and real APC/CyberPower cards, auth methods and MIBs.
-- [ ] Validate simultaneous cluster shutdown, VM hosting node last, quorum behavior, no HA, redundant PSUs and shared storage.
-- [ ] Validate network infrastructure survival and failure of the PVEUPS VM.
-
-## Gate 4 — production change control
-- [ ] Independent security/code audit, including web authentication, TLS, broker privilege boundaries, SSH/PAM, sudo and secret handling.
-- [ ] Implement reviewed signed update, backup restoration, certificate lifecycle, alerting and recovery procedures.
-- [ ] Validate one isolated VM per independent cluster; no shared credentials.
-- [ ] Pilot dry-run and sign off measured thresholds and fallback plans before live approval.
+- [ ] Isolate the test power domain and all test nodes. Keep independent console access and sufficient runtime for safe recovery. Confirm every listed host may power off. Never test automatic operation with unrelated production nodes enrolled.
+- [ ] Enable protection explicitly in Protection → Shutdown policy. Verify a short outage clears before the confirmation count. Under controlled conditions confirm low battery causes a real shutdown. Measure detection, delivery, guest termination and remaining runtime.
+- [ ] Verify concurrent dispatch, an unreachable target, optional VM host last, one incident across controller restart, no repeat after ambiguous delivery and independent power state of each intended target. Verify every unintended host stayed up.
+- [ ] Restore utility, restart systems, verify the incident clears only after consecutive healthy samples, confirm subsequent recovery and disable protection before reconfiguration.
+- [ ] Review firewall, certificate lifecycle, service separation, host sudo policy and rollback evidence. Record administrator approval before changing the channel. Publish no credentials, real addresses, console output containing secrets or raw appliance backups.

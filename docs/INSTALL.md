@@ -1,49 +1,59 @@
-# PVEUPS fresh install — v0.5.4
+# Installing PVEUPS v1.0.0
 
 ## Fresh installation — copy and paste
 
-Run the entire block in a fresh Debian 13 VM console as a normal sudo-capable administrator (not root and not on the Proxmox host). Temporary Internet access is required. This downloads the pinned v0.5.4 installer, checks its GitHub regression result and SHA-256, then automatically runs it. It stops if CI has not passed. Physical fresh-install acceptance is still required.
+Use a fresh **dedicated Debian 13 VM** with a normal sudo administrator, console access and temporary connectivity to Debian repositories and GitHub. Take a VM snapshot first. Keep a console open through commissioning. This build can initiate real graceful shutdown. The physical acceptance checklist is still open.
+
+Paste the whole block in Bash. It requires a successful main-branch push run for the specified commit, checks the installer against a pinned SHA-256 digest, and runs it. The installer verifies its own pinned application files before privilege elevation for deployment.
 
 ```bash
 clear
 (
     set -euo pipefail
     umask 077
-    [[ $EUID != 0 && ! -e /usr/bin/pveversion ]]
-    systemd-detect-virt --vm --quiet
+    [[ $EUID != 0 && ! -e /usr/bin/pveversion && ! -d /etc/pve ]] &&
+        systemd-detect-virt --vm --quiet &&
+        grep -qx 'VERSION_ID="13"' /etc/os-release && grep -qx 'ID=debian' /etc/os-release ||
+        { echo 'Use a normal administrator on a dedicated Debian 13 VM.' >&2; exit 1; }
     sudo -v
     if ! command -v curl >/dev/null || ! command -v python3 >/dev/null ||
        [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
         sudo apt-get update
         sudo apt-get install -y curl ca-certificates python3
     fi
-
-    REF=143f560e82057c8811adc964838698d91feac3d3
+    export PVEUPS_COMMIT=55f8d595199a0d463ab29434b110df4aeb355fb8
     REPO=Ghost47Killer/localpve-ups
     WORK=$(mktemp -d)
     trap 'rm -rf -- "$WORK"' EXIT
-    curl -fsS --proto '=https' --connect-timeout 10 --max-time 60 \
-        "https://api.github.com/repos/$REPO/actions/runs/49171994018" \
-        -o "$WORK/ci.json"
-    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("head_sha")==sys.argv[2] and d.get("conclusion")=="success" else "Installer CI has not passed; no installation performed.")' "$WORK/ci.json" "$REF"
-    curl -fsS --proto '=https' --connect-timeout 10 --max-time 120 \
-        "https://raw.githubusercontent.com/$REPO/$REF/pveups-install.sh" \
+    curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 60 \
+        "https://api.github.com/repos/$REPO/actions/runs/49178938642" -o "$WORK/ci.json"
+    python3 -I - "$WORK/ci.json" "$PVEUPS_COMMIT" "$REPO" <<'PY'
+import json,sys
+d=json.load(open(sys.argv[1]))
+if not (d.get("head_sha")==sys.argv[2] and d.get("repository",{}).get("full_name")==sys.argv[3]
+        and d.get("head_branch")=="main" and d.get("event")=="push"
+        and d.get("path")==".github/workflows/lab-regression.yml"
+        and d.get("status")=="completed" and d.get("conclusion")=="success"):
+    sys.exit("The pinned regression run has not passed. Installation stopped.")
+PY
+    curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 120 \
+        "https://raw.githubusercontent.com/$REPO/$PVEUPS_COMMIT/pveups-install.sh" \
         -o "$WORK/pveups-install.sh"
-    printf '%s  %s\n' '8b42e58bf3693335f3f57080ce3fa8fefc8a24f5d276a4dcd1e3b76fe1777d13' "$WORK/pveups-install.sh" |
-        sha256sum -c -
+    printf '%s  %s\n' '8444233996152f35233e5f3a520677ed69b52c31b53f1ad56b04ced4a536a33e' "$WORK/pveups-install.sh" |
+        sha256sum --strict -c -
     bash -n "$WORK/pveups-install.sh"
-    bash "$WORK/pveups-install.sh" install
+    bash "$WORK/pveups-install.sh" install </dev/tty
 )
 ```
 
-Follow the prompts for management interface and permitted browser networks. SSH stays enabled by default, restricted to the authorized management network; disable it later in Settings → Network → SSH settings. Save the initial administrator password and verify the printed TLS certificate fingerprint before signing in. The updater is installed automatically for future releases.
+Select the interface bearing the VM management IPv4. Enter the **browser and SSH client source** addresses or networks, separated by commas. A single IPv4 becomes /32. Enter accepts the displayed subnet. Include every client that must retain access. The installer checks the current SSH client when SSH_CONNECTION is present. Confirm SSH from a second session before closing the first. Keep the VM address stable across reboots.
 
-## Fresh installer candidate — v0.5.4
+Open the printed HTTPS URL on port 8443 and compare the certificate SHA-256 fingerprint against the trusted console **before** entering the generated password. Change the admin password in Settings. SSH is enabled on TCP 22 for the management allowlist. Settings → Network → SSH settings controls firewall access without altering Linux authentication. Management address changes require console maintenance.
 
-A single `pveups-install.sh` downloads hash-pinned build inputs from GitHub, reconstructs the local v0.5.4 core and web source before any application installation, executes the existing migration and self-tests without sudo, and installs the final source once on a fresh Debian VM. It refuses existing installations. The earlier local baseline was not checked into GitHub; the fresh build implements the documented network policy with default-deny, SSH enabled initially, editable allowlist/SSH access, and management address changes reserved for console maintenance. No live poweroff path. This candidate is distinct from the already verified local-update release and needs physical fresh-install acceptance.
+Follow [monitoring setup](UPS-ONLY.md) and [acceptance](VALIDATION.md). Use the [migration guide](LOCAL-APPLIANCE.md) for an existing appliance.
 
-## Start here
+## Recovery
 
-Use a fresh Debian 13 VM, normal sudo administrator, console access, and temporary Debian repository/GitHub HTTPS access. Download the root [pveups-install.sh](../pveups-install.sh) from a reviewed commit, verify its SHA-256 against that commit's manifest, then run `bash pveups-install.sh`. Do not run as root. The installer prepares the final version before installing, prompts for the management interface and browser allowlist, and prints the HTTPS URL, one-time administrator password and TLS fingerprint. Verify that fingerprint before signing in. Configure UPS and nodes in the website. No actual poweroff is enabled.
+A managed or partially installed appliance is refused. Ordinary fresh deployment errors trigger cleanup of newly created application files, accounts, units and firewall, with forwarding restored where possible. Packages and SSH may remain installed. Interruption, reboot or failed cleanup can leave partial state. Inspect from the VM console with `sudo systemctl status pveups-firewall pveups-web pveups-web-broker.socket pveups` and `sudo nft list table inet pveups_guard`. A monitor with no UPS can be inactive.
 
-Existing appliances: [update guide](LOCAL-APPLIANCE.md#github-hosted-updater). Historical installers are in [archive/installers](../archive/installers/). Use the fresh-install candidate only after its CI passes; the physical install has not yet been validated.
+For a lost web password use `sudo /usr/bin/python3 -I /usr/local/libexec/pveups.py reset-web-password`. To recover a mistaken allowlist use the VM console, stop the web service and monitor, back up `/etc/pveups-web/settings.json` privately, correct its clients field with sudoedit, then run `sudo /usr/bin/python3 -I /usr/local/libexec/pveups.py firewall-apply` and start the web service. Review protection before resuming monitoring. On incomplete deployment, restore the pre-install snapshot instead of deleting management markers or flushing nftables.

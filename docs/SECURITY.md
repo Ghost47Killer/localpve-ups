@@ -1,37 +1,23 @@
-# PVEUPS web-first security boundaries
+# Security boundaries
 
-## Deployment and threat model
+Use a dedicated Debian 13 VM on trusted management and UPS networks. Restrict network access independently at the infrastructure layer. Keep working VM and host consoles. A compromised controller or monitor key can initiate real poweroff.
 
-Dedicated Debian VM per independent non-HA cluster, with external network ACLs and separate management/UPS networks. The web surface is new and not independently audited. A compromised web account could exercise the broker's allowed operations, alter configured endpoints or send dry-run requests; a compromised monitor can read its keys and UPS credentials. In a future live release authorized shutdown would be a denial-of-service capability. Do not expose management directly to the Internet or UPS VLAN.
+## Controller
 
-## VM components
+- The web service runs as `pveups-web`, the monitor as `pveups-monitor`. Both have no capabilities, no new privileges and systemd filesystem restrictions. The root Unix socket broker verifies the web UID, serializes fixed operations, limits requests and uses argument arrays. SSH and SNMP run as the monitor. The broker and service accounts remain trusted components.
+- HTTPS uses a generated self-signed RSA certificate, TLS 1.2 minimum and exact Host and POST Origin checks. Verify the fingerprint independently. Renew the certificate before its one-year expiry. There is no automatic renewal. Limit management to authorized clients.
+- Passwords use salted PBKDF2-HMAC-SHA256 with 600,000 iterations. Random sessions last 30 minutes. Cookies are Secure, HttpOnly and SameSite Strict. Protected mutations require CSRF tokens. Logout removes the current session. Password changes clear sessions. Authentication attempts, concurrent HTTPS handlers, socket timeouts, body size and field counts are bounded. A compromised web process could capture credentials and invoke allowed broker actions.
+- Manual poweroff requires the exact target IP, password, checkbox, pinned receiver and current configuration revision. The broker consumes the revision before sending. Automatic authorization requires the password, explicit confirmation and fresh checks of every receiver. A saved configuration revision prevents submission against changed inventory. Disabling protection cannot recall a request already sent.
+- The monitor can read SNMP credentials and dedicated per-host private keys. Credentials stay out of browser status, command arguments and normal diagnostics. Net-SNMP uses a private temporary configuration. Root-only backup archives contain plaintext secrets. Protect snapshots and exported media, encrypt off-VM backups and test recovery. Revoke enrollments before retiring a controller. Removing a node record retains its key locally for recovery.
 
-| Component | Identity and privileges |
-|---|---|
-| Administrator installer | Existing sudo-capable Debian account; elevated system installation only |
-| Monitoring engine | pveups-monitor, unprivileged, no capabilities, systemd sandbox |
-| HTTPS service | pveups-web, separate unprivileged account, no sudo rule; read access to its own settings, password hash and TLS key |
-| Local broker | Root systemd socket-activated fixed-action helper; Unix socket mode 0660, verifies peer UID; no shell/command API |
-| Firewall | Root systemd service; separate inet pveups_guard table; forwarding disabled |
+## Proxmox
 
-The broker serializes operations and validates IPv4 endpoints, limits, thresholds, credentials and host keys. It runs SNMP and SSH diagnostics as the monitor user, not root. Web requests cannot pass arbitrary shell commands, file paths, program names, or nft commands. This is a restricted interface to privileged code, not a formal privilege-escalation proof. The broker still requires independent audit. Changes stop and disable the monitor, then apply an atomic nftables ruleset update and write root-owned configuration. A crash across config and firewall writes is not a fully transactional database; monitor remains stopped, and console recovery is required for inconsistent state.
+The host script installs a locked local account, root-managed home, one source-restricted Ed25519 authorized key, forced command, restricted login shell and one exact sudo permission for `/usr/bin/systemctl poweroff`. It checks effective SSH and sudo policy and can install sudo if missing. It does not change sshd, HA, quorum or guest settings.
 
-HTTPS uses a generated self-signed certificate bound to the selected management IPv4. Firewall permits TCP 8443 from the configured client range on that management interface only; web service independently checks client IPv4. Exact Host and POST Origin required; authenticated actions require random session and CSRF tokens. Secure, HttpOnly, SameSite=Strict cookies; sessions expire after 30 minutes and are invalidated on restart/password change. PBKDF2-HMAC-SHA256 with random salt and 600,000 iterations, bounded login attempts, request sizes and concurrent connections. No browser password reset without current password; console reset requires existing sudo. No default shared password. Certificate trust, password lifecycle, brute force behavior, malformed requests and real service isolation need physical testing.
+The receiver accepts only `check`, `capabilities-v1` and `pveups-poweroff-v1` through the forced invocation. Older commands including `shutdown` and `shutdown-live` are rejected. Checks query sudo authorization only. The live branch journals the request, invokes systemctl once without force and acknowledges only after success. If SSH disconnects early the result remains uncertain. Every connection requires a pinned Ed25519 host key. A stolen private key used from an allowed source bypasses web controls. Disconnect the host and rotate affected credentials after exposure.
 
-No routine Internet access; no inbound SSH required. Firewall permits only configured UPS UDP 161 and node TCP 22, selected ICMP, DHCP, loopback and scoped management HTTPS. An authenticated web admin can change configured endpoints, so independent hypervisor/network ACLs are essential. The app does not modify DHCP, PVE firewall, Corosync or network interfaces. Existing unrelated nftables rules are not flushed by PVEUPS; other services that flush nftables may remove the guard. Verify persistence and reconcile existing firewall services.
+## Network and updates
 
-## Proxmox additions
+The dedicated inet table defaults to drop in input, output and forwarding. It allows loopback, DHCP, established/related ICMP, management replies and client IPv4 ranges scoped to the selected interface and address. HTTPS uses TCP 8443. Management SSH defaults on for fresh installs. Endpoint egress is limited to the monitor UID, configured UPS address and UDP port, or configured node TCP 22. Temporary probe address/port entries expire after 90 seconds. The kernel selects egress by route. Enrollment uses the route's preferred source. Check asymmetric routing and policy routes in the VM. Do not allow another service to flush the guard.
 
-- Restricted pveups user and dedicated primary group, locked password and custom noninteractive login shell.
-- Root-owned home and authorized key restricted to VM source IPv4, forced command and restrict.
-- Root-owned restricted command receiver and exact sudo rule: `pveups ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff`.
-
-No host software packages, new service, SSH daemon configuration changes/reload, Proxmox API credentials, reboot/force permission or quorum override. Host key must be pinned from the trusted console. No automatic host-key acceptance. Receiver accepts only check and shutdown (dry-run acknowledgment), explicitly rejects shutdown-live. VM dispatch rejects all live mode and ignores legacy arming markers. The sudo rule itself still grants exact physical poweroff if a different local path becomes available; verify actual SSH/PAM and local-account behavior. No physical poweroff validation performed.
-
-## Secrets and backups
-
-Private node keys and SNMP credentials remain in protected root/monitor system paths. Web displays no stored SNMP credentials. Net-SNMP secrets are encoded as quoted configuration strings in a private temporary file; never command-line arguments. Printable ASCII only, no controls. Verify actual card support. Local backups contain secrets and are root-only, not encrypted. No browser download of private keys or raw credential backups. Enrollment files contain public keys and real IP addresses; retain privately for revocation. Never publish live configuration to this public repository.
-
-## Operational limitations
-
-No production approval, live arming, automatic power-on, real shutdown, vendor-specific MIB profiles, external notification service, browser-side software update or automated restore. Signed update and certificate lifecycle design, independent security review, physical firewall/SSH/SNMP tests, dependency shutdown ordering and measured runtime margins remain required.
+Rules are syntax-checked and replaced in an nftables transaction. Service startup, config changes and reboot still require external isolation. A running service alone cannot prove all kernel rules remain unchanged. Monitor the table independently. The updater temporarily scopes direct DNS and GitHub downloads and restores managed access before installation. HTTPS, repository checksums and workflow success share trust in GitHub and repository maintainers. No independent signing key is deployed. Review changes before approving a channel commit.

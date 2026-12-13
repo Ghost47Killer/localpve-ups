@@ -10,3 +10,11 @@ incident.json
 keys/
 
 pveups-enroll-*.sh
+pveups-rollback-*.sh
+pveups-build.*/
+pveups-*.tar.gz
+auth.json
+settings.json
+telemetry.json
+metrics.json
+pveups-testing.json

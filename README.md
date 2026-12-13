@@ -1,48 +1,14 @@
-# PVEUPS — Proxmox UPS Controller
+# PVEUPS v1.0.0
 
-A dedicated Debian VM monitors network UPS devices and communicates with enrolled Proxmox nodes using restricted SSH. The application provides a web dashboard, UPS monitoring, policy configuration, simulation and test history.
+PVEUPS monitors network UPS devices from a dedicated Debian 13 VM and requests graceful shutdown of standalone or clustered Proxmox hosts over restricted, pinned SSH.
 
-**Current verified lab release: v0.5.4.** [Regression results](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49164291676). Physical dry-run command delivery has been verified. Actual poweroff and production approval are not included.
+**This build can power off real hosts.** Monitoring starts when you save the first UPS. Automatic protection requires separate authorization. Physical acceptance is pending and the [approved update channel](release-channel.json) remains at v0.5.4.
 
-## Fresh installation
+- [Install on a new VM](docs/INSTALL.md#fresh-installation--copy-and-paste)
+- [Upgrade v0.5.4 and replace legacy receivers](docs/LOCAL-APPLIANCE.md)
+- [Configure monitoring and shutdown policy](docs/UPS-ONLY.md)
+- [Perform the R620 shutdown and physical acceptance checks](docs/VALIDATION.md)
+- [Security boundaries](docs/SECURITY.md) · [Engineering audit](docs/AUDIT.md) · [Changelog](CHANGELOG.md)
+- [Verified application run](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49178938642) · [Developer handoff](ai/ACTIVE-HANDOFF.md)
 
-[**Install PVEUPS — copy-and-paste command**](docs/INSTALL.md#fresh-installation--copy-and-paste)
-
-## Get started
-
-| What you want to do | Start here |
-| --- | --- |
-| Install on a fresh Debian VM | [Installation guide](docs/INSTALL.md) · [Fresh installer v0.5.4](pveups-install.sh) |
-| Update an existing local appliance | [Update guide](docs/LOCAL-APPLIANCE.md#github-hosted-updater) · [Updater script](pveups-update.sh) |
-| See the current approved version | [Release channel](release-channel.json) |
-| See what changed | [Changelog](CHANGELOG.md) |
-| Check security and testing | [Security](docs/SECURITY.md) · [Validation](docs/VALIDATION.md) |
-
-**Fresh installer candidate:** `pveups-install.sh` builds the complete v0.5.4 application before installing it once. It does not apply intermediate system upgrades. Fresh installer CI and physical acceptance are required. Browser management supports allowlist/SSH changes; changing the management IP/interface is console-only on the reconstructed fresh baseline. Existing appliances continue using their original updater.
-
-## Existing appliance updates
-
-Run from the normal Debian administrator account, after installing the verified updater as described in the [update guide](docs/LOCAL-APPLIANCE.md#github-hosted-updater):
-
-```bash
-clear
-bash ~/pveups-update.sh
-```
-
-The updater downloads sequential migrations from the approved release commit, verifies checksums and CI, restores temporary download access before installation, and preserves existing settings. Earlier launchers remain compatible with the currently pinned release; install the revised launcher before a future release uses the new folder layout.
-
-## Repository layout
-
-- `pveups-install.sh` — one fresh-install entrypoint for v0.5.4.
-- `pveups-update.sh` — centralized local-appliance updater.
-- `updates/` — versioned local migrations, retained for sequential upgrades.
-- `archive/` — historical installers and earlier documentation.
-- `docs/` — installation, maintenance, security and validation guides.
-- `src/`, `tools/`, `ai/` — application source, test tools and developer handoff.
-- `release-channel.json`, `SHA256SUMS` — release metadata and integrity checks.
-
-## Development
-
-[Active handoff](ai/ACTIVE-HANDOFF.md) · [GitHub Actions](https://github.com/Ghost47Killer/localpve-ups/actions) · [Historical README](archive/README-history.md).
-
-Lab only. Do not publish generated node enrollment scripts, credentials, private keys or deployment backups.
+For approved updates, run `clear` followed by `bash ~/pveups-update.sh` from the VM administrator account. Keep deployment keys, enrollment scripts, configuration, backups and operator evidence private.

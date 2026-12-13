@@ -1,18 +1,39 @@
-# v0.3.1 — independent UPS monitoring
+# Monitoring and protection
 
-Existing v0.3.0 deployments can run the new, checksum-verified installer with the `update` argument from their normal sudo administrator account on the VM console. The update stops monitoring and web management, retains management ACLs, credentials, certificates, keys and endpoint configuration, switches the saved monitoring mode to UPS-only, and replaces the managed application and unit files. It attempts to restore previous files if installation fails. Take a VM snapshot first; rollback is not crash-transactional. The existing PVEUPS firewall must be active. Download through an approved temporary egress rule or transfer a verified installer via a trusted offline channel; normal operation does not require the Internet. Do not permanently disable the guard or enable inbound SSH for updates.
+## Monitoring
 
-A fresh VM uses the same installer with the `install` argument. Select the management interface and allowed *browser source* network. No terminal UPS credential questions.
+From Dashboard choose **+ Add UPS**. Enter the device name, IPv4, optional brand and location, SNMP version and UDP port (default 161). Use read-only access to the standard UPS-MIB. The controller polls up to 16 UPS devices. Optional voltage and load OIDs may be unavailable.
 
-## Browser
+| Profile | Required fields | Security |
+| --- | --- | --- |
+| v3 authPriv (default) | Security name, authentication algorithm and passphrase, privacy algorithm and passphrase | Authentication and encryption |
+| v3 authNoPriv | Security name, authentication algorithm and passphrase | No encryption |
+| v3 noAuthNoPriv | Security name | No authentication or encryption |
+| v2c | Read-only community | Plaintext |
 
-1. Add UPS, enter SNMP settings and click Test connection before saving. A bounded, temporary nftables endpoint set permits SNMP only from the monitor account; its element expires after 90 seconds. The test does not save the form.
-2. Save UPS, then click Test UPS connections or Start UPS monitoring. No nodes are required. UPS-only mode does not evaluate incidents or send SSH shutdown requests, including when nodes already exist.
-3. The live dashboard refreshes every five seconds. Standard battery readings follow configured polling; optional input/output voltage and load are sampled independently every 30 seconds and may be unavailable on some cards.
-4. Proxmox enrollment, cluster testing and explicit cluster dry-run protection remain separate. Live poweroff is disabled. Configuration edits stop monitoring.
-5. Stop monitoring disarms the saved mode back to UPS-only.
+Prefer SHA-256 and AES when supported. SHA, MD5 and DES remain available for compatible cards. MD5 and DES are legacy choices. A party able to manipulate unprotected telemetry could induce a real outage. Isolate weak profiles. No downgrade occurs on failure.
 
-## Validation
+**Test connection** performs a read-only probe without saving. **Save UPS** enables polling by default. For edits, blank secrets retain matching stored values at the same IP and version. A new IP creates a separate endpoint. Switching to a lower security level drops unused secrets. Re-enter them if switching back.
 
-CI checksums, embedded source equivalence, bash syntax, 30 core and 12 web tests passed in run 49132284753. Includes no-dispatch UPS-only mode, pre-save probe cleanup, and independent UPS start. Physical nftables timed-set behavior, SNMP card compatibility, actual Debian service updates, browser rendering and telemetry remain lab validation requirements. The future visual redesign is deferred while functional testing continues.
+The dashboard refreshes every five seconds. The monitor samples battery status, time on battery, charge, runtime and output source. Optional metrics use a separate 30-second cycle. A missing read is shown offline. Readings expire after the longer of 25 seconds or three configured polling intervals plus ten seconds. Optional metrics expire after 90 seconds and are hidden whenever the main reading is invalid or stale. Check Events for monitoring errors.
 
+**Stop monitoring** saves a disabled preference and disarms protection. Start it explicitly from Dashboard to resume. Removing the last UPS stops the service without changing your preference. Saving policy or endpoint changes disarms automatic shutdown. Management allowlist and SSH settings do not require a monitoring restart.
+
+## Automatic shutdown
+
+Enroll up to 32 nodes from Dashboard → **+ Add Proxmox**. Check the return route and run each connecting script only on the displayed target. Pin the public key from a trusted console. The optional VM host checkbox orders one request last. All other requests run concurrently. No cluster membership or external hosting declaration is required.
+
+In **Protection → Shutdown policy**, review the settings before enabling. The policy is global. **Any** qualifying UPS can shut down **every** configured node, including standalone systems. Do not combine unrelated failure domains unless that is intended. Review the inventory, keep monitoring enabled, enter `ENABLE` and the current password, and check the authorization box. Each receiver is reverified before activation. Monitoring alone never triggers the automatic sender.
+
+| Event | Decision |
+| --- | --- |
+| Source reports battery power and charge **or** runtime reaches or falls below threshold | Trip on the configured consecutive sample count |
+| Battery source and low/depleted alarm | Trip immediately, independent of the sample count |
+| Lost communication after two consecutive battery samples | Trip at the configured timeout from the last battery sample if enabled. Default 0 disables this trigger |
+| Missing or invalid main reading | Break the critical sample sequence. Failed polls count as communication loss |
+| Nonbattery source | Clear that UPS's outage counters |
+| Two successive all-utility polls | Clear the active incident latch. Recent incident history remains |
+
+Polling defaults to five seconds, charge to 30%, runtime to ten minutes and confirmation to three readings. Measure guest, storage and host shutdown time with a safety margin. Polling delays and failed connections consume battery time. The administrator controls topology, power redundancy, guest shutdown, cluster behavior and network availability. PVEUPS changes neither quorum nor HA. If the controller stops before dispatch completes, remaining requests may never arrive.
+
+**Disable protection** leaves polling enabled. Manual poweroff remains available separately in [Testing](VALIDATION.md#actual-shutdown-on-the-disposable-r620).

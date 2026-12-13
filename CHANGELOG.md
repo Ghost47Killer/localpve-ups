@@ -1,30 +1,15 @@
-## Fresh installer SSH default correction
-
-Fresh installs keep SSH enabled on TCP 22 from the selected management interface and authorized browser IP/CIDR only. The installer installs OpenSSH server if missing and enables ssh.service before applying the firewall; no SSH authentication configuration is altered. Settings → Network → SSH settings can disable/re-enable the firewall permission. Existing settings are not automatically changed. The console prompt shares the allowlist parser, strips bracketed paste markers and reports validation errors. Tests cover actual generated prompt, CIDR, single address, default, paste markers, unrestricted rejection and disabling SSH. Physical acceptance pending. The cause of the previously rejected valid terminal input is not confirmed.
-
-## Fresh installer candidate — v0.5.4
-
-A single `pveups-install.sh` downloads hash-pinned build inputs from GitHub, reconstructs the local v0.5.4 core and web source before any application installation, executes the existing migration and self-tests without sudo, and installs the final source once on a fresh Debian VM. It refuses existing installations. The earlier local baseline was not checked into GitHub; the fresh build implements the documented network policy with default-deny, SSH enabled initially, editable allowlist/SSH access, and management address changes reserved for console maintenance. No live poweroff path. This candidate is distinct from the already verified local-update release and needs physical fresh-install acceptance.
-
-## v0.5.4 candidate — standalone shutdown delivery
-
-Testing → Test shutdown delivery selects one pinned node and requires confirmation. Existing UPS-only monitoring may remain active. Firewall active and no live marker are mandatory. The monitor account performs the existing restricted `check` followed by exactly one `shutdown` request; PASS requires exit zero and exact `PVEUPS_ACK_DRY_RUN`. No retries or negative security probes in this shortcut, no changes to incident state, receiver, credentials, or cluster settings. Full low-battery simulation remains separate. History records PASS/FAIL. v0.5.3 full CI passed (run 49153426070).
-
-Operator physical evidence on 2026-12-13: controller `web-test-node` returned safe check, dry-run ACK, and six rejected unauthorized requests. Independent RFam01 journal at 14:31:13 confirmed `Shutdown request received; DRY RUN; poweroff not executed`, followed by six rejection entries. This establishes physical command receipt for the existing receiver, not yet for the new website button or full battery simulation. Full CI and live dashboard/browser acceptance remain required. Live shutdown disabled.
-
-## v0.5.3 candidate — Testing Center redesign
-
-Approved layout implemented as responsive theme-aware policy cards, a compact virtual simulation, real SSH dry-run controls, locked physical shutdown, optional existing Proxmox journal verification and history. Current top navigation retained. No echo operation or receiver modification. Custom inputs activate only for Custom readings; real SSH action is disabled until monitoring is stopped and required nodes are pinned; server confirmation, CSRF and transport restrictions remain unchanged. Stop action returns to Testing. The v0.5.2 regression run 49152056891 passed. v0.5.3 requires v0.5.2, and requires full CI and physical acceptance before stable designation.
-
-## v0.5.2 candidate — low-battery physical acceptance panel
-
-Testing → Low-battery shutdown simulation displays saved policy thresholds, a virtual critical battery test, the existing confirmed real SSH dry run, and a read-only Proxmox journal-follow command. The existing receiver logs `Shutdown request received; DRY RUN; poweroff not executed` before acknowledging. No receiver update, new SSH command, sudo change or reenrollment is required. The real report now includes the synthetic values and actual decision-engine reason. Stop monitoring first; restart UPS-only after testing. Live shutdown remains locked. v0.5.1's complete CI passed (run 49151028408); physical telemetry acceptance is still required. v0.5.2 requires v0.5.1 and remains a candidate until validated.
-
-## v0.5.1 candidate — controller-side telemetry freshness
-
-Browser diagnostics showed valid authenticated HTTP 200 telemetry, one rendered UPS card and a browser-calculated age of 36.05 seconds against a 25-second limit. The controller previously reported fresh readings. The candidate sends controller time with each telemetry response, uses retry-aware read-only RPC, retains the existing freshness threshold and rejects missing/invalid timestamps. No SNMP or Proxmox changes. Real browser regression uses a synthetic broker and genuine HTTPS/login. CI and physical acceptance are required before stable designation.
-
 # Changelog
+
+## 1.0.0 — live shutdown, physical acceptance pending
+
+- Added authorized real graceful poweroff for one selected node or all verified nodes under the ANY UPS policy. New receiver protocol, harmless capability checks, legacy detection, optional host-last delivery and durable intent before dispatch.
+- Separated default-on monitoring from explicit protection. Unified SNMP configuration and read-only probing across security levels and ports. Consolidated Testing, added dashboard shortcuts and improved telemetry expiry.
+- Replaced the fresh source reconstruction chain with canonical Python files. Added a version-aware launcher, 0.5.4 migration, rollback and service checks. Scoped firewall access and added CI checks.
+- See the [audit](docs/AUDIT.md) and [physical checklist](docs/VALIDATION.md). The approved channel is unchanged.
+
+## 0.5.1–0.5.4 — historical appliance line
+
+Controller-clock telemetry, browser regression coverage, revised Testing Center and standalone receipt verification. The historical receiver acknowledged requests without poweroff. Re-enroll before using v1 shutdown.
 
 ## 0.5.0 (local appliance lab)
 
