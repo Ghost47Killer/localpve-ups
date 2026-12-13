@@ -112,7 +112,9 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False):
                         expect(page.locator('[data-result-route=testing]')).to_contain_text('PVEUPS_ACK_DRY_RUN')
                         assert calls.count('testing_run')==1
                     page.locator('nav a[data-nav=dashboard]').click()
-                    expect(card).to_contain_text('100%')
+                    expect(page.locator('#dashboard')).to_be_visible()
+                    # After a POST from Testing, telemetry can wait one full 5 s refresh interval.
+                    expect(card).to_contain_text('100%',timeout=15000)
                     mode['age']=36
                     expect(card).to_contain_text('Waiting for fresh readings',timeout=12000)
                     expect(page.locator('#online-count')).to_have_text('0 / 1')
