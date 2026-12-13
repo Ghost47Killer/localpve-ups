@@ -30,7 +30,7 @@ done
 sudo -v
 installed=$(sudo cat "$MARK")
 [[ "$installed" == *-local-lab-web ]] || die 'Not a supported local appliance; do not overwrite with a generic installer.'
-current=$(index_of "${installed%-local-lab-web}") || die "Unsupported installed version: $installed"
+[[ "$installed" =~ ^0\.[0-9]+\.[0-9]+-local-lab-web$ ]] || die "Unsupported installed version: $installed"
 sudo systemctl is-active --quiet pveups-firewall.service || die 'Managed firewall inactive.'
 sudo nft list table inet pveups_guard >/dev/null
 WORK=$(mktemp -d)
@@ -98,6 +98,7 @@ for i in "${!versions[@]}"; do
     [[ "${release[$((i+3))]:-}" == "${versions[$i]}" ]] || die 'Release channel changed the known migration history.'
 done
 versions=("${release[@]:3}")
+current=$(index_of "${installed%-local-lab-web}") || die "Unsupported installed version: $installed"
 target=$(index_of "${release[0]}") || die 'Unknown channel target.'
 commit="${release[1]}"; run="${release[2]}"
 "${CURL[@]}" "https://api.github.com/repos/$REPO/actions/runs/$run" -o "$WORK/ci.json"
