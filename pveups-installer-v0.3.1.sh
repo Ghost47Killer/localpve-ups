@@ -648,6 +648,68 @@ def vm_start():
     run(['systemctl','enable','--now','pveups.service'])
     say('Dry-run monitoring enabled; existing incident state preserved.')
 
+def upgrade(source):
+    root(); vm_only(); administrator()
+    import fcntl, importlib.util
+    webcfg=Path('/etc/pveups-web')
+    marker=CFG/'.managed'
+    if not marker.is_file() or marker.read_text().strip() not in ('0.3.0-lab-web','0.3.1-lab-web'):
+        fail('Update requires an existing v0.3.0 or v0.3.1 web deployment.')
+    if RUN.exists(): fail('Unexpected legacy live marker; disarm first.')
+    unitdir=Path('/etc/systemd/system')
+    webapp=APP.with_name('pveups-web.py')
+    units=[unitdir/x for x in ('pveups-web.service','pveups-web-broker.socket','pveups-web-broker@.service')]
+    files=[APP,webapp,UNIT,FWUNIT,*units,CFG/'config.json',marker]
+    dirs=[CFG,CFG/'keys',STATE,webcfg,APP.parent]
+    for p in dirs:
+        if not p.is_dir() or p.is_symlink(): fail('Unsafe or missing managed directory: '+str(p))
+    for p in files:
+        if p.is_symlink() or not p.is_file() or p.stat().st_uid!=0: fail('Unsafe or missing managed file: '+str(p))
+    for p in (webcfg/'settings.json',webcfg/'auth.json',webcfg/'tls.key',webcfg/'tls.crt'):
+        if p.is_symlink() or not p.is_file() or p.stat().st_uid!=0: fail('Unsafe or missing web setting: '+str(p))
+    if sp.run(['systemctl','is-active','--quiet','pveups-firewall.service']).returncode:
+        fail('Start the existing PVEUPS firewall first; update requires active isolation.')
+    spec=importlib.util.spec_from_file_location('new_web',Path(source).with_name('pveups-web.py'))
+    web=importlib.util.module_from_spec(spec); spec.loader.exec_module(web)
+    with open('/run/lock/pveups-web-broker.lock','a') as lock:
+        try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError: fail('Another web operation is running. Wait for it to finish before updating.')
+        old={p:(p.read_text(),p.stat().st_mode & 0o777,p.stat().st_gid) for p in files}
+        c=json.loads(old[CFG/'config.json'][0]); c['monitor_mode']='ups'
+        settings=json.loads((webcfg/'settings.json').read_text())
+        firewall_text(c,settings)
+        say('Stopping monitoring and web management for update...')
+        run(['systemctl','disable','--now','pveups.service'])
+        run(['systemctl','stop','pveups-web.service','pveups-web-broker.socket'])
+        try:
+            for p,gid in ((CFG,group()),(CFG/'keys',group()),(webcfg,grp.getgrnam('pveups-web').gr_gid)):
+                os.chown(p,0,gid); p.chmod(0o750)
+            if APP.parent.stat().st_uid==0 and APP.parent.stat().st_mode & 0o777==0o700: APP.parent.chmod(0o711)
+            put(APP,Path(source).read_text(),0o755)
+            put(webapp,Path(source).with_name('pveups-web.py').read_text(),0o755)
+            for p,value in zip([UNIT,FWUNIT,*units],[SERVICE,FW_SERVICE,web.WEB_UNIT,web.SOCKET_UNIT,web.BROKER_UNIT]):
+                put(p,value)
+            put(CFG/'config.json',json.dumps(c,indent=2)+'\n',0o640,group())
+            put(marker,VERSION+'\n',0o600)
+            firewall_apply_config(c)
+            run(['systemctl','daemon-reload'])
+            run(['systemctl','reset-failed','pveups-web.service'])
+            run(['systemctl','enable','--now','pveups-web-broker.socket','pveups-web.service'])
+            time.sleep(2)
+            run(['systemctl','is-active','--quiet','pveups-web.service'])
+        except Exception:
+            say('Update failed; restoring previous managed files. Monitoring remains disabled.')
+            run(['systemctl','stop','pveups-web.service','pveups-web-broker.socket'])
+            for p,(data,mode,gid) in old.items(): put(p,data,mode,gid)
+            run(['systemctl','daemon-reload'])
+            run(['/usr/bin/python3','-I',APP,'firewall-apply'])
+            run(['systemctl','reset-failed','pveups-web.service'])
+            run(['systemctl','start','pveups-web-broker.socket','pveups-web.service'])
+            raise
+    say('Updated to '+VERSION+'. Configuration, credentials, keys and management ACL retained.')
+    say('Monitoring stopped. Sign in again and choose Start UPS monitoring.')
+    say('URL: https://'+settings['bind']+':8443')
+
 def workflow(source):
     root(); vm_only(); administrator()
     if Path('/etc/pveups-web').exists() or CFG.exists() or STATE.exists():
@@ -855,6 +917,7 @@ def main():
     cmd=sys.argv[1] if len(sys.argv)>1 else 'help'; args=sys.argv[2:]
     if cmd=='self-test': selftest()
     elif cmd=='install': workflow(__file__)
+    elif cmd=='update': upgrade(__file__)
     elif cmd=='reset-web-password': root(); vm_only(); administrator(); run(['/usr/bin/python3','-I','/usr/local/libexec/pveups-web.py','reset-password'])
     elif cmd=='vm-init': vm_init(__file__)
     elif cmd=='vm-key': vm_key(args[0])
@@ -890,7 +953,7 @@ def main():
     elif cmd=='vm-arm': fail('Live VM arming is intentionally disabled in this minimal-host lab revision pending physical SSH and UPS validation.')
     elif cmd=='vm-disarm': root(); vm_only(); RUN.unlink(missing_ok=True); run(['systemctl','disable','--now','pveups.service']); say('VM disarmed and monitor stopped.')
     elif cmd=='vm-status':
-        root(); vm_only(); c=load(); say('Mode: DRY RUN ONLY'); say('UPS: '+', '.join(u['ip'] for u in c['ups'])); say('Nodes: '+', '.join(n['ip'] for n in c['nodes'])); admin_as_monitor(['incident-status-internal']); sp.run(['systemctl','status','pveups.service','pveups-firewall.service','--no-pager'],check=False)
+        root(); vm_only(); c=json.loads((CFG/'config.json').read_text()); say('Mode: DRY RUN ONLY'); say('UPS: '+', '.join(u['ip'] for u in c['ups'])); say('Nodes: '+', '.join(n['ip'] for n in c['nodes'])); admin_as_monitor(['incident-status-internal']); sp.run(['systemctl','status','pveups.service','pveups-firewall.service','--no-pager'],check=False)
     elif cmd=='vm-firewall-on':
         root(); vm_only(); run(['systemctl','enable','--now','pveups-firewall.service']); run(['systemctl','start','pveups-web-broker.socket','pveups-web.service']); say('Firewall and web management enabled.')
     elif cmd=='vm-firewall-off':
@@ -898,7 +961,7 @@ def main():
         if sp.run(['nft','list','table','inet','pveups_guard'],stdout=sp.DEVNULL,stderr=sp.DEVNULL).returncode==0: run(['nft','delete','table','inet','pveups_guard'])
         say('Only PVEUPS firewall table removed; monitor stopped.')
     elif cmd=='firewall-apply': firewall_apply()
-    else: say('PVEUPS '+VERSION+'\nVM: install | self-test | reset-web-password | vm-enroll NODE_IP | vm-test | vm-simulate | vm-status | vm-firewall-on | vm-firewall-off | vm-disarm\nBrowser: HTTPS 8443 for configuration and monitoring.\nDry run only. All live commands disabled.')
+    else: say('PVEUPS '+VERSION+'\nVM: install | update | self-test | reset-web-password | vm-enroll NODE_IP | vm-test | vm-simulate | vm-status | vm-firewall-on | vm-firewall-off | vm-disarm\nBrowser: HTTPS 8443 for configuration and monitoring.\nDry run only. All live commands disabled.')
 if __name__=='__main__':
     try: main()
     except (RuntimeError,ValueError,KeyError,IndexError,OSError,sp.SubprocessError) as e:
@@ -1138,13 +1201,13 @@ def start_mode(d,mode):
     c=core()
     if not active('pveups-firewall.service') or c.RUN.exists(): fail('Firewall inactive or unexpected legacy arming marker.')
     cmd(['nft','list','table','inet','pveups_guard'])
+    stop_monitor()
     if mode=='cluster':
         complete(d)
         monitor_command('test-internal')
     elif mode=='ups':
         all_ups(d)
     else: fail('Invalid monitoring mode.')
-    stop_monitor()
     d['monitor_mode']=mode
     write_config(d)
     cmd(['systemctl','enable','--now','pveups.service'])
@@ -1220,7 +1283,7 @@ def perform(action,f):
     if action=='start':
         return start_mode(d,'cluster')
     if action=='stop':
-        stop_monitor(); return 'Monitoring stopped and disabled.'
+        stop_monitor(); d['monitor_mode']='ups'; write_config(d); return 'Monitoring stopped and disabled.'
     if action=='logs':
         return cmd(['journalctl','-u','pveups.service','-n','80','--no-pager','-o','short-iso'],timeout=10)[-18000:]
     if action=='backup': return backup()
@@ -1478,8 +1541,8 @@ def dashboard(csrf,s,msg='',error=False,result=None):
     for u in s['ups']:
         a=u['ip']; reading=telemetry.get('readings',{}).get(a)
         status='No recent reading'
-        if reading: status='Battery '+str(reading['charge'])+'% · Runtime '+str(reading['runtime'])+' min · '+('On battery' if reading['source']==5 else 'Utility' if reading['source']==3 else 'Other source')
-        elif a in telemetry.get('readings',{}): status='Communication failed'
+        if reading and s['monitor'] and time.time()-telemetry.get('at',0)<max(25,s['policy']['poll']*3+10): status='Battery '+str(reading['charge'])+'% · Runtime '+str(reading['runtime'])+' min · '+('On battery' if reading['source']==5 else 'Utility' if reading['source']==3 else 'Other source')
+        elif s['monitor'] and a in telemetry.get('readings',{}) and time.time()-telemetry.get('at',0)<max(25,s['policy']['poll']*3+10): status='Communication failed'
         out+='<details><summary>'+esc(u['name'])+' · '+esc(a)+' · SNMP '+esc(u['version'])+' · '+esc(status)+'</summary>'+ups_form(csrf,u)+form(csrf,'test_ups',hidden('ip',a),'Test / read battery status','secondary',True)+form(csrf,'remove_ups',hidden('ip',a)+check('confirm','Confirm removal'),'Remove UPS','danger')+'</details>'
     out+='<details open><summary>Add UPS — SNMP v3 (preferred)</summary>'+ups_form(csrf)+'</details><details><summary>Add UPS — SNMP v2c</summary>'+ups_form(csrf,version='2c')+'</details></section>'
     out+='<section id="nodes"><h2>Proxmox management</h2>'
@@ -1628,7 +1691,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         action=f.pop('action','')
         if self.path=='/probe':
             try: return self.send(rpc('probe_ups',f),content_type='text/plain; charset=utf-8')
-            except (ValueError,OSError): return self.send('UPS probe failed. Check credentials, network and SNMP settings; no configuration was saved.',422,content_type='text/plain; charset=utf-8')
+            except ValueError as e: return self.send(str(e)+'\nNo configuration was saved.',422,content_type='text/plain; charset=utf-8')
+            except OSError: return self.send('UPS probe failed. Check network and SNMP settings; no configuration was saved.',422,content_type='text/plain; charset=utf-8')
         if action=='logout':
             self.server.sessions.remove(token); return self.send(login_page(),cookie=self.cookie(''))
         try:
