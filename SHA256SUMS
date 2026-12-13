@@ -1,4 +1,4 @@
-bb48a4e4109e3a97fad14fbf62526edd9d6ee3a2ed05acb920e0e7fcf1eccc94  pveups-install.sh
+969a395c5e78a2cee9e6a49e781a8b85657d651c9bd585fb3797a08042082a18  pveups-install.sh
 f4dd53888fb411ad4bcb082226bb1d24f6774688845d6bdbe357d502aa56313b  pveups-update.sh
 0267984dd0aff3d312affe0a3964b0b3bb760b8507efe5194e28c8b88835cab9  release-channel.json
 63d1972388516f2f997c9ba4d76f5fca3e95bbe6b281a8bd2acacc70f9f1835e  updates/pveups-local-update-v0.5.4.sh

@@ -4,7 +4,7 @@ clear 2>/dev/null || true
 set -Eeuo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
-mode=\${1:-install}
+mode=${1:-install}
 case "$mode" in
   install|--self-test|--build-only) ;;
   --help|-h|help) echo 'Usage: bash pveups-install.sh [install|--self-test|--build-only]'; exit 0 ;;
@@ -53,7 +53,7 @@ PVEUPS_SOURCE_HASHES
 BASE="https://raw.githubusercontent.com/Ghost47Killer/localpve-ups/0ec0b48144675b36a4c6e318cdedac0b46856601"
 echo '===== FETCHING AND VERIFYING V0.5.4 BUILD INPUTS ====='
 if [[ "$mode" == --self-test || "$mode" == --build-only ]]; then
-    source=$(cd -- "$(dirname -- "\${BASH_SOURCE[0]}")" && pwd)
+    source=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 else
     while read -r digest file; do
         mkdir -p "$source/$(dirname "$file")"
