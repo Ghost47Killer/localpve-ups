@@ -1,6 +1,8 @@
 # PVEUPS — local Proxmox UPS controller
 
-**v0.3.0 — web-first lab release. Not approved for production.**
+**v0.3.1 — independent UPS monitoring lab release. Not approved for production.**
+
+[UPS-only monitoring and in-place update guide](docs/UPS-ONLY.md). Test credentials before saving, monitor UPS devices without Proxmox nodes, and enable cluster dry-run protection separately. The original v0.3.0 install guide remains available; use the v0.3.1 installer for new deployments.
 
 PVEUPS runs in a dedicated Debian VM. It monitors network UPS devices using read-only SNMP and sends restricted SSH requests to Proxmox nodes. No Proxmox API token, host agent, new host service, SSH daemon changes or quorum override. All actual shutdown execution remains disabled.
 
