@@ -11,16 +11,25 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: Verify installer checksums
+      - name: Verify installer and source checksums
         run: sha256sum -c SHA256SUMS
-      - name: Re-run baseline and candidate tests without sudo
+      - name: Re-run baseline and web candidate tests without sudo
         run: |
-          bash -n pveups-installer-v0.2.2.sh
-          bash -n pveups-installer-v0.2.3.sh
-          bash pveups-installer-v0.2.2.sh self-test
-          bash pveups-installer-v0.2.3.sh self-test
+          for v in 0.2.2 0.2.3 0.3.0; do
+            bash -n "pveups-installer-v${v}.sh"
+            bash "pveups-installer-v${v}.sh" self-test
+          done
       - name: Verify candidate launcher refuses internal and root installation commands
         run: |
-          if bash pveups-installer-v0.2.3.sh monitor; then exit 1; fi
-          if sudo -n bash pveups-installer-v0.2.3.sh vm-init; then exit 1; fi
-          bash pveups-installer-v0.2.3.sh help
+          if bash pveups-installer-v0.3.0.sh monitor; then exit 1; fi
+          if sudo -n bash pveups-installer-v0.3.0.sh install; then exit 1; fi
+          bash pveups-installer-v0.3.0.sh help
+      - name: Verify embedded web source matches maintained source
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          s=Path('pveups-installer-v0.3.0.sh').read_text()
+          embedded=s.split("<<'PVEUPS_WEB_PYTHON_EOF'\n",1)[1].split('PVEUPS_WEB_PYTHON_EOF\n',1)[0]
+          assert embedded==Path('src/pveups_web.py').read_text()
+          print('Embedded web source matches exactly.')
+          PY
