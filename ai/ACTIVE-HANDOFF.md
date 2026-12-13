@@ -1,6 +1,6 @@
 # PVEUPS v1.0.0 handoff
 
-The application commit is `55f8d595199a0d463ab29434b110df4aeb355fb8`. The [regression run 49178938642](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49178938642) passed. The [approved channel](../release-channel.json) is still v0.5.4. No production-stable designation or promotion until the administrator supplies [physical evidence](../docs/VALIDATION.md).
+The application commit is `ae0f62b7704ec20a985f8100bc8616a5569ee029`. The [regression run 49179620502](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49179620502) passed. The [approved channel](../release-channel.json) is still v0.5.4. No production-stable designation or promotion until the administrator supplies [physical evidence](../docs/VALIDATION.md).
 
 The new controller and receiver are live-capable. Restrict requests to the dedicated receiver and graceful systemctl operation. No SSH-based rehearsal, automatic ambiguous retry, quorum edits, forced poweroff or infrastructure changes. Keep virtual cases isolated. Never use hardware in automated tests.
 

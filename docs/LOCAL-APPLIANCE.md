@@ -17,7 +17,7 @@ The launcher validates ordered version history, a 40-character commit, successfu
 
 This is the controlled deployment path before channel promotion. Use a maintenance window, a tested private VM snapshot, a trusted VM console and independent access to each host. Keep UPS monitoring available elsewhere during service interruption. Disable old cluster protection and save the original connecting and rollback scripts. Do not enroll live hosts from a legacy controller.
 
-1. Verify the [pinned regression run](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49178938642) passed on commit `55f8d595199a0d463ab29434b110df4aeb355fb8`. On a trusted workstation obtain [that exact source archive](https://github.com/Ghost47Killer/localpve-ups/archive/55f8d595199a0d463ab29434b110df4aeb355fb8.tar.gz). Extract and transfer the repository privately to the VM. Keep the default-deny firewall in place.
+1. Verify the [pinned regression run](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49179620502) passed on commit `ae0f62b7704ec20a985f8100bc8616a5569ee029`. On a trusted workstation obtain [that exact source archive](https://github.com/Ghost47Killer/localpve-ups/archive/ae0f62b7704ec20a985f8100bc8616a5569ee029.tar.gz). Extract and transfer the repository privately to the VM. Keep the default-deny firewall in place.
 2. From the extracted directory, run the following block as the normal sudo administrator. It verifies the pinned manifest, tests the new application, migrates both supported 0.5.4 lineages and installs the launcher for future updates.
 
 ```bash
@@ -29,7 +29,7 @@ clear
     systemd-detect-virt --vm --quiet
     grep -qx 'VERSION_ID="13"' /etc/os-release
     grep -qx 'ID=debian' /etc/os-release
-    echo 'a843fb50d932e0262cca80d84dab9d72104da1b141c8cf4670684cf95747c157  SHA256SUMS' | sha256sum --strict -c -
+    echo '3061538b859e3f54ac56d63ee53eae99352f3f426451baaf668f27ab2c0be66b  SHA256SUMS' | sha256sum --strict -c -
     sha256sum --strict -c SHA256SUMS
     bash pveups-install.sh --self-test
     sudo -- /usr/bin/python3 -I updates/pveups-upgrade.py 0.5.4-local-lab-web 1.0.0

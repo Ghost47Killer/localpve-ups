@@ -21,12 +21,12 @@ clear
         sudo apt-get update
         sudo apt-get install -y curl ca-certificates python3
     fi
-    export PVEUPS_COMMIT=55f8d595199a0d463ab29434b110df4aeb355fb8
+    export PVEUPS_COMMIT=ae0f62b7704ec20a985f8100bc8616a5569ee029
     REPO=Ghost47Killer/localpve-ups
     WORK=$(mktemp -d)
     trap 'rm -rf -- "$WORK"' EXIT
     curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 60 \
-        "https://api.github.com/repos/$REPO/actions/runs/49178938642" -o "$WORK/ci.json"
+        "https://api.github.com/repos/$REPO/actions/runs/49179620502" -o "$WORK/ci.json"
     python3 -I - "$WORK/ci.json" "$PVEUPS_COMMIT" "$REPO" <<'PY'
 import json,sys
 d=json.load(open(sys.argv[1]))
@@ -39,7 +39,7 @@ PY
     curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 120 \
         "https://raw.githubusercontent.com/$REPO/$PVEUPS_COMMIT/pveups-install.sh" \
         -o "$WORK/pveups-install.sh"
-    printf '%s  %s\n' '8444233996152f35233e5f3a520677ed69b52c31b53f1ad56b04ced4a536a33e' "$WORK/pveups-install.sh" |
+    printf '%s  %s\n' '3866fe191a5a6c977d238f83ae693b492a6a51104375b840fc61d7ce74fe8f6e' "$WORK/pveups-install.sh" |
         sha256sum --strict -c -
     bash -n "$WORK/pveups-install.sh"
     bash "$WORK/pveups-install.sh" install </dev/tty

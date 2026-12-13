@@ -1,6 +1,6 @@
 # v1.0.0 engineering and security review
 
-Baseline [9dc74c5](https://github.com/Ghost47Killer/localpve-ups/commit/9dc74c5b47ade921c911c339725aa761c56834cb) included archived installers, two historical web sources, 19 incremental migrations, a reconstructed fresh installer and a channel pinned independently of main. The production payload at [55f8d59](https://github.com/Ghost47Killer/localpve-ups/commit/55f8d595199a0d463ab29434b110df4aeb355fb8) replaces the runtime build chain. This review covers the public repository. Neither the private appliance filesystem nor physical infrastructure was available for inspection.
+Baseline [9dc74c5](https://github.com/Ghost47Killer/localpve-ups/commit/9dc74c5b47ade921c911c339725aa761c56834cb) included archived installers, two historical web sources, 19 incremental migrations, a reconstructed fresh installer and a channel pinned independently of main. The production payload at [ae0f62b](https://github.com/Ghost47Killer/localpve-ups/commit/ae0f62b7704ec20a985f8100bc8616a5569ee029) replaces the runtime build chain. This review covers the public repository. Neither the private appliance filesystem nor physical infrastructure was available for inspection.
 
 ## Findings and disposition
 
@@ -31,7 +31,7 @@ Severity describes impact before correction. Several findings were risks created
 
 ## Regression evidence
 
-[GitHub workflow for the application commit](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49178938642). The push run passed. The workflow uses checkout v6.1.0 pinned by commit with Node 24. It validates the generated firewall in an isolated network namespace. No physical shutdown is part of CI.
+[GitHub workflow for the application commit](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49179620502). The push run passed. The workflow uses checkout v6.1.0 pinned by commit with Node 24. It validates the generated firewall in an isolated network namespace. No physical shutdown is part of CI.
 
 | Scope | Local result |
 | --- | --- |
@@ -43,5 +43,12 @@ Severity describes impact before correction. Several findings were risks created
 | Authenticated browser suites | 5 passed across 0.5.1 through 1.0.0 |
 | Manifest | 41 files verified |
 | Remote installer | Download matched local bytes and pinned payload self-tests passed. The source archive passed all 41 manifest entries. The installer gate accepted a matching success and rejected seven mismatched workflow fixtures |
+
+## Additional local integration checks
+
+- The Debian 13 Net-SNMP client polled a temporary read-only loopback agent on a nonstandard UDP port. A synthetic UPS-MIB returned battery status, seconds, 55 minutes runtime, 100% charge, utility source, 119 V input/output and 11% load. All five profiles passed, covering v2c, v3 noAuthNoPriv, SHA authNoPriv, SHA-256/AES authPriv and MD5/DES authPriv. The temporary harness substituted the local binary path, library path and loopback address.
+- The installed OpenSSH client connected to a loopback test server on an ephemeral port. A mismatched server key prevented execution. The correct pin enabled the two harmless checks and verified command and shell rejection. The live protocol invoked the receiver once with sudo replaced by an inert argument recorder. This cannot verify the physical OpenSSH server, systemd, PAM or sudoers.
+- A separate launcher harness used local GitHub fixtures and inert system commands to check the 0.5.4 → 1.0.0 path. It accepted the verified fixture, rejected a missing checksum, wrong commit, failed CI, downgrade and unordered migration list, and invoked egress cleanup on all six paths.
+- Browser navigation at 390 and 1360 pixels covered Dashboard, UPS, Proxmox nodes, Shutdown policy, Testing, Events and Settings. The regression checks that content clears the sticky header and the viewport has no horizontal page overflow.
 
 The root launcher refusal and kernel nftables checks require a privileged runner. The local workspace lacked sudo. GitHub ran both checks successfully. Migration tests exercise two synthetic source variants and temporary files with system operations substituted. They do not establish compatibility with undocumented local modifications. The receiver uses inert executables in tests. No host was contacted or powered off.

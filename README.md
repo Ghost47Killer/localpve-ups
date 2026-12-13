@@ -9,6 +9,6 @@ PVEUPS monitors network UPS devices from a dedicated Debian 13 VM and requests g
 - [Configure monitoring and shutdown policy](docs/UPS-ONLY.md)
 - [Perform the R620 shutdown and physical acceptance checks](docs/VALIDATION.md)
 - [Security boundaries](docs/SECURITY.md) · [Engineering audit](docs/AUDIT.md) · [Changelog](CHANGELOG.md)
-- [Verified application run](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49178938642) · [Developer handoff](ai/ACTIVE-HANDOFF.md)
+- [Verified application run](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49179620502) · [Developer handoff](ai/ACTIVE-HANDOFF.md)
 
 For approved updates, run `clear` followed by `bash ~/pveups-update.sh` from the VM administrator account. Keep deployment keys, enrollment scripts, configuration, backups and operator evidence private.
