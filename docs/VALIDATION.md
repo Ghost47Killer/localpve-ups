@@ -1,46 +1,36 @@
-# Production acceptance checklist
+# PVEUPS production acceptance checklist
 
-**Status: not production approved.** Three independent non-HA Proxmox clusters are the target; one isolated VM per cluster. Eaton 5PX is first lab hardware; APC and CyberPower support is not yet physically confirmed.
+**Status: lab only, not production approved.** CI runs historical baseline and candidate regression suites, including actual loopback HTTPS login, cookies, origin/CSRF and logout checks with a mocked maintenance broker. CI does not prove physical device or operating system service behavior.
 
-## Gate 1 — Standalone lab (no live poweroff)
+## Gate 1 — fresh isolated VM
+- [ ] Verify pinned installer and SHA-256 manifest; run complete embedded suites.
+- [ ] Install from normal Debian administrator, no root login; verify package progress and no UPS questions in terminal.
+- [ ] Verify chosen management interface and client CIDR, TLS fingerprint, initial password, password change/reset and login throttling.
+- [ ] Verify web and monitor service accounts, groups, filesystem modes, root broker peer checks and denial of arbitrary actions.
+- [ ] Verify firewall syntax, persistence, client range/interface restrictions, blocked forwarding and unrelated traffic; confirm external network ACLs.
+- [ ] Verify reboot persistence of HTTPS, firewall and configured monitoring; test console recovery.
+- [ ] Verify invalid form values do not overwrite valid configuration; inspect credential encoding with actual card.
+- [ ] Verify UPS add/edit/remove, no secret redisplay, read-only v3 authPriv, optional telemetry, communication failures and v2c restrictions.
+- [ ] Verify Proxmox enrollment generated/downloaded, trusted host-key pinning, wrong source/key and changed-key refusal, actual SSH/PAM/sudo boundaries, SFTP/SCP/PTY/forwarding denial, shutdown-live rejection and matching host removal.
+- [ ] Verify monitoring remains stopped when configuration incomplete, firewall fails, host key invalid or any diagnostics fail.
+- [ ] Verify policies, simulated critical battery, incident logging, concurrent remote dispatch, hosting node last, bounded retries and no quorum override.
+- [ ] Verify root-only backup contents/mode, recovery from backup on a disposable VM, revoke old keys before VM deletion.
+- [ ] Verify restart/incident recovery, stale telemetry, malformed requests, broker concurrency and interrupted configuration writes.
 
-- [ ] Record PVE/Debian version and UPS card model/firmware (keep sensitive details private).
-- [ ] Run bash syntax check and 26 embedded tests (and rerun the 23 baseline tests) and generated host script syntax.
-- [ ] Verify normal administrator launch, sudo denial, root launch refusal, custom home, private enrollment ownership/mode, repeat enrollment, and no private-key export.
-- [ ] Verify the monitor does not run if firewall startup fails; stop firewall and confirm monitor stops; check forwarding sysctls after reboot.
-- [ ] Verify read-only SNMP v3 on Eaton 5PX; confirm battery, runtime, charge and power source against card UI.
-- [ ] Test actual sshd/PAM compatibility; check account, key ownership, source address and effective sudo.
-- [ ] Verify shutdown ACK independently in host journal, with no poweroff.
-- [ ] Verify denied shutdown-live (even with a stale arming marker), reboot, shell, arbitrary commands, force flags, quorum changes, SFTP/SCP, PTY, all forwarding, wrong key, wrong source IP and changed host key.
-- [ ] Verify VM firewall rule syntax, persistence across reboot, no inbound listener, blocked forwarding and unrelated egress; verify allowed traffic and external ACLs.
-- [ ] Simulate low charge/runtime; verify dry-run dispatch, return-to-utility reset, invalid reads, brief outages and communication-loss behavior.
-- [ ] Test service crash/restart, incident persistence, restart during outage and blocked SSH endpoint; document unconfirmed requests.
-- [ ] Verify safe removal, reinstallation, revoked-key denial and no changes to existing PVE SSH config, network, cluster config or services.
+## Gate 2 — controlled live lab, separate approval
+- [ ] Implement and independently review explicit live controls; current version must reject actual shutdown.
+- [ ] Schedule maintenance and backups; validate QEMU guest agent/ACPI and LXC shutdown.
+- [ ] Measure worst-case guest and host shutdown timing, storage/service dependencies and runtime threshold safety margin.
+- [ ] Verify actual physical power state independently of ACK or ping.
+- [ ] Test utility restoration mid-incident and recovery without automatic quorum manipulation.
 
-## Gate 2 — Controlled live lab (separate approved procedure needed)
+## Gate 3 — cluster interoperability
+- [ ] Test Eaton 5PX card model/firmware and real APC/CyberPower cards, auth methods and MIBs.
+- [ ] Validate simultaneous cluster shutdown, VM hosting node last, quorum behavior, no HA, redundant PSUs and shared storage.
+- [ ] Validate network infrastructure survival and failure of the PVEUPS VM.
 
-- [ ] Review remaining arming limitations; implement and independently test explicit live controls before any activation.
-- [ ] Back up workloads; schedule maintenance and ensure console/out-of-band access.
-- [ ] Measure shutdown time of every guest, shared storage dependency and physical host. Validate QEMU guest agent/ACPI behavior; note forced-stop timeouts.
-- [ ] Validate runtime threshold is larger than worst-case guest shutdown plus dispatch, polling and safety margin.
-- [ ] Verify local poweroff queue and actual physical power state (not just ping).
-- [ ] Test utility restoration mid-incident and complete recovery; confirm BIOS/UPS restoration behavior independently.
-
-## Gate 3 — Cluster lab
-
-- [ ] Verify concurrent dispatch to remote nodes and hosting node last, including worst-case retry timing.
-- [ ] Test quorum loss during native guest shutdown without pvecm expected changes.
-- [ ] Validate storage and service dependency order; no HA assumption must remain true.
-- [ ] Verify monitoring VM placement and behavior when its host fails; consider independent hardware if loss of the VM is unacceptable.
-- [ ] Test distributed UPS power model and ANY policy; assess redundant PSUs explicitly.
-- [ ] Verify real APC/CyberPower card MIBs, auth choices and abnormal values; add vendor profiles if required.
-- [ ] Test network infrastructure survival on battery, total power failure and recovery.
-
-## Gate 4 — Production change control
-
-- [ ] Complete independent code and security review, including sudo, SSH/PAM, malformed data, config ownership, failure modes and secret handling.
-- [ ] Resolve live arming/boot behavior, dispatch retry and failure alerting limitations; prove recovery after outages.
-- [ ] Establish separate credentials and firewall allowlists for each cluster, node and UPS.
-- [ ] Approve measured thresholds, maintenance windows, fallback plans, monitoring and accountable operators.
-- [ ] Pilot dry-run per cluster, compare logs and sign off before enabling any live functionality.
-- [ ] Document rollback, key rotation, upgrades, out-of-band power checks and recovery. No unattended quorum override.
+## Gate 4 — production change control
+- [ ] Independent security/code audit, including web authentication, TLS, broker privilege boundaries, SSH/PAM, sudo and secret handling.
+- [ ] Implement reviewed signed update, backup restoration, certificate lifecycle, alerting and recovery procedures.
+- [ ] Validate one isolated VM per independent cluster; no shared credentials.
+- [ ] Pilot dry-run and sign off measured thresholds and fallback plans before live approval.
