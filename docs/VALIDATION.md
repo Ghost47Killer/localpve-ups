@@ -5,7 +5,9 @@
 ## Gate 1 — Standalone lab (no live poweroff)
 
 - [ ] Record PVE/Debian version and UPS card model/firmware (keep sensitive details private).
-- [ ] Run bash syntax check and 23 embedded tests and generated host script syntax.
+- [ ] Run bash syntax check and 25 embedded tests (and rerun the 23 baseline tests) and generated host script syntax.
+- [ ] Verify normal administrator launch, sudo denial, root launch refusal, custom home, private enrollment ownership/mode, repeat enrollment, and no private-key export.
+- [ ] Verify the monitor does not run if firewall startup fails; stop firewall and confirm monitor stops; check forwarding sysctls after reboot.
 - [ ] Verify read-only SNMP v3 on Eaton 5PX; confirm battery, runtime, charge and power source against card UI.
 - [ ] Test actual sshd/PAM compatibility; check account, key ownership, source address and effective sudo.
 - [ ] Verify shutdown ACK independently in host journal, with no poweroff.
