@@ -98,6 +98,7 @@ jobs:
           bash -n pveups-local-update-v0.4.2.sh
           bash -n pveups-local-update-v0.4.3.sh
           bash -n pveups-local-update-v0.4.4.sh
+          bash -n pveups-local-update-v0.4.5.sh
           python3 - <<'PY'
           from pathlib import Path
           import subprocess
@@ -229,7 +230,7 @@ jobs:
                   document.querySelector('[data-dialog="edit-192.0.2.2"]').click();
                   const modal=document.getElementById('ui-dialog');check(modal.open,'edit dialog open');
                   modal.querySelector('input[type=password]').value='dummy secret';
-                  document.getElementById('ui-dialog-close').click();await new Promise(r=>setTimeout(r,20));
+                  const closed=new Promise(r=>modal.addEventListener('close',r,{once:true}));document.getElementById('ui-dialog-close').click();await closed;
                   check(document.getElementById('edit-192.0.2.2').querySelector('input[type=password]').value==='','password cleared');
                   const theme=document.getElementById('theme-toggle'),before=document.documentElement.dataset.theme;theme.click();check(document.documentElement.dataset.theme!==before,'theme toggles');
                   document.body.setAttribute('data-audit','PASS');
@@ -275,4 +276,15 @@ jobs:
               webfile=dpath/'pveups-web.py';webfile.write_text(w5)
               subprocess.run(['python3','-I',str(webfile),'self-test'],check=True)
           print('v0.4.4 adaptive enrollment, simulated sudo installation and inherited regression checks passed.')
+          # One-run host enrollment, trusted key pinning and automatic dry-run verification.
+          one=load('0.4.5')
+          c6,w6=one['prepare'](c5,w5)
+          for ver,prior in [('0.4.0',w),('0.4.1',w2),('0.4.2',w3),('0.4.3',w4)]:
+              assert one['prepare'](realcore.replace('0.4.3-local-lab-web',ver+'-local-lab-web'),prior)==(c6,w6)
+          with tempfile.TemporaryDirectory() as td:
+              dpath=Path(td)
+              for name,source in [('pveups.py',c6),('pveups-web.py',w6)]:
+                  path=dpath/name; path.write_text(source)
+                  subprocess.run(['python3','-I',str(path),'self-test'],check=True)
+          print('v0.4.5 one-run enrollment and automatic verification passed.')
           PY
