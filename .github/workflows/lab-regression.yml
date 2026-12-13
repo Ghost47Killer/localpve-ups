@@ -90,3 +90,48 @@ jobs:
           c,w=n['prepare']("VERSION='0.3.4-local-lab-web'\n",web)
           print('Browser probe migration passed.')
           PY
+
+      - name: Verify v0.4.0 UI migration and both themes
+        run: |
+          bash -n pveups-local-update-v0.4.0.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          import tempfile
+          def load(v):
+              s=Path('pveups-local-update-v'+v+'.sh').read_text()
+              code=s.split("<<'PVEUPS_LOCAL_UPDATE_PY'\n",1)[1].split('\nPVEUPS_LOCAL_UPDATE_PY\n',1)[0]
+              ns={'__name__':'test_migration'}
+              exec(compile(code,'migration-'+v,'exec'),ns)
+              return ns
+          p,q,k,n=map(load,('0.3.3','0.3.4','0.3.5','0.4.0'))
+          web=Path('src/pveups_web.py').read_text().replace('Version 0.3.0 ·','Version 0.3.2-local ·')
+          web=p['patch_web'](web)
+          web=q['patch_web'](web)
+          web=k['patch_web'](web)
+          # Exercise the local management forms without publishing appliance settings.
+          anchor='    out+=\'<section id="system">'
+          fixture="""    selected=st['interface']+'|'+st['bind']
+              choices=[(selected,selected)]
+              out+='<section id="network"><h2>Web Management Network</h2>'
+              out+=form(csrf,'save_management',select('management','Management interface',choices,selected)+field('clients','Authorized browser networks',st['clients'])+field('current','Current administrator password','','password')+check('confirm','Apply with console access'),'Apply network settings')
+              out+=form(csrf,'save_ssh',select('enabled','SSH access',[('yes','Enabled'),('no','Disabled')],'yes')+field('current','Current administrator password','','password'),'Save SSH access')+'</section>'
+          """
+          import textwrap
+          fixture=textwrap.dedent(fixture).strip('\n')
+          # Explicit source indentation for a synthetic local dashboard fixture.
+          fixture='\n'.join('    '+line.lstrip() for line in fixture.splitlines())+'\n'
+          assert anchor in web
+          web=web.replace(anchor,fixture+anchor,1)
+          c,w=n['prepare']("VERSION='0.3.5-local-lab-web'\n",web)
+          assert "ui_details('edit-network'" in w and "ui_details('edit-ssh'" in w
+          assert "form(csrf,'save_management'" in w and "form(csrf,'save_ssh'" in w
+          with tempfile.TemporaryDirectory() as td:
+              d=Path(td)
+              for name in ('THEME_JS','LAYOUT_JS','UI_JS'):
+                  js=d/(name+'.js'); js.write_text(n[name])
+                  subprocess.run(['node','--check',str(js)],check=True)
+              app=d/'pveups-web.py'; app.write_text(w)
+              subprocess.run(['python3','-I',str(app),'self-test'],check=True)
+          print('UI migration, JavaScript syntax, network form preservation and web regression suite passed.')
+          PY
