@@ -186,6 +186,7 @@ def testing_save(report):
     history=testing_history()
     report={'at':time.strftime('%Y-%m-%d %H:%M:%S UTC',time.gmtime()),'tests':report}
     history=(history+[report])[-20:]
+    while len(history)>1 and len(json.dumps(history).encode())>250000: history.pop(0)
     path=Path('/var/lib/pveups-testing.json')
     fd,tmp=tempfile.mkstemp(prefix='.pveups-testing-',dir=path.parent)
     try:
@@ -240,6 +241,7 @@ def patch_core(s):
 def patch_web(s):
     s=once(s,'def perform(action,f):',WEB_TESTING+'def perform(action,f):')
     s=change_func(s,'perform',lambda t:once(t,"    if action=='telemetry':","    if action=='testing_run': return testing_action(c,d,f)\n    if action=='testing_history':\n        return '\\n\\n'.join(x['at']+'\\n'+'\\n'.join(y['scenario']+' — '+y['status']+'\\n'+'\\n'.join(y['events']) for y in x['tests']) for x in testing_history())[-18000:] or 'No test history yet.'\n    if action=='telemetry':"))
+    s=change_func(s,'perform',lambda t:once(t,"    if action=='simulate':\n        complete(d)\n        if f.get('confirm')!='yes': fail('Confirm the dry-run simulation.')\n        monitor_command('test-internal')\n        return monitor_command('simulate-internal')", "    if action=='simulate': return testing_action(c,d,{'scenario':'real_ssh','confirm':f.get('confirm','')})"))
     s=change_func(s,'ui_action_route',lambda t:once(t,"'logs':'events',","'testing_run':'testing','testing_history':'testing','logs':'events',"))
     s=change_func(s,'ui_place_feedback',lambda t:once(t,"'simulation','events','settings'","'simulation','testing','events','settings'"))
     s=change_func(s,'wrap',lambda t:once(once(t,"('events','Events')","('testing','Testing'),('events','Events')"),'<small>0.4.10</small>','<small>0.5.0</small>'))
