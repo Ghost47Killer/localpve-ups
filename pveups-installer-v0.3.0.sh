@@ -1430,6 +1430,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header('Content-Type','text/plain; charset=utf-8' if attachment else 'text/html; charset=utf-8')
         if attachment: self.send_header('Content-Disposition','attachment; filename="'+attachment+'"')
+        self.close_connection=True
+        self.send_header('Connection','close')
         self.send_header('Cache-Control','no-store')
         self.send_header('X-Content-Type-Options','nosniff')
         self.send_header('X-Frame-Options','DENY')
@@ -1457,14 +1459,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if csrf: self.render_dashboard(csrf)
         else: self.send(login_page())
     def do_POST(self):
+        # Read only a bounded body before rejecting an otherwise well-framed
+        # request, so clients receive a clean 403 rather than a TCP reset.
+        if self.headers.get('Transfer-Encoding') or len(self.headers.get_all('Content-Length',[]))!=1:
+            return self.send('Unsupported request framing',400)
+        try:
+            n=int(self.headers.get('Content-Length','-1'))
+            if not 0<=n<=LIMIT: return self.send('Request too large',413)
+            raw=self.rfile.read(n)
+            if len(raw)!=n: raise ValueError()
+        except (ValueError,OSError): return self.send('Invalid request body',400)
         if not self.valid_host() or self.headers.get('Origin')!='https://'+self.server.config['bind']+':'+str(PORT):
             return self.send('Invalid origin',403)
         if self.headers.get('Content-Type','').split(';')[0]!='application/x-www-form-urlencoded':
             return self.send('Unsupported form encoding',415)
         try:
-            n=int(self.headers.get('Content-Length','-1'))
-            if not 0<=n<=LIMIT: raise ValueError()
-            f=urllib.parse.parse_qs(self.rfile.read(n).decode(),keep_blank_values=True,max_num_fields=32,strict_parsing=True)
+            f=urllib.parse.parse_qs(raw.decode(),keep_blank_values=True,max_num_fields=32,strict_parsing=True)
             if any(len(v)!=1 for v in f.values()): raise ValueError()
             f={k:v[0] for k,v in f.items()}
         except (ValueError,UnicodeError): return self.send('Invalid form',400)
