@@ -2,7 +2,7 @@
 
 ## 0.2.3 (lab, development)
 
-Normal sudo administrator entry point and guided install workflow; admin-owned private enrollment output; host root or sudo administrator support; repeat matching host enrollment; explicit forwarding sysctls and required firewall service; live dispatch removed from monitor and legacy markers cannot arm it. 25 embedded tests provided; CI and physical validation status must be checked separately. No new host packages, SSH configuration or API access.
+Automatic dependency installation with package names and purposes displayed, including Python bootstrap; no confirmation prompt. Normal sudo administrator entry point and guided install workflow; admin-owned private enrollment output; host root or sudo administrator support; repeat matching host enrollment; explicit forwarding sysctls and required firewall service; live dispatch removed from monitor and legacy markers cannot arm it. 26 embedded tests provided; CI and physical validation status must be checked separately. No new host packages, SSH configuration or API access.
 
 ## 0.2.2 (older lab version)
 
