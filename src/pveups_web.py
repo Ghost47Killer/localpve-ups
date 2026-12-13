@@ -286,6 +286,10 @@ def perform(action,f):
 def broker():
     c=core(); c.root(); c.vm_only()
     with socket.socket(fileno=os.dup(0)) as conn:
+        # Keep child output and stdin separate from the JSON protocol socket.
+        os.dup2(2, 1)
+        with open(os.devnull, 'rb') as null:
+            os.dup2(null.fileno(), 0)
         conn.settimeout(15)
         _,uid,_=struct.unpack('3i',conn.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,struct.calcsize('3i')))
         if uid!=pwd.getpwnam(WEB).pw_uid: return
@@ -318,7 +322,15 @@ def rpc(action,fields=None):
         data=json.dumps({'action':action,'fields':fields or {}}).encode()+b'\n'
         if len(data)>LIMIT: fail('Request too large.')
         s.sendall(data)
-        with s.makefile('rb') as f: reply=json.loads(f.readline(262145))
+        with s.makefile('rb') as f: raw=f.readline(262145)
+    try:
+        if not raw.endswith(b'\n') or len(raw)>262144: raise ValueError()
+        reply=json.loads(raw)
+        if not isinstance(reply,dict) or type(reply.get('ok')) is not bool: raise ValueError()
+        if reply['ok'] and 'result' not in reply: raise ValueError()
+        if not reply['ok'] and not isinstance(reply.get('error'),str): raise ValueError()
+    except (ValueError,UnicodeError):
+        fail('Invalid response from local maintenance service. Refresh status before retrying; inspect broker journal from VM console.')
     if not reply['ok']: fail(reply['error'])
     return reply['result']
 
@@ -780,6 +792,41 @@ def selftest():
                             self.assertEqual(request('POST','/action',{'action':'logout','csrf':csrf},cookie)[0],200)
                             self.assertEqual(request('POST','/action',{'action':'start','csrf':csrf},cookie)[0],403)
                     finally: server.shutdown(); t.join(5)
+        def test_broker_output_isolation(self):
+            # Exercise the actual broker with a socketpair; mock UID/core and
+            # operation so this test never needs root or modifies the system.
+            import subprocess
+            a,b=socket.socketpair()
+            program="""
+import importlib.util, os, sys, tempfile
+from unittest.mock import patch
+spec=importlib.util.spec_from_file_location('web',sys.argv[1])
+w=importlib.util.module_from_spec(spec); spec.loader.exec_module(w)
+class User: pw_uid=os.getuid()
+def operation(*args):
+    print('unstructured Python output',flush=True)
+    import subprocess
+    subprocess.run(['/bin/echo','unstructured child output'],check=True)
+    return 'saved'
+with tempfile.TemporaryFile() as lock:
+    from unittest.mock import mock_open
+    original_open=open
+    def open_test(path,*args,**kwargs):
+        if path=='/run/lock/pveups-web-broker.lock': return original_open(lock.fileno(),'a',closefd=False)
+        return original_open(path,*args,**kwargs)
+    with patch.object(w,'core'),patch.object(w.pwd,'getpwnam',return_value=User()),patch.object(w,'perform',side_effect=operation),patch.object(w,'open',side_effect=open_test,create=True):
+        w.broker()
+"""
+            try:
+                with subprocess.Popen([sys.executable,'-c',program,__file__],stdin=b,stdout=b,stderr=subprocess.PIPE) as child:
+                    b.close(); a.settimeout(5)
+                    a.sendall(b'{"action":"save_ups","fields":{}}\n')
+                    with a.makefile('rb') as reader: reply=json.loads(reader.readline())
+                    self.assertEqual(reply,{'ok':True,'result':'saved'})
+                    _,err=child.communicate(timeout=5)
+                    self.assertEqual(child.returncode,0)
+                    self.assertIn(b'unstructured child output',err)
+            finally: a.close(); b.close()
         def test_units(self):
             self.assertIn('User=pveups-web',WEB_UNIT); self.assertIn('NoNewPrivileges=yes',WEB_UNIT)
             self.assertIn('SocketMode=0660',SOCKET_UNIT)
