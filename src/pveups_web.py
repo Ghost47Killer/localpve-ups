@@ -117,6 +117,7 @@ def complete(d):
     validate_draft(d)
     if not d['ups'] or not d['nodes'] or not all(n.get('hostkey') for n in d['nodes']):
         fail('Add at least one UPS and one node, and pin every node host key first.')
+    if any(n['local'] for n in d['nodes']) and d.get('external_host',False): fail('Hosting node and external hosting are mutually exclusive.')
     if not any(n['local'] for n in d['nodes']) and not d.get('external_host',False):
         fail('Mark the VM-hosting node, or explicitly confirm the VM is outside the protected cluster.')
 
@@ -157,7 +158,12 @@ def sanitized(d):
 
 def monitor_command(*args,timeout=360):
     # Diagnostics never run with root privileges. Fixed executable and modes only.
-    return cmd(['runuser','-u',core().MON,'--','/usr/bin/python3','-I',str(LIB/'pveups.py'),*args],timeout=timeout)
+    p=sp.run(['runuser','-u',core().MON,'--','/usr/bin/python3','-I',str(LIB/'pveups.py'),*args],timeout=timeout,text=True,capture_output=True)
+    if p.returncode: raise DiagnosticError('Diagnostics failed:\n'+p.stdout[-18000:]+'\nCheck UPS credentials, host key and endpoint connectivity.')
+    return p.stdout.strip()
+
+class DiagnosticError(ValueError):
+    pass
 
 def enroll(n):
     c=core(); a=addr(n['ip']); p=c.keypath(a)
@@ -200,7 +206,9 @@ def perform(action,f):
         out=sanitized(d)
         out.update(monitor=active('pveups.service'),firewall=active('pveups-firewall.service'),settings=settings())
         try: out['incident']=monitor_command('incident-status-internal',timeout=10)
-        except (sp.SubprocessError,OSError): out['incident']='Unavailable'
+        except (sp.SubprocessError,OSError,DiagnosticError): out['incident']='Unavailable'
+        try: out['telemetry']=json.loads(monitor_command('web-telemetry',timeout=10))
+        except (sp.SubprocessError,OSError,ValueError): out['telemetry']={}
         return out
     if action=='save_ups':
         a=addr(f['ip']); v=f['version']; old=next((x for x in d['ups'] if x['ip']==a and x['version']==v),{})
@@ -220,7 +228,9 @@ def perform(action,f):
     if action=='save_node':
         a=addr(f['ip']); old=next((n for n in d['nodes'] if n['ip']==a),{})
         n={'ip':a,'name':label(f['name']),'local':f.get('local')=='yes','hostkey':old.get('hostkey','')}
-        d['nodes']=replace(d['nodes'],n); save_config(d)
+        d['nodes']=replace(d['nodes'],n)
+        if n['local']: d['external_host']=False
+        save_config(d)
         return 'Node saved. Generate its connecting script and pin the host public key.'
     if action=='enroll':
         n=find(d['nodes'],addr(f['ip']))
@@ -239,6 +249,7 @@ def perform(action,f):
         return 'Node removed from configuration. Its private key remains protected on the VM for recovery.'
     if action=='policy':
         d.update(validate_policy(f)); d['external_host']=f.get('external_host')=='yes'
+        if d['external_host'] and any(n['local'] for n in d['nodes']): fail('Unmark the hosting node before selecting external hosting.')
         save_config(d); return 'Policy saved. Monitoring stopped.'
     if action=='test_ups':
         a=addr(f['ip']); find(d['ups'],a)
@@ -291,6 +302,8 @@ def broker():
                 except BlockingIOError: fail('Another operation is running; retry when it finishes.')
                 result=perform(req['action'],req['fields'])
             reply={'ok':True,'result':result}
+        except DiagnosticError as e:
+            reply={'ok':False,'error':str(e)}
         except ValueError as e:
             # JSON parse errors may quote user data. Return only explicit validation messages.
             reply={'ok':False,'error':str(e) if type(e) is ValueError and len(str(e))<350 else 'Invalid request.'}
@@ -419,6 +432,7 @@ def install(source):
     print('Applying dedicated VM firewall; normal internet access will be blocked.')
     cmd(['systemctl','enable','--now','pveups-firewall.service'])
     cmd(['systemctl','enable','--now','pveups-web-broker.socket','pveups-web.service'])
+    if not active('pveups-web.service'): fail('Web service failed to start; inspect its journal from the VM console.')
     print('\n===== PVEUPS WEB MANAGEMENT READY =====')
     print(f"URL: https://{s['bind']}:{PORT}")
     print('Username: admin')
@@ -494,8 +508,15 @@ def dashboard(csrf,s,msg='',error=False,result=None):
     out+=form(csrf,'simulate',check('confirm','I confirm this sends dry-run requests to all configured nodes.'),'Simulate critical battery','secondary')+'</section>'
     out+='<section id="ups"><h2>UPS management</h2>'
     if not s['ups']: out+='<p class="muted">No UPS devices configured.</p>'
+    telemetry=s.get('telemetry',{})
+    if telemetry.get('at'):
+        out+='<p class="muted">Last monitor poll: '+esc(time.strftime('%Y-%m-%d %H:%M:%S UTC',time.gmtime(telemetry['at'])))+' · refresh page for latest data.</p>'
     for u in s['ups']:
-        a=u['ip']; out+='<details><summary>'+esc(u['name'])+' · '+esc(a)+' · SNMP '+esc(u['version'])+'</summary>'+ups_form(csrf,u)+form(csrf,'test_ups',hidden('ip',a),'Test / read battery status','secondary',True)+form(csrf,'remove_ups',hidden('ip',a)+check('confirm','Confirm removal'),'Remove UPS','danger')+'</details>'
+        a=u['ip']; reading=telemetry.get('readings',{}).get(a)
+        status='No recent reading'
+        if reading: status='Battery '+str(reading['charge'])+'% · Runtime '+str(reading['runtime'])+' min · '+('On battery' if reading['source']==5 else 'Utility' if reading['source']==3 else 'Other source')
+        elif a in telemetry.get('readings',{}): status='Communication failed'
+        out+='<details><summary>'+esc(u['name'])+' · '+esc(a)+' · SNMP '+esc(u['version'])+' · '+esc(status)+'</summary>'+ups_form(csrf,u)+form(csrf,'test_ups',hidden('ip',a),'Test / read battery status','secondary',True)+form(csrf,'remove_ups',hidden('ip',a)+check('confirm','Confirm removal'),'Remove UPS','danger')+'</details>'
     out+='<details open><summary>Add UPS — SNMP v3 (preferred)</summary>'+ups_form(csrf)+'</details><details><summary>Add UPS — SNMP v2c</summary>'+ups_form(csrf,version='2c')+'</details></section>'
     out+='<section id="nodes"><h2>Proxmox management</h2>'
     if not s['nodes']: out+='<p class="muted">No nodes configured.</p>'
