@@ -228,7 +228,7 @@ jobs:
                   const modal=document.getElementById('ui-dialog');check(modal.open,'edit dialog open');
                   modal.querySelector('input[type=password]').value='dummy secret';
                   document.getElementById('ui-dialog-close').click();await new Promise(r=>setTimeout(r,20));
-                  check(document.querySelector('#edit-192.0.2.2 input[type=password]').value==='','password cleared');
+                  check(document.getElementById('edit-192.0.2.2').querySelector('input[type=password]').value==='','password cleared');
                   const theme=document.getElementById('theme-toggle'),before=document.documentElement.dataset.theme;theme.click();check(document.documentElement.dataset.theme!==before,'theme toggles');
                   document.body.setAttribute('data-audit','PASS');
                 }catch(e){document.body.setAttribute('data-audit','FAIL '+e.message);}
