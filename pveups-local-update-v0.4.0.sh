@@ -193,7 +193,8 @@ WRAP = '''def wrap(body,title='PVEUPS',csrf=None):
     if csrf:
         nav='<nav aria-label="Primary navigation">'+''.join('<a href="#'+k+'" data-nav="'+k+'">'+label+'</a>' for k,label in [('dashboard','Dashboard'),('ups','UPS'),('protection','Protection'),('events','Events'),('settings','Settings')])+'</nav>'
     right='<div class="right"><button type="button" id="theme-toggle" class="theme-toggle" aria-label="Switch theme">☀ Light</button>'+(form(csrf,'logout','','Sign out','secondary',True) if csrf else '')+'</div>'
-    return '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+esc(title)+'</title><style>'+CSS+'</style><script src="/appearance.js"></script></head><body><header><strong>◈ PVEUPS <small>0.4.0</small></strong><span class="badge">LAB / DRY RUN</span>'+nav+right+'</header><main>'+body+'</main><footer><span>HTTPS · Dedicated appliance</span><span>Live shutdown disabled</span></footer></body></html>'''
+    return '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+esc(title)+'</title><style>'+CSS+'</style><script src="/appearance.js"></script></head><body><header><strong>◈ PVEUPS <small>0.4.0</small></strong><span class="badge">LAB / DRY RUN</span>'+nav+right+'</header><main>'+body+'</main><footer><span>HTTPS · Dedicated appliance</span><span>Live shutdown disabled</span></footer></body></html>'
+'''
 
 HELPERS = '''def ui_legend():
     return '<div class="legend" aria-label="Status legend"><span class="state good">Utility / passed</span><span class="state warn">On battery / warning</span><span class="state critical">Critical / failed</span><span class="state muted">Offline / unknown</span><span class="state" style="color:var(--blue)">Testing / processing</span></div>'
