@@ -2,7 +2,7 @@
 
 ## Fresh installer candidate — v0.5.4
 
-A single `pveups-install.sh` downloads hash-pinned build inputs from GitHub, reconstructs the local v0.5.4 core and web source before any application installation, executes the existing migration and self-tests without sudo, and installs the final source once on a fresh Debian VM. It refuses existing installations. The earlier local baseline was not checked into GitHub; the fresh build implements the documented network policy with default-deny, SSH disabled initially, editable allowlist/SSH access, and management address changes reserved for console maintenance. No live poweroff path. This candidate is distinct from the already verified local-update release and needs physical fresh-install acceptance.
+A single `pveups-install.sh` downloads hash-pinned build inputs from GitHub, reconstructs the local v0.5.4 core and web source before any application installation, executes the existing migration and self-tests without sudo, and installs the final source once on a fresh Debian VM. It refuses existing installations. The earlier local baseline was not checked into GitHub; the fresh build implements the documented network policy with default-deny, SSH enabled initially, editable allowlist/SSH access, and management address changes reserved for console maintenance. No live poweroff path. This candidate is distinct from the already verified local-update release and needs physical fresh-install acceptance.
 
 ## Fresh installation — copy and paste
 
@@ -22,25 +22,25 @@ clear
         sudo apt-get install -y curl ca-certificates python3
     fi
 
-    REF=91cc43a3a41e44394244318fb211d815b9476a1a
+    REF=143f560e82057c8811adc964838698d91feac3d3
     REPO=Ghost47Killer/localpve-ups
     WORK=$(mktemp -d)
     trap 'rm -rf -- "$WORK"' EXIT
     curl -fsS --proto '=https' --connect-timeout 10 --max-time 60 \
-        "https://api.github.com/repos/$REPO/actions/runs/49170695760" \
+        "https://api.github.com/repos/$REPO/actions/runs/49171994018" \
         -o "$WORK/ci.json"
     python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("head_sha")==sys.argv[2] and d.get("conclusion")=="success" else "Installer CI has not passed; no installation performed.")' "$WORK/ci.json" "$REF"
     curl -fsS --proto '=https' --connect-timeout 10 --max-time 120 \
         "https://raw.githubusercontent.com/$REPO/$REF/pveups-install.sh" \
         -o "$WORK/pveups-install.sh"
-    printf '%s  %s\n' '969a395c5e78a2cee9e6a49e781a8b85657d651c9bd585fb3797a08042082a18' "$WORK/pveups-install.sh" |
+    printf '%s  %s\n' '8b42e58bf3693335f3f57080ce3fa8fefc8a24f5d276a4dcd1e3b76fe1777d13' "$WORK/pveups-install.sh" |
         sha256sum -c -
     bash -n "$WORK/pveups-install.sh"
     bash "$WORK/pveups-install.sh" install
 )
 ```
 
-Follow the prompts for management interface and permitted browser networks. Save the initial administrator password and verify the printed TLS certificate fingerprint before signing in. The updater is installed automatically for future releases.
+Follow the prompts for management interface and permitted browser networks. SSH stays enabled by default, restricted to the authorized management network; disable it later in Settings → Network → SSH settings. Save the initial administrator password and verify the printed TLS certificate fingerprint before signing in. The updater is installed automatically for future releases.
 
 ## Start here
 
