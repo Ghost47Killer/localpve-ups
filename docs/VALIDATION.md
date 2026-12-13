@@ -2,6 +2,20 @@
 
 **Status: lab only, not production approved.** CI runs historical baseline and candidate regression suites, including actual loopback HTTPS login, cookies, origin/CSRF and logout checks with a mocked maintenance broker. CI does not prove physical device or operating system service behavior.
 
+## Current lab evidence — 2026-12-13
+
+These are operator-reported observations, not complete production gates.
+
+- [x] Local v0.5.0 upgrade completed.
+- [x] One physical Eaton 5PX UPS read successfully; five-second monitoring and fresh telemetry confirmed.
+- [x] One physical controller-hosting Proxmox node enrolled, pinned, restricted check/dry-run ACK and six unauthorized commands rejected.
+- [x] CI virtual scenario and browser Testing page checks passed.
+- [ ] Resolve dashboard telemetry regression and verify authenticated end-to-end rendering with live appliance readings.
+- [ ] Physical Testing Center execution/history, state isolation, real dry-run through new UI.
+- [ ] Complete multi-node tests and full enrolled-host rollback, independent security review and all production gates below.
+
+See [active handoff](../ai/ACTIVE-HANDOFF.md) for details and next actions.
+
 ## Gate 1 — fresh isolated VM
 - [ ] Verify pinned installer and SHA-256 manifest; run complete embedded suites.
 - [ ] Install from normal Debian administrator, no root login; verify package progress and no UPS questions in terminal.
