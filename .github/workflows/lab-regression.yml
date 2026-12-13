@@ -15,15 +15,15 @@ jobs:
         run: sha256sum -c SHA256SUMS
       - name: Re-run baseline and web candidate tests without sudo
         run: |
-          for v in 0.2.2 0.2.3 0.3.0; do
+          for v in 0.2.2 0.2.3 0.3.0 0.3.1; do
             bash -n "pveups-installer-v${v}.sh"
             bash "pveups-installer-v${v}.sh" self-test
           done
       - name: Verify candidate launcher refuses internal and root installation commands
         run: |
-          if bash pveups-installer-v0.3.0.sh monitor; then exit 1; fi
-          if sudo -n bash pveups-installer-v0.3.0.sh install; then exit 1; fi
-          bash pveups-installer-v0.3.0.sh help
+          if bash pveups-installer-v0.3.1.sh monitor; then exit 1; fi
+          if sudo -n bash pveups-installer-v0.3.1.sh install; then exit 1; fi
+          bash pveups-installer-v0.3.1.sh help
       - name: Verify embedded web source matches maintained source
         run: |
           python3 - <<'PY'
@@ -31,5 +31,8 @@ jobs:
           s=Path('pveups-installer-v0.3.0.sh').read_text()
           embedded=s.split("<<'PVEUPS_WEB_PYTHON_EOF'\n",1)[1].split('PVEUPS_WEB_PYTHON_EOF\n',1)[0]
           assert embedded==Path('src/pveups_web.py').read_text()
-          print('Embedded web source matches exactly.')
+          s=Path('pveups-installer-v0.3.1.sh').read_text()
+          embedded=s.split("<<'PVEUPS_WEB_PYTHON_EOF'\n",1)[1].split('PVEUPS_WEB_PYTHON_EOF\n',1)[0]
+          assert embedded==Path('src/pveups_web_v0_3_1.py').read_text()
+          print('Both embedded web sources match exactly.')
           PY
