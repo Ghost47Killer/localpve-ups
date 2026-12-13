@@ -749,7 +749,7 @@ def testing_panel(csrf, s):
         + field("charge", "Custom battery %", "25", "number")
         + field("runtime", "Custom runtime (min)", "8", "number")
         + '</div></form><p class="muted small">Custom values apply only when Custom readings is selected.</p><div class="test-actions"><button type="submit" form="test-virtual-form">Run simulation</button>'
-        + form(csrf, "testing_run", hidden("scenario", "all"), "Run all safe tests", "secondary", True)
+        + form(csrf, "testing_run", hidden("scenario", "all"), "Run all simulations", "secondary", True)
         + "</div></section>"
     )
     p += '<section class="test-card"><h2>Connection tests</h2>' + local_control(
@@ -1362,7 +1362,7 @@ section.error{border-color:var(--danger)}
 .state:before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:currentColor;margin-right:5px}
 .legend{display:flex;gap:14px;flex-wrap:wrap;font-size:11px;margin:9px 0;color:var(--mut)}
 .legend .state{font-size:11px}
-.ups-grid{grid-template-columns:repeat(auto-fill,minmax(min(350px,100%),1fr));align-items:start}
+.ups-grid{grid-template-columns:repeat(auto-fit,minmax(min(350px,100%),1fr));align-items:start}
 .ups-card{border-left:3px solid var(--mut)}
 .ups-card.good{border-left-color:var(--accent)}
 .ups-card.warn{border-left-color:var(--warning)}
@@ -1413,13 +1413,36 @@ dialog .grid{grid-template-columns:repeat(auto-fit,minmax(190px,1fr))}
 .js-ready .dialog-fallback[open]>summary{display:none}
 .result{margin-bottom:10px}
 .result pre{max-height:240px}
-.topology{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.topology{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:12px 0 8px}
+.topology small{display:block;margin-bottom:4px}
+.topology .tile{background:var(--field)}
+[data-page],[data-subpage]{scroll-margin-top:75px}
+@media(min-width:960px){
+.ups-card:only-child{display:grid;grid-template-columns:1fr 1.1fr 2fr;grid-template-rows:auto auto;column-gap:24px;align-items:center;padding:20px}
+.ups-card:only-child .panelhead:first-child{grid-area:1/1/3/2;display:block;margin:0}
+.ups-card:only-child .panelhead:first-child h3{font-size:19px;margin-bottom:2px}
+.ups-card:only-child .panelhead:first-child .state{display:block;margin-top:8px}
+.ups-card:only-child .battery-line{grid-area:1/2;align-self:end;margin-top:0}
+.ups-card:only-child progress{grid-area:2/2;align-self:start;margin-top:6px;height:10px}
+.ups-card:only-child .stats{grid-area:1/3/3/4;margin:0;border:0;border-left:1px solid var(--line);padding:10px 0 10px 20px}
+.ups-card:only-child .stats strong{font-size:20px}
+.ups-card:only-child .panelhead:last-child{grid-column:1/-1;border-top:1px solid var(--line);align-items:center;padding-top:10px;margin:14px 0 -8px}
+}
 .topology .tile{flex:1;min-width:135px}
 .topology .arrow{color:var(--mut);font-size:22px}
 .nowrap{white-space:nowrap}
 [hidden]{display:none!important}
 @media(max-width:780px){header{padding:8px 12px;gap:6px}
-nav{order:3;flex-basis:100%}
+nav{order:3;flex-basis:100%;flex-wrap:wrap;justify-content:space-between}
+nav a{padding:8px 5px;font-size:12px}
+[data-page],[data-subpage],section{scroll-margin-top:155px}
+#dashboard .toolbar .actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%}
+#dashboard .toolbar .actions form{margin:0}
+#dashboard .toolbar .actions button{width:100%;height:100%;min-height:38px}
+.topology{flex-direction:column;align-items:stretch;gap:4px}
+.topology .arrow{transform:rotate(90deg);align-self:center;line-height:1}
+.topology .tile{width:100%;flex:auto}
+@media(max-width:420px){nav{display:grid;grid-template-columns:repeat(3,1fr);text-align:center}}
 main{padding:12px}
 .summary-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
 .right{gap:4px}
@@ -2598,6 +2621,7 @@ function route(){
  for(const p of document.querySelectorAll('[data-subpage]'))p.hidden=p.dataset.subpage!==tab;
  for(const a of document.querySelectorAll('nav a[data-nav]')){if(a.dataset.nav===page)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')}
  for(const a of document.querySelectorAll('a[data-subnav]')){if(a.dataset.subnav===tab)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')}
+ window.scrollTo(0,0);
  try{sessionStorage.setItem('pveups-page',target)}catch{}
 }
 window.addEventListener('hashchange',route);route();

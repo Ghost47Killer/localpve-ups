@@ -68,6 +68,15 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                     assert 0<=data['server_time']-data['telemetry']['at']<5,data
                     if production:
                         expect(page.locator('header')).not_to_contain_text('LAB')
+                        for width in (390,1360):
+                            page.set_viewport_size({'width':width,'height':844})
+                            for route in ('ups','protection','policy','testing','events','settings','dashboard'):
+                                page.evaluate('route=>location.hash=route',route)
+                                area=page.locator('#'+route)
+                                expect(area).to_be_visible()
+                                assert area.evaluate('x=>x.getBoundingClientRect().top>=document.querySelector("header").getBoundingClientRect().bottom')
+                                assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+                            assert page.locator('.topology small').first.evaluate('x=>getComputedStyle(x).display==="block"')
                         page.locator('#dashboard [data-dialog=add-ups]').click()
                         modal=page.locator('#ui-dialog')
                         expect(modal).to_be_visible()
