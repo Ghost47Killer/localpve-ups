@@ -78,12 +78,16 @@ def patch_web(s):
             f['probe']='yes'
             try:
                 result=local_probe_rpc(f)
-                return self.send(str(result))
+                return self.send(str(result),plain=True)
             except (ValueError,OSError,KeyError) as e:
                 # Only broker-defined validation/diagnostic messages are returned.
                 message=str(e) if isinstance(e,ValueError) else 'Local maintenance service unavailable.'
-                return self.send(message,422)''')
+                return self.send(message,422,plain=True)''')
     s=change_func(s,'do_POST',post,'Handler')
+    def send(t):
+        t=once(t,'def send(self,body,status=200,cookie=None,attachment=None):','def send(self,body,status=200,cookie=None,attachment=None,plain=False):')
+        return once(t,"'text/plain; charset=utf-8' if attachment else 'text/html; charset=utf-8'","'text/plain; charset=utf-8' if attachment or plain else 'text/html; charset=utf-8'")
+    s=change_func(s,'send',send,'Handler')
     s=once(s,'def rpc(action,fields=None):', '''def local_probe_rpc(fields):
     # A telemetry poll from another tab may briefly own the broker lock.
     # Retry only the explicit pre-dispatch busy response, never an ambiguous failure.
@@ -126,7 +130,7 @@ def unit_checks(core,web):
         h.server.config={'bind':'192.0.2.1'}; h.server.sessions.get.return_value='token'
         ns['do_POST'](h); return h
     fields={'action':'save_ups','csrf':'token','auth':'MD5','privacy':'DES'}
-    h=request(fields); h.send.assert_called_once_with('PASS')
+    h=request(fields); h.send.assert_called_once_with('PASS',plain=True)
     ns['rpc'].assert_called_once_with('save_ups',{'auth':'MD5','privacy':'DES','probe':'yes'})
     h.render_dashboard.assert_not_called()
     ns['rpc'].reset_mock()
@@ -135,10 +139,10 @@ def unit_checks(core,web):
     request(fields,origin='https://evil.invalid').send.assert_called_once_with('Invalid origin',403)
     ns['rpc'].assert_not_called()
     ns['rpc'].side_effect=[ValueError('Another operation is running; retry when it finishes.'),'PASS']
-    request(fields).send.assert_called_once_with('PASS')
+    request(fields).send.assert_called_once_with('PASS',plain=True)
     assert ns['rpc'].call_count==2
     ns['rpc'].reset_mock(); ns['rpc'].side_effect=ValueError('SNMP test failed.')
-    request(fields).send.assert_called_once_with('SNMP test failed.',422)
+    request(fields).send.assert_called_once_with('SNMP test failed.',422,plain=True)
     assert ns['rpc'].call_count==1
     print('PASS: dedicated read-only browser endpoint, origin/CSRF rejection, busy-only retry and direct error reporting.',flush=True)
 
