@@ -97,6 +97,7 @@ jobs:
           bash -n pveups-local-update-v0.4.1.sh
           bash -n pveups-local-update-v0.4.2.sh
           bash -n pveups-local-update-v0.4.3.sh
+          bash -n pveups-local-update-v0.4.4.sh
           python3 - <<'PY'
           from pathlib import Path
           import subprocess
@@ -260,4 +261,18 @@ jobs:
               app=dpath/'pveups-web.py';app.write_text(w4)
               subprocess.run(['python3','-I',str(app),'self-test'],check=True)
           print('v0.4.3 inventory rendering, persistence, credential preservation and cumulative migration tests passed.')
+          # Host enrollment: actual common core functions, mocked APT tests, generated payload syntax.
+          enrollment=load('0.4.4')
+          baseline=Path('pveups-installer-v0.3.0.sh').read_text().split("<<'PVEUPS_PYTHON_EOF'\n",1)[1].split('\nPVEUPS_PYTHON_EOF\n',1)[0]
+          realcore=baseline.replace("VERSION='0.3.0-lab-web'","VERSION='0.4.3-local-lab-web'")
+          c5,w5=enrollment['prepare'](realcore,w4)
+          for ver,prior in [('0.4.0',w),('0.4.1',w2),('0.4.2',w3)]:
+              assert enrollment['prepare'](realcore.replace('0.4.3-local-lab-web',ver+'-local-lab-web'),prior)==(c5,w5)
+          with tempfile.TemporaryDirectory() as td:
+              dpath=Path(td)
+              corefile=dpath/'pveups.py'; corefile.write_text(c5)
+              subprocess.run(['python3','-I',str(corefile),'self-test'],check=True)
+              webfile=dpath/'pveups-web.py';webfile.write_text(w5)
+              subprocess.run(['python3','-I',str(webfile),'self-test'],check=True)
+          print('v0.4.4 adaptive enrollment, simulated sudo installation and inherited regression checks passed.')
           PY
