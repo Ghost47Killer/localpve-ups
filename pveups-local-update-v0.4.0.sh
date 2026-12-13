@@ -107,7 +107,7 @@ document.addEventListener('click',e=>{
  const b=e.target.closest('[data-dialog]');if(!b||!modal||typeof modal.showModal!=='function')return;
  const d=document.getElementById(b.dataset.dialog);if(!d)return;
  e.preventDefault();
- if(modal.open){modal.close();restore();}
+ if(modal.open)return;
  placeholder=document.createComment('dialog position');d.before(placeholder);moved=d;trigger=b;title.textContent=d.querySelector('summary').textContent;slot.appendChild(d);d.open=true;modal.showModal();
 });
 for(const form of document.querySelectorAll('form'))form.addEventListener('submit',e=>{
@@ -290,8 +290,22 @@ def patch_web(s):
         a=t.index("    st=s['settings']")
         b=t.index("    out+='<section id=\"system\">",a)
         network=t[a:b]
-        if "save_management" not in network:
-            # Common source used by CI lacks local network controls; real local build must have them.
+        if "save_management" in network:
+            # Preserve the installed form expressions and all their confirmation fields.
+            tree=ast.parse(t)
+            forms={}
+            for call in ast.walk(tree):
+                if isinstance(call,ast.Call) and isinstance(call.func,ast.Name) and call.func.id=='form' and len(call.args)>1 and isinstance(call.args[1],ast.Constant) and call.args[1].value in ('save_management','save_ssh'):
+                    forms[call.args[1].value]=ast.get_source_segment(t,call)
+            require(set(forms)=={'save_management','save_ssh'},'Expected local network and SSH forms.')
+            prefix=network[:network.index("    out+='<section id=\"network\">")]
+            network=prefix+'''    enabled=st.get('ssh_enabled',True)
+    out+='<section id="network"><h2>Management network</h2><div class="settingsrow"><span>Interface / address</span><strong>'+esc(st['interface'])+' · '+esc(st['bind'])+'</strong></div><div class="settingsrow"><span>HTTPS port</span><strong>8443</strong></div><div class="settingsrow"><span>Authorized browser networks</span><strong>'+esc(st['clients'])+'</strong></div><div class="settingsrow"><span>SSH access · TCP 22</span><strong class="'+('good' if enabled else 'muted')+'">'+('Enabled' if enabled else 'Disabled')+'</strong></div><div class="actions">'+ui_button('Edit network','edit-network')+ui_button('SSH settings','edit-ssh')+'</div></section>'
+'''
+            network+="    out+=ui_details('edit-network','Edit management network','<p class=\"warn\">HTTPS restarts after applying settings. Select an existing interface and retain VM console access; no timed rollback.</p>'+"+forms['save_management']+")\n"
+            network+="    out+=ui_details('edit-ssh','SSH management','<p class=\"muted\">SSH access is independent of the browser allowlist. Linux SSH authentication is unchanged. Disabling SSH may disconnect active sessions.</p>'+"+forms['save_ssh']+")\n"
+        else:
+            # Common source used by CI lacks the local management settings.
             network+="    out+='<section id=\"network\"><h2>Management network</h2><p>'+esc(st['bind'])+'</p></section>'\n"
         return DASH.replace('__NETWORK__',network.rstrip('\n'))
     s=change_func(s,'dashboard',dash)
@@ -310,16 +324,14 @@ def patch_web(s):
             self.end_headers(); self.wfile.write(payload); return
 ''')
     s=change_func(s,'do_GET',get,'Handler')
-    def field(t):
-        # Avoid browser filling the administrator password into SNMP fields.
-        return once(t,'    return ','''    autocomplete=' autocomplete="off"' if k=='user' else (' autocomplete="new-password"' if k in ('authpass','privpass','community','new','repeat') else ' autocomplete="current-password"' if k in ('password','current') else ' autocomplete="username"' if k=='username' else '')
-    return ''').replace("+'></label>'"," +autocomplete+'></label>'")
-    # Explicit anchor; fail closed if local field markup differs.
+    # Explicit anchor; avoid browser filling administrator credentials into SNMP fields.
     def field_safe(t):
         t=once(t,'    return ','''    autocomplete=' autocomplete="off"' if k=='user' else (' autocomplete="new-password"' if k in ('authpass','privpass','community','new','repeat') else ' autocomplete="current-password"' if k in ('password','current') else ' autocomplete="username"' if k=='username' else '')
     return ''')
         return once(t,"+'></label>'","+autocomplete+'></label>'")
     s=change_func(s,'field',field_safe)
+    # Update the old HTTPS assertion for the approved new landing-page title.
+    s=s.replace("self.assertIn('Cluster overview',body)","self.assertIn('Dashboard',body)")
     return s
 
 def unit_checks(core,web):
