@@ -110,6 +110,7 @@ jobs:
           bash -n pveups-local-update-v0.5.1.sh
           bash -n pveups-local-update-v0.5.2.sh
           bash -n pveups-local-update-v0.5.3.sh
+          bash -n pveups-local-update-v0.5.4.sh
           python3 - <<'PY'
           from pathlib import Path
           import subprocess
@@ -468,4 +469,11 @@ jobs:
                   path=Path(td)/name;path.write_text(source)
                   subprocess.run(['python3','-I',str(path),'self-test'],check=True)
           runpy.run_path('tools/test-telemetry-browser.py')['verify'](w15,d,redesign=True)
+          delivery=load('0.5.4')
+          c16,w16=delivery['prepare'](c15,w15)
+          with tempfile.TemporaryDirectory() as td:
+              for name,source in [('pveups.py',c16),('pveups-web.py',w16)]:
+                  path=Path(td)/name;path.write_text(source)
+                  subprocess.run(['python3','-I',str(path),'self-test'],check=True)
+          runpy.run_path('tools/test-telemetry-browser.py')['verify'](w16,d,redesign=True,delivery=True)
           PY

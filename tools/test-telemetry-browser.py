@@ -9,7 +9,7 @@ import threading
 import time
 from playwright.sync_api import sync_playwright, expect
 
-def verify(source, status, low_battery=False, redesign=False):
+def verify(source, status, low_battery=False, redesign=False, delivery=False):
     ns={'__name__':'telemetry_fixture'}
     exec(compile(source,'telemetry-fixture','exec'),ns)
     with tempfile.TemporaryDirectory() as td:
@@ -18,12 +18,16 @@ def verify(source, status, low_battery=False, redesign=False):
         ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.load_cert_chain(cert,key)
         config={'bind':'127.0.0.1','interface':'lo','clients':'127.0.0.1/32','ssh_enabled':True}
         status=dict(status,settings=config,monitor=True,mode='ups')
+        if delivery: status=dict(status,nodes=[{'ip':'192.0.2.20','name':'Fixture PVE','pinned':True,'local':True}],firewall=True)
         address=status['ups'][0]['ip']
         mode={'age':2,'failure':False,'running':True,'missing':False}
         calls=[]
         def rpc(action,fields=None):
             calls.append(action)
             if action=='status': return status
+            if delivery and action=='testing_run':
+                assert fields=={'scenario':'shutdown_delivery','ip':'192.0.2.20','confirm':'yes'},fields
+                return 'SYNTHETIC FIXTURE — shutdown_delivery — PASS\nReceiver acknowledgment: PVEUPS_ACK_DRY_RUN'
             assert action=='telemetry',action
             if mode['failure']: raise ValueError('Synthetic broker failure')
             return {'ups':status['ups'],'monitor':mode['running'],'mode':'ups','poll':5,'telemetry':{'at':time.time()-mode['age'],'readings':{address:None if mode['missing'] else {'battery_status':2,'seconds':0,'runtime':55,'charge':100,'source':3}},'metrics':{address:{'input_voltage':119,'output_voltage':119,'load':11}}}}
@@ -92,6 +96,21 @@ def verify(source, status, low_battery=False, redesign=False):
                         expect(panel.get_by_role('button',name='Copy command')).to_be_visible()
                         page.locator('#theme-toggle').click()
                         page.set_viewport_size({'width':1440,'height':900})
+                    if delivery:
+                        section=page.locator('#shutdown-delivery-test')
+                        expect(section).to_be_visible()
+                        expect(section.get_by_role('button',name='Test shutdown delivery')).to_be_enabled()
+                        expect(section.locator('select[name=ip]')).to_have_value('192.0.2.20')
+                        form=section.locator('form')
+                        csrf=form.locator('input[name=csrf]').input_value()
+                        rejected=page.request.post(origin+'/action',form={'action':'testing_run','scenario':'shutdown_delivery','ip':'192.0.2.20','confirm':'yes','csrf':'bad'},headers={'Origin':origin})
+                        assert rejected.status==403,rejected.status
+                        assert 'testing_run' not in calls
+                        section.locator('input[name=confirm]').check()
+                        section.get_by_role('button',name='Test shutdown delivery').click()
+                        expect(page.locator('#testing')).to_be_visible()
+                        expect(page.locator('[data-result-route=testing]')).to_contain_text('PVEUPS_ACK_DRY_RUN')
+                        assert calls.count('testing_run')==1
                     page.locator('nav a[data-nav=dashboard]').click()
                     expect(card).to_contain_text('100%')
                     mode['age']=36
@@ -112,7 +131,7 @@ def verify(source, status, low_battery=False, redesign=False):
                     server.sessions.clear()
                     expect(page.locator('form[action="/login"]')).to_be_visible(timeout=12000)
                     assert not errors,errors
-                    assert set(calls)=={'status','telemetry'},calls
+                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry'}),calls
                     browser.close()
             finally: server.shutdown();worker.join(5)
     print('PASS: actual authenticated HTTPS + browser DOM, clock skew, genuine staleness, missing reading, broker failure/recovery, stopped monitoring, session expiry; no physical transport.')

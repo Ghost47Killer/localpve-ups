@@ -16,6 +16,12 @@ These are operator-reported observations, not complete production gates.
 
 See [active handoff](../ai/ACTIVE-HANDOFF.md) for details and next actions.
 
+## v0.5.4 candidate — standalone shutdown delivery
+
+Testing → Test shutdown delivery selects one pinned node and requires confirmation. Existing UPS-only monitoring may remain active. Firewall active and no live marker are mandatory. The monitor account performs the existing restricted `check` followed by exactly one `shutdown` request; PASS requires exit zero and exact `PVEUPS_ACK_DRY_RUN`. No retries or negative security probes in this shortcut, no changes to incident state, receiver, credentials, or cluster settings. Full low-battery simulation remains separate. History records PASS/FAIL. v0.5.3 full CI passed (run 49153426070).
+
+Operator physical evidence on 2026-12-13: controller `web-test-node` returned safe check, dry-run ACK, and six rejected unauthorized requests. Independent RFam01 journal at 14:31:13 confirmed `Shutdown request received; DRY RUN; poweroff not executed`, followed by six rejection entries. This establishes physical command receipt for the existing receiver, not yet for the new website button or full battery simulation. Full CI and live dashboard/browser acceptance remain required. Live shutdown disabled.
+
 ## Gate 1 — fresh isolated VM
 - [ ] Verify pinned installer and SHA-256 manifest; run complete embedded suites.
 - [ ] Install from normal Debian administrator, no root login; verify package progress and no UPS questions in terminal.
