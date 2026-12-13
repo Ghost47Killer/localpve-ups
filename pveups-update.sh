@@ -81,14 +81,24 @@ echo '===== CHECKING VERIFIED RELEASE ====='
 python3 - "$WORK/channel.json" >"$WORK/release" <<'PY'
 import json,re,sys
 d=json.load(open(sys.argv[1]))
-if set(d)!={'version','commit','run_id'}: sys.exit('Invalid release channel fields.')
+if set(d)!={'version','commit','run_id','migrations'}: sys.exit('Invalid release channel fields.')
 if not isinstance(d['version'],str) or not re.fullmatch(r'0\.\d+\.\d+',d['version']): sys.exit('Invalid version.')
 if not isinstance(d['commit'],str) or not re.fullmatch(r'[0-9a-f]{40}',d['commit']): sys.exit('Invalid commit.')
 if type(d['run_id']) is not int or d['run_id']<=0: sys.exit('Invalid run ID.')
+m=d['migrations']
+if not isinstance(m,list) or not 1<=len(m)<=100 or any(not isinstance(v,str) or not re.fullmatch(r'0\.\d+\.\d+',v) for v in m): sys.exit('Invalid migration list.')
+if m!=sorted(set(m),key=lambda v:tuple(map(int,v.split('.')))) or m[-1]!=d['version']: sys.exit('Invalid migration order or target.')
 print(d['version']);print(d['commit']);print(d['run_id'])
+print(*m,sep='\n')
 PY
 mapfile -t release < "$WORK/release"
-target=$(index_of "${release[0]}") || die 'New release requires a reviewed newer updater.'
+# The published list must preserve all known migration anchors. Later approved
+# versions can extend it, but may not reorder or remove the trusted prefix.
+for i in "${!versions[@]}"; do
+    [[ "${release[$((i+3))]:-}" == "${versions[$i]}" ]] || die 'Release channel changed the known migration history.'
+done
+versions=("${release[@]:3}")
+target=$(index_of "${release[0]}") || die 'Unknown channel target.'
 commit="${release[1]}"; run="${release[2]}"
 "${CURL[@]}" "https://api.github.com/repos/$REPO/actions/runs/$run" -o "$WORK/ci.json"
 python3 - "$WORK/ci.json" "$commit" <<'PY'
