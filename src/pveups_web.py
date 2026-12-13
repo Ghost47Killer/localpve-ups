@@ -350,6 +350,8 @@ ProtectHome=yes
 """
 WEB_UNIT="""[Unit]
 Description=PVEUPS HTTPS lab management
+StartLimitIntervalSec=60
+StartLimitBurst=5
 BindsTo=pveups-firewall.service
 Requires=pveups-web-broker.socket
 After=network-online.target pveups-firewall.service pveups-web-broker.socket
@@ -415,7 +417,7 @@ def install(source):
     s=select_management()
     print('\n===== PREPARING HTTPS MANAGEMENT =====')
     cmd(['useradd','--system','--user-group','--no-create-home','--home-dir','/nonexistent','--shell','/usr/sbin/nologin',WEB])
-    WCFG.mkdir(mode=0o750); gid=grp.getgrnam(WEB).gr_gid; os.chown(WCFG,0,gid)
+    c.mkdir_mode(WCFG,0o750); gid=grp.getgrnam(WEB).gr_gid; os.chown(WCFG,0,gid)
     c.put(WCFG/'settings.json',json.dumps(s)+'\n',0o640,gid)
     with tempfile.TemporaryDirectory() as tmp:
         key=Path(tmp)/'key.pem'; cert=Path(tmp)/'cert.pem'
@@ -793,5 +795,8 @@ if __name__=='__main__':
         elif mode=='self-test': selftest()
         else: fail('Unknown command.')
     except (ValueError,RuntimeError,KeyError,IndexError,OSError,sp.SubprocessError) as e:
-        print('PVEUPS web: '+(str(e) if type(e) is ValueError else 'Operation failed; inspect VM service status.'),file=sys.stderr)
+        if 'mode' in locals() and mode=='serve' and isinstance(e,OSError):
+            print('PVEUPS web startup: '+type(e).__name__+'; errno='+str(e.errno)+'; '+str(e.strerror or 'TLS or socket initialization failed'),file=sys.stderr)
+        else:
+            print('PVEUPS web: '+(str(e) if type(e) is ValueError else 'Operation failed; inspect VM service status.'),file=sys.stderr)
         sys.exit(1)
