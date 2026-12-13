@@ -95,6 +95,7 @@ jobs:
         run: |
           bash -n pveups-local-update-v0.4.0.sh
           bash -n pveups-local-update-v0.4.1.sh
+          bash -n pveups-local-update-v0.4.2.sh
           python3 - <<'PY'
           from pathlib import Path
           import subprocess
@@ -158,4 +159,84 @@ jobs:
               app=d/'pveups-web.py'; app.write_text(w2)
               subprocess.run(['python3','-I',str(app),'self-test'],check=True)
           print('v0.4.1 settings tile rendering and inherited web regression tests passed.')
+          # Apply audit migration from BOTH supported UI versions.
+          audit=load('0.4.2')
+          c3,w3=audit['prepare'](c2,w2)
+          direct_core,direct_web=audit['prepare'](c,w)
+          assert direct_core==c3 and direct_web==w3
+          ns={'__name__':'audit_test'}
+          exec(compile(w3,'audit-ui','exec'),ns)
+          d={'ups':[{'ip':'192.0.2.2','name':'Example','version':'3','auth':'MD5','privacy':'DES'}],'nodes':[],'monitor':True,'mode':'ups','firewall':True,'external_host':False,'policy':{'poll':5,'charge':30,'runtime':10,'confirm':3,'loss_timeout':0},'settings':{'bind':'192.0.2.1','interface':'eth0','clients':'192.0.2.0/24','ssh_enabled':True}}
+          page=ns['dashboard']('TOKEN',d,'LOG FALLBACK',page='events')
+          assert '<div data-page="events" id="events"><div data-result-route="events">' in page
+          assert 'id="event-log"' in page
+          from unittest.mock import Mock,patch
+          from io import BytesIO
+          import urllib.parse
+          def request(action,csrf='TOKEN',origin='https://192.0.2.1:8443'):
+              h=Mock()
+              body=urllib.parse.urlencode({'action':action,'csrf':csrf}).encode()
+              h.path='/logs';h.valid_host.return_value=True
+              class Headers(dict):
+                  def get_all(self,k,default):return [self[k]] if k in self else default
+              h.headers=Headers({'Content-Length':str(len(body)),'Origin':origin,'Content-Type':'application/x-www-form-urlencoded'})
+              h.rfile=BytesIO(body);h.server.config={'bind':'192.0.2.1'};h.server.sessions.get.return_value='TOKEN'
+              with patch.dict(ns,{'ui_rpc':Mock(return_value='LOG')}):
+                  ns['Handler'].do_POST(h)
+                  return h,ns['ui_rpc']
+          h,rpc=request('logs');h.send.assert_called_once_with('LOG',plain=True);rpc.assert_called_once_with('logs',{})
+          for action,csrf,origin in [('start','TOKEN','https://192.0.2.1:8443'),('logs','bad','https://192.0.2.1:8443'),('logs','TOKEN','https://invalid.example')]:
+              h,rpc=request(action,csrf,origin);rpc.assert_not_called()
+              assert h.send.call_args.args[1] in (400,403)
+          with tempfile.TemporaryDirectory() as td:
+              dpath=Path(td)
+              for name in ('UI_LAYOUT_JS','UI_LOG_JS','LOCAL_DASHBOARD_JS'):
+                  js=dpath/(name+'.js');js.write_text(ns[name]);subprocess.run(['node','--check',str(js)],check=True)
+              app=dpath/'pveups-web.py';app.write_text(w3)
+              subprocess.run(['python3','-I',str(app),'self-test'],check=True)
+              # Real headless browser, with mocked data and no live UPS access.
+              import shutil
+              browser=shutil.which('google-chrome') or shutil.which('chromium') or shutil.which('chromium-browser')
+              assert browser,'Chromium is required for the browser audit'
+              stub="""<script>window.fetch=async (url)=>({ok:true,status:200,text:async()=> '2026 INFO utility\\n2026 WARNING battery',json:async()=>({ups:[],monitor:false,poll:5,telemetry:{}})});</script>"""
+              scripts={'/appearance.js':ns['UI_THEME_JS'],'/layout.js':ns['UI_LAYOUT_JS'],'/events.js':ns['UI_LOG_JS'],'/pveups-local.js':ns['LOCAL_DASHBOARD_JS']}
+              page=page.replace('</head>',stub+'</head>')
+              for url,code in scripts.items():
+                  # Defer execution until the DOM is ready, just as external defer does.
+                  import re
+                  page=re.sub(r'<script src="'+re.escape(url)+r'"(?: defer)?></script>',lambda _: '<script>document.addEventListener("DOMContentLoaded",()=>{'+code+'});</script>',page)
+              check="""<script>
+              document.addEventListener('DOMContentLoaded',async()=>{
+                const check=(v,msg)=>{if(!v)throw Error(msg)};
+                const go=async target=>{location.hash=target;await new Promise(r=>setTimeout(r,20));};
+                try{
+                  await go('events');
+                  check(!document.getElementById('events').hidden,'events visible');
+                  check(document.querySelector('[data-result-route]').closest('[data-page]').id==='events','server result placement');
+                  document.querySelector('#events input[name=action][value=logs]').form.requestSubmit();
+                  await new Promise(r=>setTimeout(r,30));
+                  check(document.getElementById('event-log').textContent.includes('WARNING battery'),'logs populated');
+                  let search=document.getElementById('event-search');search.value='utility';search.dispatchEvent(new Event('input'));
+                  check(!document.getElementById('event-log').textContent.includes('WARNING'),'search filter');
+                  await go('settings');
+                  check(document.getElementById('events').hidden,'events hidden');
+                  check(!document.getElementById('settings').hidden,'settings visible');
+                  check([...document.querySelectorAll('[data-settings-tile]')].every(x=>!x.hidden),'all four tiles');
+                  await go('dashboard');check(document.getElementById('events').hidden,'logs stay in events');
+                  await go('ups');
+                  document.querySelector('[data-dialog="edit-192.0.2.2"]').click();
+                  const modal=document.getElementById('ui-dialog');check(modal.open,'edit dialog open');
+                  modal.querySelector('input[type=password]').value='dummy secret';
+                  document.getElementById('ui-dialog-close').click();await new Promise(r=>setTimeout(r,20));
+                  check(document.querySelector('#edit-192.0.2.2 input[type=password]').value==='','password cleared');
+                  const theme=document.getElementById('theme-toggle'),before=document.documentElement.dataset.theme;theme.click();check(document.documentElement.dataset.theme!==before,'theme toggles');
+                  document.body.setAttribute('data-audit','PASS');
+                }catch(e){document.body.setAttribute('data-audit','FAIL '+e.message);}
+              });
+              </script>"""
+              page=page.replace('</body>',check+'</body>')
+              test=dpath/'browser.html';test.write_text(page)
+              dom=subprocess.check_output([browser,'--headless','--no-sandbox','--disable-gpu','--disable-dev-shm-usage','--allow-file-access-from-files','--virtual-time-budget=4000','--dump-dom',test.as_uri()],text=True,stderr=subprocess.DEVNULL,timeout=45)
+              assert 'data-audit="PASS"' in dom,dom[dom.find('<body'):dom.find('<body')+300]
+          print('v0.4.2 browser audit, log endpoint security, dual upgrade paths and regressions passed.')
           PY
