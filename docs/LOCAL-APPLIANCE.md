@@ -59,3 +59,7 @@ Requires local 0.4.6. Stop monitoring/protection before revoking a node. From it
 ## v0.4.8 — separate web enrollment actions
 
 Requires local 0.4.7. Protection → Nodes → Manage offers separate Install / connecting script and Rollback / disconnect buttons. Rollback opens its own dialog with copy and download options, requires an existing controller enrollment key and stopped monitoring, and never runs the removal on the remote host. Execute the generated script in the intended Proxmox root console and confirm removal before deleting the node record. An earlier saved rollback script remains usable offline, so stopping protection before execution is still the operator's responsibility. The existing host receiver cannot self-uninstall or execute arbitrary privileged commands. Controller application-version rollback is not exposed through these node actions. Physical rollback remains to be tested.
+
+## v0.4.9 — copy entire script
+
+Requires local 0.4.8. Both connecting and rollback dialogs display full-copy controls above their scrollable previews. Clipboard text includes the complete unformatted shell block and final newline, regardless of scrolling or syntax coloring. If the browser blocks Clipboard API, the application tries legacy plain-text clipboard copying, then selects the entire preview for Ctrl+C; download remains available. No enrollment or host security policy changes.
