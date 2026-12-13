@@ -1,3 +1,7 @@
+## v0.5.3 candidate — Testing Center redesign
+
+Approved layout implemented as responsive theme-aware policy cards, a compact virtual simulation, real SSH dry-run controls, locked physical shutdown, optional existing Proxmox journal verification and history. Current top navigation retained. No echo operation or receiver modification. Custom inputs activate only for Custom readings; real SSH action is disabled until monitoring is stopped and required nodes are pinned; server confirmation, CSRF and transport restrictions remain unchanged. Stop action returns to Testing. The v0.5.2 regression run 49152056891 passed. v0.5.3 requires v0.5.2, and requires full CI and physical acceptance before stable designation.
+
 ## v0.5.2 candidate — low-battery physical acceptance panel
 
 Testing → Low-battery shutdown simulation displays saved policy thresholds, a virtual critical battery test, the existing confirmed real SSH dry run, and a read-only Proxmox journal-follow command. The existing receiver logs `Shutdown request received; DRY RUN; poweroff not executed` before acknowledging. No receiver update, new SSH command, sudo change or reenrollment is required. The real report now includes the synthetic values and actual decision-engine reason. Stop monitoring first; restart UPS-only after testing. Live shutdown remains locked. v0.5.1's complete CI passed (run 49151028408); physical telemetry acceptance is still required. v0.5.2 requires v0.5.1 and remains a candidate until validated.

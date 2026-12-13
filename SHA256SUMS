@@ -1,6 +1,7 @@
+9149076e7f198279f813e18ed5a4c7105c0035283a2290659f3ceb4f53e31e06  pveups-local-update-v0.5.3.sh
 d538153cd0dddf44441f16900610dbc31ce34325a3a90cf2d2e0315d618c1925  pveups-local-update-v0.5.2.sh
 63153f53c394aba3dabd0ec43e3d502fd4f2929a8464354534c416aad8f7f6bf  pveups-local-update-v0.5.1.sh
-36e81f5da9a3686de589b9c7a8ea7ef3e16e3c911f8572c24ec9114bf72dbf63  tools/test-telemetry-browser.py
+142edd5e73af803921b1deb90ab89fef11f81daa785c64ca3f7feaf1a8b58fe7  tools/test-telemetry-browser.py
 cc4b27140c8c573a88d3cef42259291b63b63686b7f39b598040984e56b0f755  pveups-local-update-v0.5.0.sh
 d43b7ae86cf160c7475f157f80c017e101bdf957b3f177559630fc54b0b8c422  pveups-local-update-v0.4.10.sh
 5662901ad9e046fcf11aa437a22f50c0ba0fceed0d79628a211b62f927393257  pveups-local-update-v0.4.9.sh

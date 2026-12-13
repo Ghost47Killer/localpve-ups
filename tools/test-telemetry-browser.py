@@ -9,7 +9,7 @@ import threading
 import time
 from playwright.sync_api import sync_playwright, expect
 
-def verify(source, status, low_battery=False):
+def verify(source, status, low_battery=False, redesign=False):
     ns={'__name__':'telemetry_fixture'}
     exec(compile(source,'telemetry-fixture','exec'),ns)
     with tempfile.TemporaryDirectory() as td:
@@ -64,6 +64,34 @@ def verify(source, status, low_battery=False):
                         expect(section).to_contain_text('journalctl -t pveups -f -n 0')
                         expect(section.get_by_role('button',name='Run real SSH dry run')).to_be_visible()
                         expect(section.get_by_role('button',name='Simulate critical battery')).to_be_visible()
+                    if redesign:
+                        panel=page.locator('#testing')
+                        expect(panel).to_be_visible()
+                        expect(panel.locator('.test-policy')).to_contain_text('30%')
+                        expect(panel.locator('.test-policy')).to_contain_text('10 min')
+                        expect(panel.locator('#low-battery-test').get_by_role('button',name='Run real SSH dry run')).to_be_disabled()
+                        expect(panel.get_by_role('button',name='Stop monitoring')).to_be_visible()
+                        expect(panel.get_by_role('button',name='Run simulation')).to_be_visible()
+                        expect(panel.get_by_role('button',name='Run all safe tests')).to_be_visible()
+                        expect(panel.get_by_role('button',name='View test history')).to_be_visible()
+                        charge=panel.locator('input[name=charge]')
+                        scenario=panel.locator('select[name=scenario]')
+                        expect(charge).to_be_disabled()
+                        scenario.select_option('custom')
+                        expect(charge).to_be_enabled()
+                        charge.fill('12')
+                        assert panel.locator('#test-virtual-form').evaluate('(f)=>new FormData(f).get("charge")')=='12'
+                        assert panel.get_by_role('button',name='Run simulation').evaluate('(b)=>b.form.id')=='test-virtual-form'
+                        page.set_viewport_size({'width':1440,'height':900})
+                        assert len(panel.locator('.test-layout').evaluate('(el)=>getComputedStyle(el).gridTemplateColumns.split(" ")'))==2
+                        page.set_viewport_size({'width':390,'height':844})
+                        assert len(panel.locator('.test-layout').evaluate('(el)=>getComputedStyle(el).gridTemplateColumns.split(" ")'))==1
+                        assert panel.evaluate('(el)=>el.scrollWidth<=el.clientWidth+1')
+                        page.locator('#theme-toggle').click()
+                        assert page.locator('html').get_attribute('data-theme')=='light'
+                        expect(panel.get_by_role('button',name='Copy command')).to_be_visible()
+                        page.locator('#theme-toggle').click()
+                        page.set_viewport_size({'width':1440,'height':900})
                     page.locator('nav a[data-nav=dashboard]').click()
                     expect(card).to_contain_text('100%')
                     mode['age']=36
