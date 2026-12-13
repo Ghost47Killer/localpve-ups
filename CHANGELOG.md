@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.5.0 (local appliance lab)
+
+Testing Center with 13 virtual presets and custom readings, shared incident decision engine, guarded real SSH dry run, and separate bounded history. CI passed; operator installed successfully and verified direct UPS polling and fresh telemetry. Dashboard display regression remains open; see [active handoff](ai/ACTIVE-HANDOFF.md). Physical Testing Center acceptance pending. No live poweroff.
+
+## 0.4.10 (local appliance lab)
+
+Session-aware login redirects; expired form actions are not replayed; protected APIs retain unauthorized responses. Corrected the public theme-asset test assertion and then replaced strict local HTTPS self-test source anchors with AST-based replacement. Corrected CI passed and physical migration succeeded.
+
+## 0.4.4–0.4.9 (local appliance lab)
+
+Adaptive minimal Proxmox enrollment, automatic missing sudo dependency, restricted SSH verification upon trusted host-key pinning, Debian 13 AcceptEnv compatibility, separate guarded rollback action, and complete-script copy/download. Physical enrollment and eight restricted SSH checks passed on one hosting node. Physical web-generated rollback of a fully enrolled node remains pending.
+
+## 0.4.0–0.4.3 (local appliance lab)
+
+Dashboard layout and themes, settings tiles, scoped feedback, logs/password UI and optional UPS inventory fields.
+
+## 0.3.3–0.3.5 (local appliance migrations)
+
+UPS-only monitoring and telemetry, legacy SNMP compatibility, and dedicated browser probe migration. See [local appliance guide](docs/LOCAL-APPLIANCE.md) for exact supported upgrade paths.
+
 ## 0.3.0 (web-first lab)
 
 Self-contained web-first installer, automatic dependencies including OpenSSL, no terminal UPS or node credential questions. Scoped HTTPS dashboard, generated initial password, isolated web and monitor accounts, socket-activated allowlisted root broker, UPS/node CRUD and diagnostics, host enrollment/pinning, policy, monitor controls, simulation, recent telemetry and logs, password management and root-only local backups. SNMP printable ASCII secrets use quoted config tokens. Core and web regression suites include loopback TLS/HTTP session checks. Live shutdown remains disabled; physical testing, independently audited security, signed browser updates, restore and certificate lifecycle remain pending. Fresh VM required.
