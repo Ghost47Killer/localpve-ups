@@ -101,6 +101,7 @@ jobs:
           bash -n pveups-local-update-v0.4.5.sh
           bash -n pveups-local-update-v0.4.6.sh
           bash -n pveups-local-update-v0.4.7.sh
+          bash -n pveups-local-update-v0.4.8.sh
           python3 - <<'PY'
           from pathlib import Path
           import subprocess
@@ -347,4 +348,28 @@ jobs:
               dom=subprocess.check_output([browser,'--headless','--no-sandbox','--disable-gpu','--disable-dev-shm-usage','--allow-file-access-from-files','--virtual-time-budget=4000','--dump-dom',path.as_uri()],text=True,stderr=subprocess.DEVNULL,timeout=45)
               assert 'data-rollback="PASS"' in dom,dom[dom.find('<body'):dom.find('<body')+300]
           print('v0.4.7 guarded removal and browser rollback payload checks passed.')
+          separate=load('0.4.8')
+          c9,w9=separate['prepare'](c8,w8)
+          with tempfile.TemporaryDirectory() as td:
+              dpath=Path(td)
+              for name,source in [('pveups.py',c9),('pveups-web.py',w9)]:
+                  path=dpath/name;path.write_text(source)
+                  subprocess.run(['python3','-I',str(path),'self-test'],check=True)
+              ns={'__name__':'separate_web'};exec(compile(w9,'separate-web','exec'),ns)
+              normal=ns['dashboard']('TOKEN',d,page='nodes')
+              assert 'Install / connecting script' in normal and 'Rollback / disconnect' in normal
+              page=ns['dashboard']('TOKEN',d,result={'ip':'192.0.2.5','script':command,'rollback_only':True},page='nodes')
+              assert 'Download rollback .sh' in page
+              assert 'data-copy-rollback' in page and 'data-copy-enrollment' not in page
+              scripts={'/appearance.js':ns['UI_THEME_JS'],'/layout.js':ns['UI_LAYOUT_JS'],'/events.js':ns['UI_LOG_JS'],'/pveups-local.js':ns['LOCAL_DASHBOARD_JS']}
+              page=page.replace('</head>',stub+'</head>')
+              for url,code in scripts.items():
+                  page=re.sub(r'<script src="'+re.escape(url)+r'"(?: defer)?></script>',lambda _: '<script>'+code+'</script>' if url=='/appearance.js' else '<script>document.addEventListener("DOMContentLoaded",()=>{'+code+'});</script>',page)
+              expected="bash -s -- --remove <<'PVEUPS_HOST_SCRIPT'\n"+command+"PVEUPS_HOST_SCRIPT"
+              check="<script>document.addEventListener('DOMContentLoaded',()=>{try{const c=document.getElementById('rollback-command'),m=document.getElementById('ui-dialog');if(!m.open||!m.contains(c)||c.hidden||c.textContent!=="+__import__('json').dumps(expected)+"||!m.querySelector('[data-copy-rollback]'))throw Error('wrong rollback dialog');document.body.dataset.separate='PASS'}catch(e){document.body.dataset.separate='FAIL '+e.message}});</script>"
+              page=page.replace('</body>',check+'</body>')
+              path=dpath/'separate.html';path.write_text(page)
+              dom=subprocess.check_output([browser,'--headless','--no-sandbox','--disable-gpu','--disable-dev-shm-usage','--allow-file-access-from-files','--virtual-time-budget=4000','--dump-dom',path.as_uri()],text=True,stderr=subprocess.DEVNULL,timeout=45)
+              assert 'data-separate="PASS"' in dom,dom[dom.find('<body'):dom.find('<body')+300]
+          print('v0.4.8 separate web actions and rollback-only dialog passed.')
           PY
