@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.0 (web-first lab)
+
+Self-contained web-first installer, automatic dependencies including OpenSSL, no terminal UPS or node credential questions. Scoped HTTPS dashboard, generated initial password, isolated web and monitor accounts, socket-activated allowlisted root broker, UPS/node CRUD and diagnostics, host enrollment/pinning, policy, monitor controls, simulation, recent telemetry and logs, password management and root-only local backups. SNMP printable ASCII secrets use quoted config tokens. Core and web regression suites include loopback TLS/HTTP session checks. Live shutdown remains disabled; physical testing, independently audited security, signed browser updates, restore and certificate lifecycle remain pending. Fresh VM required.
+
 ## 0.2.3 (lab, development)
 
 Automatic dependency installation with package names and purposes displayed, including Python bootstrap; no confirmation prompt. Normal sudo administrator entry point and guided install workflow; admin-owned private enrollment output; host root or sudo administrator support; repeat matching host enrollment; explicit forwarding sysctls and required firewall service; live dispatch removed from monitor and legacy markers cannot arm it. 26 embedded tests provided; CI and physical validation status must be checked separately. No new host packages, SSH configuration or API access.
