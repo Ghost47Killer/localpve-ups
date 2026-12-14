@@ -2,6 +2,8 @@
 
 ## Fresh installation — copy and paste
 
+This block installs the earlier verified v1.0.1 baseline. It does not include the newest numbered-cluster/operator-control changes. After installation, use the verified development updater below to synchronize with current passing main **before enrolling live hosts**. Do not enable protection until the complete candidate is reviewed.
+
 Use a fresh **dedicated Debian 13 VM** with a normal sudo administrator, console access and temporary connectivity to Debian repositories and GitHub. Take a VM snapshot first. Keep a console open through commissioning. This build can initiate real graceful shutdown. The physical acceptance checklist is still open; this is not the approved production channel.
 
 Paste the whole block in Bash. It requires a successful main-branch push run for the specified commit, checks the installer against a pinned SHA-256 digest, and runs it. The installer verifies its own pinned application files before privilege elevation for deployment.
@@ -50,7 +52,25 @@ Select the interface bearing the VM management IPv4. Enter the **browser and SSH
 
 Open the printed HTTPS URL on port 8443 and compare the certificate SHA-256 fingerprint against the trusted console **before** entering credentials. Fresh installations use username `admin` and a unique randomly generated password printed on the VM console. Save it securely. Change it in Settings if desired. Updates retain existing credentials. If an earlier development build still requires a first-login password change, complete it or use the reset command below. SSH is enabled on TCP 22 for the management allowlist. Settings → Network → SSH settings controls firewall access without altering Linux authentication. Management address changes require console maintenance.
 
-Follow [monitoring setup](UPS-ONLY.md) and [acceptance](VALIDATION.md). Use the [migration guide](LOCAL-APPLIANCE.md) for an existing appliance.
+### Synchronize the current candidate
+
+From the normal controller administrator account, with console access and protection off:
+
+```bash
+clear
+bash ~/pveups-update.sh --development --check
+bash ~/pveups-update.sh --development
+```
+
+The updater refuses pending/failed exact-main CI. Check the resulting revision and services; never bypass the gate. Follow [monitoring setup](UPS-ONLY.md), [cluster configuration](CLUSTER-SHUTDOWN.md) and [acceptance](VALIDATION.md). Use the [migration guide](LOCAL-APPLIANCE.md) for an existing appliance.
+
+### Dedicated physical controller
+
+Current source also supports a dedicated Debian 13 physical PC with explicit local confirmation. The older pinned copy-and-paste block above is VM-only. For physical installation, use a reviewed exact passing current-main source checkout transferred privately, verify its SHA256SUMS and run `bash pveups-install.sh install` as the normal sudo administrator. Never run the controller installer on Proxmox or inside an LXC. Keep the controller, UPS management interfaces and switches powered until shutdown completes.
+
+### Management access
+
+Settings → Network → Edit network lets the signed-in administrator add IPv4 or CIDR rows without re-entering a password. Removing or changing an existing row prompts twice before applying; the current browser must remain authorized. Keep console access and verify a second session. SSH settings still require the current password. The interface/bind address remains console-managed.
 
 ## Reset the web administrator password
 
