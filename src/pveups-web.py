@@ -1982,6 +1982,18 @@ body.workspace>header{position:fixed;inset:0 auto 0 0;width:224px;display:flex;f
 .workspace .grid{gap:14px}.workspace .summary-grid{gap:14px;margin-bottom:16px}
 .workspace .summary-grid .tile{margin:0;padding:16px 18px}
 .workspace .summary-grid .metric{font-size:30px;letter-spacing:-1px;margin-top:12px}
+.workspace .dashboard-health{display:flex;gap:20px;flex-wrap:wrap;margin:0 0 16px;color:var(--mut);font-size:12px}
+.workspace .dashboard-health strong{font-size:12px;margin:0;color:var(--fg)}
+.workspace .dashboard-health strong.good{color:var(--accent)}
+.workspace .dashboard-health strong.critical{color:var(--danger)}
+.workspace .dashboard-overview{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:16px;align-items:start}
+.workspace .dashboard-ups{min-width:0}
+.workspace .dashboard-overview #dashboard-nodes{margin:0 0 15px;min-width:0}
+.workspace .dashboard-overview .cluster-grid{grid-template-columns:minmax(0,1fr)}
+.workspace .brand strong{white-space:normal}
+@media(max-width:1220px){.workspace .dashboard-overview{grid-template-columns:1fr}}
+@media(max-width:1050px){.workspace .brand svg{width:30px;height:30px}.workspace .brand strong{font-size:15px}}
+
 .workspace h1{font-size:26px;letter-spacing:-.6px;font-weight:650}
 .workspace h2{font-size:17px;font-weight:650}
 .workspace h3{font-size:14px}
@@ -2366,6 +2378,7 @@ def ui_action_route(action, requested=""):
         "test_ups": ("ups", "testing"),
         "test_node": ("nodes", "testing"),
         "verify_cluster": ("clusters", "testing", "dashboard", "nodes"),
+        "manual_shutdown": ("testing", "dashboard", "nodes", "clusters"),
         "policy": ("policy", "settings"),
     }
     if action in allowed:
@@ -2502,7 +2515,7 @@ def dashboard_nodes(s):
             continue
         mode = s.get("clusters", {}).get(name, {})
         mode = mode.get("mode", "independent") if isinstance(mode, dict) else mode
-        out += '<div class="dashboard-group"><div class="panelhead"><div><h3>' + esc(name or "Standalone nodes") + '</h3><small>' + str(len(members)) + ' nodes · ' + esc(mode if name else "Individual shutdown") + '</small></div>'
+        out += '<div class="dashboard-group"><div class="panelhead"><div><h3>' + esc(name or "Standalone nodes") + '</h3><small>' + str(len(members)) + ' nodes · ' + esc(("Coordinated shutdown" if mode == "coordinated" else "Independent shutdown") if name else "Individual shutdown") + '</small></div>'
         if name:
             out += shutdown_button("cluster:" + name, "Shut down cluster", s.get("firewall", False))
         out += "</div>"
@@ -2573,18 +2586,20 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + str(len(s["nodes"]))
         + '</div></a><a class="tile summary-link" href="#clusters"><small>Clusters</small><div class="metric">'
         + str(len(s.get("clusters", {})))
-        + '</div></a><div class="tile"><small>Monitoring</small><div class="metric" id="monitor-mode">'
-        + esc("Active" if s["monitor"] else "Stopped")
-        + '</div></div><div class="tile"><small>Firewall</small><div id="dashboard-firewall" class="metric '
+        + '</div></a><a class="tile summary-link" href="#policy"><small>Protection</small><div class="metric" id="dashboard-protection-summary">'
+        + ("Enabled" if enabled else "Off")
+        + '</div></a></div><div class="dashboard-health"><span>Monitoring <strong id="monitor-mode">'
+        + ("Active" if s["monitor"] else "Stopped")
+        + '</strong></span><span>Firewall <strong id="dashboard-firewall" class="metric '
         + ("good" if s["firewall"] else "critical")
         + '">'
         + ("Active" if s["firewall"] else "Inactive")
-        + "</div></div></div>"
+        + "</strong></span></div>"
     )
     out += (
-        '<div class="grid ups-grid" id="local-live-telemetry" aria-live="polite"></div><p class="muted small" id="local-telemetry-note">Loading live readings…</p>'
+        '<div class="dashboard-overview"><div class="dashboard-ups"><div class="panelhead"><h2>UPS overview</h2><a href="#ups">View all</a></div><div class="grid ups-grid" id="local-live-telemetry" aria-live="polite"></div><p class="muted small" id="local-telemetry-note">Loading live readings…</p></div>'
     )
-    out += dashboard_nodes(s)
+    out += dashboard_nodes(s) + "</div>"
     out += (
         '<section><div class="panelhead"><h2>Shutdown protection</h2><span id="dashboard-protection" class="badge">'
         + ("Enabled" if enabled else "Off")
@@ -3114,6 +3129,7 @@ function render(d){
   set('dashboard-firewall',d.firewall?'Active':'Inactive');
   document.getElementById('dashboard-firewall').className='metric '+(d.firewall?'good':'critical');
   set('dashboard-protection',d.protection?(d.monitor&&d.firewall?'Enabled':'Unavailable'):'Off');
+  set('dashboard-protection-summary',d.protection?(d.monitor&&d.firewall?'Enabled':'Unavailable'):'Off');
  }
  set('online-count',online+' / '+d.ups.length);set('monitor-mode',d.monitor?'Active':'Stopped');
  note.textContent=d.monitor?'Poll interval '+d.poll+' s · Dashboard refresh 5 s · Last poll '+(fresh?timeText(t.at):Number.isFinite(age)?'stale / clock anomaly ('+age.toFixed(1)+' s)':'waiting for valid telemetry'):'Monitoring stopped. Start UPS monitoring to see live data.';
@@ -3136,7 +3152,7 @@ async function refresh(force=false){
   refreshPending=fetch('/pveups-local-telemetry',{signal:AbortSignal.timeout(10000),cache:'no-store',credentials:'same-origin'}).then(async response=>{if(response.status===401){window.location.replace('/login');throw Error('Session expired')}if(!response.ok)throw Error('HTTP '+response.status);return response.json()});
   render(await refreshPending);
   if(force&&refreshStatus)refreshStatus.textContent='Latest monitor readings loaded';
- }catch{if(force&&refreshStatus)refreshStatus.textContent='Refresh failed';if(last)render({...last,telemetry:{}});for(const id of ['dashboard-firewall','dashboard-protection','monitor-mode'])set(id,'Unknown');if(note)note.textContent='Live refresh unavailable; retrying. Readings hidden.';set('online-count','—');if(live)for(const card of live.querySelectorAll('.ups-card')){card.className='tile ups-card muted';const state=card.querySelector('.state');if(state)state.textContent='Refresh unavailable — stale';}for(const cell of document.querySelectorAll('[data-reading="state"]')){cell.textContent='Refresh unavailable — stale';cell.className='state muted';}for(const cell of document.querySelectorAll('[id^="detail-"][id$="-state"]'))cell.textContent='Refresh unavailable — stale';}
+ }catch{if(force&&refreshStatus)refreshStatus.textContent='Refresh failed';if(last)render({...last,telemetry:{}});for(const id of ['dashboard-firewall','dashboard-protection','dashboard-protection-summary','monitor-mode'])set(id,'Unknown');if(note)note.textContent='Live refresh unavailable; retrying. Readings hidden.';set('online-count','—');if(live)for(const card of live.querySelectorAll('.ups-card')){card.className='tile ups-card muted';const state=card.querySelector('.state');if(state)state.textContent='Refresh unavailable — stale';}for(const cell of document.querySelectorAll('[data-reading="state"]')){cell.textContent='Refresh unavailable — stale';cell.className='state muted';}for(const cell of document.querySelectorAll('[id^="detail-"][id$="-state"]'))cell.textContent='Refresh unavailable — stale';}
  finally{refreshPending=null;if(refreshButton)refreshButton.disabled=false;if(live)refreshTimer=setTimeout(refresh,5000);}
 }
 document.addEventListener('click',e=>{
