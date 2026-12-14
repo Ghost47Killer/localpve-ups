@@ -31,7 +31,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                 status['nodes']=[]
                 return 'SYNTHETIC — node removed'
             if production and action=='manual_shutdown':
-                assert fields in (dict(ip='192.0.2.20',revision='revision',review='yes',confirm='yes',current='test password 12345'),dict(ip='cluster:fixture',revision='revision',review='yes',confirm='yes',current='test password 12345'))
+                assert fields in (dict(ip='192.0.2.20',revision='revision',review='yes',confirm='yes'),dict(ip='cluster:fixture',revision='revision',review='yes',confirm='yes'))
                 return 'SYNTHETIC — ACCEPTED'
             if production and action=='logs':
                 assert fields['category'] in ('monitor','shutdown','web','firewall','all')
@@ -207,7 +207,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         panel.locator('#shutdown-open').click()
                         confirm.get_by_role('button',name='Continue').click()
                         expect(confirm.get_by_role('button',name='Confirm shutdown')).to_be_visible()
-                        confirm.locator('[name=current]').fill('test password 12345')
+                        expect(confirm.locator('[name=current]')).to_have_count(0)
                         confirm.get_by_role('button',name='Confirm shutdown').click()
                         expect(page.locator('[data-result-route=testing]')).to_contain_text('SYNTHETIC')
                         assert calls.count('manual_shutdown')==1
@@ -235,7 +235,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         panel.locator('#shutdown-open').click()
                         confirm.get_by_role('button',name='Continue').click()
                         expect(confirm.get_by_role('button',name='Confirm shutdown')).to_be_visible()
-                        confirm.locator('[name=current]').fill('test password 12345')
+                        expect(confirm.locator('[name=current]')).to_have_count(0)
                         confirm.get_by_role('button',name='Confirm shutdown').click()
                         expect(page.locator('[data-result-route=testing]')).to_contain_text('SYNTHETIC')
                         assert calls.count('manual_shutdown')==2
