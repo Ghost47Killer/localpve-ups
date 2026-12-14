@@ -1312,8 +1312,8 @@ def install(source):
         )
         c.put(WCFG / "tls.key", key.read_text(), 0o640, gid)
         c.put(WCFG / "tls.crt", cert.read_text(), 0o640, gid)
-    password = INITIAL_PASSWORD
-    set_password(password, initial=True)
+    password = secrets.token_urlsafe(24)
+    set_password(password)
     c.put(LIB / "pveups-web.py", Path(source).read_text(), 0o755)
     for name, content in [
         ("pveups-web.service", WEB_UNIT),
@@ -1342,7 +1342,7 @@ def install(source):
         + cmd(["openssl", "x509", "-in", str(WCFG / "tls.crt"), "-noout", "-fingerprint", "-sha256"])
     )
     print("Verify the certificate fingerprint before entering credentials. Self-signed certificate.")
-    print("Change the initial password immediately at first login. Restrict access during setup.")
+    print("Save the generated password securely. Change it in Settings if desired.")
     print("Monitoring begins with the first UPS. Protection is off.")
 
 

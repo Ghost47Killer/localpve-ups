@@ -6,7 +6,7 @@
 
 - Separate enrollment public key and fingerprint into numbered, blank-line-delimited copy sections and match web form labels; omit fingerprint metadata.
 
-- Fresh installations use admin/password with a mandatory server-enforced password change, restricted setup session and credential-bound session invalidation. Preserve existing passwords and random console recovery.
+- Retain unique randomly generated initial and recovery passwords; document console reset. Preserve existing passwords and credential-bound session invalidation, including the mandatory-change guard for earlier development installations.
 
 - Default the generated host enrollment confirmation to Yes; retain explicit confirmation for actual shutdown and protection activation.
 
