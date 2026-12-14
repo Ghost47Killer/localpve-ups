@@ -31,8 +31,11 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                 status['nodes']=[]
                 return 'SYNTHETIC — node removed'
             if production and action=='manual_shutdown':
-                assert fields==dict(ip='192.0.2.20',revision='revision',current='test password 12345',phrase='192.0.2.20',confirm='yes')
+                assert fields==dict(ip='192.0.2.20',revision='revision',confirm='yes')
                 return 'SYNTHETIC — ACCEPTED'
+            if production and action=='logs':
+                assert fields['category'] in ('monitor','shutdown','web','firewall','all')
+                return 'INFO Fixture '+fields['category']+' log'
             if production and action=='save_ups':
                 assert fields['probe']=='yes' and fields['port']=='161'
                 return 'Read-only probe complete'
@@ -79,6 +82,22 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                     assert 0<=data['server_time']-data['telemetry']['at']<5,data
                     if production:
                         expect(page.locator('header')).not_to_contain_text('LAB')
+                        page.locator('nav a[data-nav=ups]').click()
+                        expect(page.locator('#ups-refresh')).to_be_visible()
+                        before=calls.count('telemetry')
+                        page.locator('#ups-refresh').click()
+                        expect(page.locator('#ups-refresh-status')).to_contain_text('Latest monitor readings loaded')
+                        assert calls.count('telemetry')>before
+                        with page.expect_response(lambda res: '/pveups-local-telemetry' in res.url):
+                            page.locator('#ups').get_by_role('button',name='Details').click()
+                        expect(page.locator('#ui-dialog')).to_be_visible()
+                        page.locator('#ui-dialog-close').click()
+                        expect(page.locator('#ups').get_by_role('button',name='Remove UPS')).to_be_visible()
+                        page.locator('nav a[data-nav=events]').click()
+                        expect(page.locator('#event-log')).to_contain_text('Fixture monitor log')
+                        page.locator('#event-category').select_option('firewall')
+                        expect(page.locator('#event-log')).to_contain_text('Fixture firewall log')
+                        page.locator('nav a[data-nav=dashboard]').click()
                         node_tile=page.locator('#dashboard-nodes')
                         expect(node_tile).to_contain_text('Fixture PVE')
                         expect(node_tile).to_contain_text('192.0.2.20')
@@ -178,12 +197,15 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         page.locator('#test-virtual-form select').select_option('custom')
                         expect(page.locator('#test-virtual-form [name=charge]')).to_be_enabled()
                         panel=page.locator('#actual-shutdown')
-                        panel.locator('button.danger').click()
+                        panel.locator('#shutdown-open').click()
+                        confirm=page.locator('#shutdown-dialog')
+                        expect(confirm).to_be_visible()
+                        expect(confirm).to_contain_text('Fixture PVE · 192.0.2.20')
                         assert 'manual_shutdown' not in calls
-                        panel.locator('[name=phrase]').fill('192.0.2.20')
-                        panel.locator('[name=current]').fill('test password 12345')
-                        panel.locator('[name=confirm]').check()
-                        panel.locator('button.danger').click()
+                        confirm.get_by_role('button',name='Cancel').click()
+                        assert 'manual_shutdown' not in calls
+                        panel.locator('#shutdown-open').click()
+                        confirm.get_by_role('button',name='Confirm shutdown').click()
                         expect(page.locator('[data-result-route=testing]')).to_contain_text('SYNTHETIC')
                         assert calls.count('manual_shutdown')==1
                         page.set_viewport_size({'width':1440,'height':900})
@@ -260,7 +282,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                     server.sessions.clear()
                     expect(page.locator('form[action="/login"]')).to_be_visible(timeout=12000)
                     assert not errors,errors
-                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry','manual_shutdown','save_ups','remove_node'} if production else {'status','telemetry'}),calls
+                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry','manual_shutdown','save_ups','remove_node','logs'} if production else {'status','telemetry'}),calls
                     browser.close()
             finally: server.shutdown();worker.join(5)
     print('PASS: actual authenticated HTTPS + browser DOM, clock skew, genuine staleness, missing reading, broker failure/recovery, stopped monitoring, session expiry; no physical transport.')

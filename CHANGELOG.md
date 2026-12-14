@@ -2,6 +2,8 @@
 
 ## 1.0.0 — live shutdown, physical acceptance pending
 
+- Simplify UPS management actions, refresh telemetry on Details or Refresh, align actions right, add a red trash icon, categorize and automatically load Events logs, and make all configured nodes selectable for confirmed actual shutdown with safe receiver verification.
+
 - Add a compact dashboard tile listing all configured Proxmox nodes, IPs, enrollment verification and direct management actions. Do not imply live reachability.
 
 - Add a self-contained battery-and-lightning SVG favicon to the UPS Control website.

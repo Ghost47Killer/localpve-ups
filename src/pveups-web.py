@@ -487,9 +487,19 @@ def verify_receiver(d, n):
 def manual_shutdown(d, f):
     a = addr(f.get("ip", ""))
     n = find(d["nodes"], a)
-    authorize(d, f, a)
-    if not n.get("hostkey") or n.get("receiver") != "live":
-        fail("Verify a live receiver first.")
+    if f.get("confirm") != "yes":
+        fail("Confirm actual shutdown.")
+    if not d.get("revision") or f.get("revision") != d["revision"]:
+        fail("Configuration changed or request already consumed. Refresh and review.")
+    if not firewall_ok():
+        fail("Restore the managed firewall first.")
+    if not n.get("hostkey"):
+        fail("Enroll the host and pin its key first.")
+    if n.get("receiver") != "live":
+        # Safe verification before allowing a real request from an enrolled host.
+        verify_receiver(d, n)
+        if n.get("receiver") != "live":
+            fail("No shutdown sent: live receiver verification failed.")
     # Consume this page revision before invoking the monitor to prevent POST replay.
     d["revision"] = secrets.token_hex(16)
     write_config(d)
@@ -786,23 +796,21 @@ def testing_panel(csrf, s):
     nodes = [
         (n["ip"], n["name"] + " · " + n["ip"])
         for n in s["nodes"]
-        if n["pinned"] and n.get("receiver") == "live"
     ]
     if nodes:
-        fields = select("ip", "Target Proxmox node", nodes, nodes[0][0]) + confirmation(
-            s, "the selected IPv4 address", "I authorize real shutdown of this host."
-        )
-        p += local_control(
-            csrf,
-            "manual_shutdown",
-            fields,
-            "Shut down selected node",
-            "danger",
-            False,
-            not s["firewall"],
+        p += select("shutdown_target", "Target Proxmox node", nodes, nodes[0][0])
+        p += '<p class="muted">Unverified receivers will be checked before poweroff. A missing host key must be pinned first.</p>'
+        p += '<button type="button" class="danger" id="shutdown-open"' + ("" if s["firewall"] else " disabled") + '>Shut down selected node</button>'
+        p += (
+            '<dialog id="shutdown-dialog" aria-labelledby="shutdown-title"><h2 id="shutdown-title">Confirm actual shutdown?</h2>'
+            '<p>Power off <strong id="shutdown-target-name"></strong> and its guests now?</p>'
+            '<p class="critical">This is a real graceful shutdown, not a simulation.</p>'
+            + form(csrf, "manual_shutdown", hidden("ip", "") + hidden("revision", s.get("revision", "")) + hidden("confirm", "")
+                   + '<button type="button" class="secondary" id="shutdown-cancel" autofocus>Cancel</button>',
+                   "Confirm shutdown", "danger") + "</dialog>"
         )
     else:
-        p += "<p>Enroll a node, pin its key and verify a live receiver first.</p>"
+        p += "<p>No Proxmox nodes configured. Add a node first.</p>"
     p += '<p>Check the host console or BMC independently. If delivery is uncertain, inspect it before requesting again.</p><pre id="test-journal-command">journalctl -t pveups -f -n 0</pre><button type="button" class="secondary" id="test-copy-journal">Copy command</button><span id="test-copy-note"></span></section></div>'
     p += (
         '<section class="test-card test-history"><div><h2>Test history</h2><p>Separate from real UPS incidents. Last 20 reports retained locally.</p></div>'
@@ -990,10 +998,23 @@ def perform(action, f):
         )
         return report
     if action == "logs":
-        return cmd(
-            ["journalctl", "-u", "pveups.service", "-n", "80", "--no-pager", "-o", "short-iso"],
-            timeout=10,
-        )[-18000:]
+        category = f.get("category", "monitor")
+        units = {
+            "monitor": ["pveups.service"],
+            "shutdown": ["pveups.service"],
+            "web": ["pveups-web.service", "pveups-web-broker.socket", "pveups-web-broker@*.service"],
+            "firewall": ["pveups-firewall.service"],
+            "all": ["pveups.service", "pveups-web.service", "pveups-web-broker.socket", "pveups-web-broker@*.service", "pveups-firewall.service"],
+        }
+        if category not in units:
+            fail("Unknown log category.")
+        args = ["journalctl", "--no-pager", "-o", "short-iso", "-n", "400" if category == "shutdown" else "80"]
+        for unit in units[category]:
+            args.extend(["-u", unit])
+        output = cmd(args, timeout=10)
+        if category == "shutdown":
+            output = "\n".join(line for line in output.splitlines() if any(word in line.lower() for word in ("shutdown", "protection", "poweroff", "removed proxmox")))
+        return output[-18000:]
     if action == "backup":
         return backup()
     if action == "backups":
@@ -1433,6 +1454,12 @@ input[type=hidden]{display:none}
 button{background:var(--primary);color:#fff;border:1px solid transparent;border-radius:5px;padding:6px 10px;font:600 12px system-ui,sans-serif;cursor:pointer}
 button.secondary,.theme-toggle,.dialog-close{background:var(--panel);border-color:var(--line);color:var(--fg)}
 button.danger{background:var(--panel);color:var(--danger);border-color:var(--danger)}
+button.ups-trash{background:#b42332;border-color:#b42332;color:#fff;display:inline-flex;align-items:center;justify-content:center;min-width:36px;min-height:34px}
+button.ups-trash:hover{background:#981d2b}
+button.ups-trash svg{width:16px;height:16px;display:block}
+#ups-refresh-status{font-size:12px;color:var(--mut)}
+#ups td:last-child .actions{justify-content:flex-end}
+#ups th:last-child{text-align:right}
 button:disabled{opacity:.45;cursor:not-allowed}
 button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 form.inline{display:inline-block;margin:2px 3px 2px 0}
@@ -2170,7 +2197,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out += "</section></div>"
     out += (
         '<div data-page="ups" id="ups"><div class="toolbar"><h1>UPS management</h1><div class="actions">'
-        + local_control(csrf, "test_ups_all", "", "Test all UPS", "secondary", True, not s["ups"])
+        + '<span id="ups-refresh-status" role="status" aria-live="polite"></span><button type="button" class="secondary" id="ups-refresh">Refresh</button>'
         + ui_button("+ Add UPS", "add-ups", True)
         + '</div></div><section><div class="tablewrap"><table><thead><tr><th>Device</th><th>Brand</th><th>Location</th><th>Status</th><th>Battery</th><th>Runtime</th><th>Load</th><th>Actions</th></tr></thead><tbody>'
     )
@@ -2192,10 +2219,10 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             + "</td><td>"
             + esc(u.get("location") or "—")
             + '</td><td data-reading="state">—</td><td data-reading="charge">—</td><td data-reading="runtime">—</td><td data-reading="load">—</td><td><div class="actions">'
-            + form(csrf, "test_ups", hidden("ip", a), "Test", "secondary", True)
             + ui_button("Details", "details-" + a)
             + ui_button("Edit", "edit-" + a)
-            + ui_button("Remove", "remove-" + a)
+            + '<button type="button" class="ups-trash" data-dialog="remove-' + suffix
+            + '" title="Remove UPS" aria-label="Remove UPS"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M5 6l1 15h12l1-15M10 10v7M14 10v7"/></svg></button>'
             + "</div></td></tr>"
         )
         details = (
@@ -2378,9 +2405,9 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out += "</section></div></div>"
     out += testing_panel(csrf, s)
     out += (
-        '<div data-page="events" id="events"><div class="toolbar"><h1>Events &amp; incidents</h1></div><section><div class="panelhead"><h2>Monitoring logs</h2>'
+        '<div data-page="events" id="events"><div class="toolbar"><h1>Events &amp; incidents</h1></div><section><div class="panelhead"><h2>System logs</h2>'
         + form(csrf, "logs", "", "Refresh logs", "secondary", True)
-        + '</div><div class="event-controls"><label>Level<select id="event-level"><option value="all">All levels</option><option value="warning">Warnings</option><option value="error">Errors / critical</option><option value="info">Information</option></select></label><label>Search<input id="event-search" placeholder="Filter log lines" autocomplete="off"></label></div><p id="event-log-status" class="event-log-status" role="status">Load recent monitoring logs.</p><pre id="event-log" class="event-log" tabindex="0">No logs loaded.</pre></section><section><h2>Shutdown delivery and incident history</h2> <pre>'
+        + '</div><div class="event-controls"><label>Category<select id="event-category"><option value="monitor">UPS monitoring</option><option value="shutdown">Shutdown &amp; protection</option><option value="web">Website &amp; management</option><option value="firewall">Firewall</option><option value="all">All application logs</option></select></label><label>Level<select id="event-level"><option value="all">All levels</option><option value="warning">Warnings</option><option value="error">Errors / critical</option><option value="info">Information</option></select></label><label>Search<input id="event-search" placeholder="Filter log lines" autocomplete="off"></label></div><p id="event-log-status" class="event-log-status" role="status">Load recent monitoring logs.</p><pre id="event-log" class="event-log" tabindex="0">No logs loaded.</pre></section><section><h2>Shutdown delivery and incident history</h2> <pre>'
         + esc("No incident recorded" if s.get("incident") in (None, "null", "") else s.get("incident"))
         + "</pre></section></div>"
     )
@@ -2593,7 +2620,7 @@ class Server(http.server.ThreadingHTTPServer):
 LOCAL_DASHBOARD_JS = r"""(function(){
 'use strict';
 const live=document.getElementById('local-live-telemetry'),note=document.getElementById('local-telemetry-note');
-let last,expiry;let probeBusy=false,refreshPending=null;
+let last,expiry,refreshTimer;let probeBusy=false,refreshPending=null;
 function add(parent,tag,value,cls){const x=document.createElement(tag);x.textContent=value;if(cls)x.className=cls;parent.appendChild(x);return x;}
 function set(id,value){const x=document.getElementById(id);if(x)x.textContent=value}
 function status(r,fresh,running,known){
@@ -2643,16 +2670,27 @@ function render(d){
  set('online-count',online+' / '+d.ups.length);set('monitor-mode',d.monitor?'Active':'Stopped');
  note.textContent=d.monitor?'Poll interval '+d.poll+' s · Dashboard refresh 5 s · Last poll '+(fresh?timeText(t.at):Number.isFinite(age)?'stale / clock anomaly ('+age.toFixed(1)+' s)':'waiting for valid telemetry'):'Monitoring stopped. Start UPS monitoring to see live data.';
 }
-async function refresh(){
+async function refresh(force=false){
+ if(refreshPending)return refreshPending;
+ clearTimeout(refreshTimer);
+ const refreshStatus=document.getElementById('ups-refresh-status');
+ const refreshButton=document.getElementById('ups-refresh');
+ if(force&&refreshStatus)refreshStatus.textContent='Refreshing…';
+ if(force&&refreshButton)refreshButton.disabled=true;
  try{
-  if(!live||document.hidden||probeBusy)return;
+  if(!live||document.hidden||probeBusy){if(force&&refreshStatus)refreshStatus.textContent='Busy; try again.';return;}
   const dashboard=document.getElementById('dashboard'),ups=document.getElementById('ups');
   if(dashboard?.hidden&&ups?.hidden)return;
   refreshPending=fetch('/pveups-local-telemetry',{signal:AbortSignal.timeout(10000),cache:'no-store',credentials:'same-origin'}).then(async response=>{if(response.status===401){window.location.replace('/login');throw Error('Session expired')}if(!response.ok)throw Error('HTTP '+response.status);return response.json()});
   render(await refreshPending);
- }catch{if(last)render({...last,telemetry:{}});for(const id of ['dashboard-firewall','dashboard-protection','monitor-mode'])set(id,'Unknown');if(note)note.textContent='Live refresh unavailable; retrying. Readings hidden.';set('online-count','—');if(live)for(const card of live.querySelectorAll('.ups-card')){card.className='tile ups-card muted';const state=card.querySelector('.state');if(state)state.textContent='Refresh unavailable — stale';}for(const cell of document.querySelectorAll('[data-reading="state"]')){cell.textContent='Refresh unavailable — stale';cell.className='state muted';}for(const cell of document.querySelectorAll('[id^="detail-"][id$="-state"]'))cell.textContent='Refresh unavailable — stale';}
- finally{refreshPending=null;if(live)setTimeout(refresh,5000);}
+  if(force&&refreshStatus)refreshStatus.textContent='Latest monitor readings loaded';
+ }catch{if(force&&refreshStatus)refreshStatus.textContent='Refresh failed';if(last)render({...last,telemetry:{}});for(const id of ['dashboard-firewall','dashboard-protection','monitor-mode'])set(id,'Unknown');if(note)note.textContent='Live refresh unavailable; retrying. Readings hidden.';set('online-count','—');if(live)for(const card of live.querySelectorAll('.ups-card')){card.className='tile ups-card muted';const state=card.querySelector('.state');if(state)state.textContent='Refresh unavailable — stale';}for(const cell of document.querySelectorAll('[data-reading="state"]')){cell.textContent='Refresh unavailable — stale';cell.className='state muted';}for(const cell of document.querySelectorAll('[id^="detail-"][id$="-state"]'))cell.textContent='Refresh unavailable — stale';}
+ finally{refreshPending=null;if(refreshButton)refreshButton.disabled=false;if(live)refreshTimer=setTimeout(refresh,5000);}
 }
+document.addEventListener('click',e=>{
+ const b=e.target.closest('#ups-refresh,[data-dialog^="details-"]');
+ if(b)refresh(true);
+});
 if(live)refresh();
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&last)render({...last,telemetry:{}})});
 for(const button of document.querySelectorAll('button[data-local-probe]')){
@@ -2685,8 +2723,9 @@ UI_LOG_JS = r"""(function(){
 'use strict';
 const form=document.querySelector('#events form input[name="action"][value="logs"]')?.form;
 const output=document.getElementById('event-log'),status=document.getElementById('event-log-status'),search=document.getElementById('event-search'),level=document.getElementById('event-level');
-if(!form||!output||!status||!search||!level)return;
-let lines=[],loaded=false,busy=false;
+const category=document.getElementById('event-category');
+if(!form||!output||!status||!search||!level||!category)return;
+let lines=[],loaded=false,busy=false,queued=false;
 function filter(){
  if(!loaded)return;
  const q=search.value.toLowerCase(),l=level.value;
@@ -2699,18 +2738,27 @@ function filter(){
  status.textContent=matches.length+' / '+lines.length+' lines · newest first';
 }
 search.addEventListener('input',filter);level.addEventListener('change',filter);
-form.addEventListener('submit',async e=>{
- e.preventDefault();if(busy)return;
+async function load(){
+ if(busy){queued=true;return;}
+ const selected=category.value;
  const button=form.querySelector('button');busy=true;button.disabled=true;status.textContent='Loading logs…';
+ output.textContent='Loading '+category.options[category.selectedIndex].text+'…';
  try{
-  const res=await fetch('/logs',{method:'POST',body:new URLSearchParams(new FormData(form)),credentials:'same-origin',cache:'no-store'});
+  const body=new URLSearchParams(new FormData(form));body.set('category',selected);
+  const res=await fetch('/logs',{method:'POST',body,credentials:'same-origin',cache:'no-store'});
   if(res.status===401){window.location.replace('/login');return;}
   const text=await res.text();
   if(!res.ok){status.textContent='Log request failed (HTTP '+res.status+'). '+text;return;}
+  if(category.value!==selected)return;
   lines=text.trim()?text.trimEnd().split('\n').reverse():[];loaded=true;filter();output.scrollTop=0;
- }catch{status.textContent='Could not load logs. Retry; previous readings are retained.';}
- finally{busy=false;button.disabled=false;}
-});
+ }catch{status.textContent='Could not load logs. Retry.';}
+ finally{busy=false;button.disabled=false;if(queued){queued=false;load();}}
+}
+form.addEventListener('submit',e=>{e.preventDefault();load();});
+category.addEventListener('change',()=>{loaded=false;lines=[];load();});
+document.addEventListener('ups-control-events-open',load);
+document.addEventListener('click',e=>{if(e.target.closest('nav a[data-nav="events"]')&&location.hash==='#events')load();});
+if(!document.getElementById('events').hidden)load();
 })();"""
 UI_LAYOUT_JS = r"""(function(){
 'use strict';
@@ -2735,6 +2783,7 @@ function route(){
  for(const a of document.querySelectorAll('a[data-subnav]')){if(a.dataset.subnav===tab)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')}
  window.scrollTo(0,0);
  try{sessionStorage.setItem('pveups-page',target)}catch{}
+ if(page==='events')document.dispatchEvent(new Event('ups-control-events-open'));
 }
 window.addEventListener('hashchange',route);route();
 const dismiss=document.getElementById('ui-dismiss-result');if(dismiss)dismiss.addEventListener('click',()=>{const result=document.getElementById('ui-action-result');if(result)result.remove();});
@@ -2750,6 +2799,23 @@ document.addEventListener('click',e=>{
  if(modal.open)return;
  placeholder=document.createComment('dialog position');d.before(placeholder);moved=d;trigger=b;title.textContent=d.querySelector('summary').textContent;slot.appendChild(d);d.open=true;modal.showModal();
 });
+const shutdownDialog=document.getElementById('shutdown-dialog');
+if(shutdownDialog){
+ const opener=document.getElementById('shutdown-open'), target=document.querySelector('[name=shutdown_target]'), cancel=document.getElementById('shutdown-cancel'), form=shutdownDialog.querySelector('form'), submit=form.querySelector('button[type=submit]');
+ let sending=false;
+ opener.addEventListener('click',()=>{
+  if(shutdownDialog.open||!target.value)return;
+  sending=false;submit.disabled=false;form.elements.ip.value=target.value;form.elements.confirm.value='';
+  document.getElementById('shutdown-target-name').textContent=target.options[target.selectedIndex].text;
+  shutdownDialog.showModal();cancel.focus();
+ });
+ cancel.addEventListener('click',()=>shutdownDialog.close());
+ shutdownDialog.addEventListener('close',()=>{if(!sending){form.reset();opener.focus();}});
+ form.addEventListener('submit',e=>{
+  if(!shutdownDialog.open||sending||e.submitter!==submit){e.preventDefault();return;}
+  sending=true;form.elements.confirm.value='yes';submit.disabled=true;
+ });
+}
 const removeDialog=document.getElementById('remove-node-dialog');
 if(removeDialog){
  const removeForm=removeDialog.querySelector('form'), cancel=document.getElementById('remove-node-cancel'), submit=removeForm.querySelector('button[type=submit]');
@@ -3101,7 +3167,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if action != "logs":
                 return self.send("Invalid log action.", 400, plain=True)
             try:
-                return self.send(str(ui_rpc("logs", {})), plain=True)
+                return self.send(str(ui_rpc("logs", {"category": f.get("category", "monitor")})), plain=True)
             except (ValueError, OSError, KeyError) as e:
                 return self.send(
                     str(e) if isinstance(e, ValueError) else "Log service unavailable.", 422, plain=True

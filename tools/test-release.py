@@ -185,8 +185,8 @@ class Release(unittest.TestCase):
 
     def test_manual(self):
         self.d.update(ups=[])
-        f = dict(ip=node["ip"], revision=self.d["revision"], phrase=node["ip"], confirm="yes")
-        for change in [dict(phrase=""), dict(revision="stale"), dict(confirm="")]:
+        f = dict(ip=node["ip"], revision=self.d["revision"], confirm="yes")
+        for change in [dict(revision="stale"), dict(confirm="")]:
             with self.assertRaises(ValueError):
                 w.perform("manual_shutdown", dict(f, **change))
         w.monitor_command.assert_not_called()
@@ -356,15 +356,17 @@ class Release(unittest.TestCase):
         self.assertEqual([call.args[1] for call in c.ssh.call_args_list], ["capabilities-v1", c.POWER])
 
     def test_manual_denial(self):
-        fields = dict(confirm="yes", ip=node["ip"], phrase=node["ip"], revision=self.d["revision"])
-        w.check_password.return_value = False
-        with self.assertRaises(ValueError):
-            w.perform("manual_shutdown", fields)
-        w.check_password.return_value = True
-        self.d["nodes"][0]["receiver"] = "legacy"
+        fields = dict(confirm="yes", ip=node["ip"], revision=self.d["revision"])
+        self.d["nodes"][0]["hostkey"] = ""
         with self.assertRaises(ValueError):
             w.perform("manual_shutdown", fields)
         w.monitor_command.assert_not_called()
+        self.d["nodes"][0]["hostkey"] = "pin"
+        self.d["nodes"][0]["receiver"] = "legacy"
+        w.monitor_command.return_value = "legacy"
+        with self.assertRaisesRegex(ValueError, "No shutdown sent"):
+            w.perform("manual_shutdown", fields)
+        w.monitor_command.assert_called_once_with("web-test-node", node["ip"], timeout=40)
 
     def test_monitor_ups_only(self):
         (self.tmp / "config.json").write_text(json.dumps(self.d))
