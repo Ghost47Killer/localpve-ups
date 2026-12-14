@@ -48,7 +48,7 @@ Confirm manual shutdown of the VM-hosting node cannot overlap another pending op
 
 ## Operator controls acceptance (PR #2)
 
-- [ ] Create numbered clusters, reject duplicate/invalid numbers and preserve existing named groups. Assign nodes to each group and move one to standalone.
+- [ ] Create free-text clusters, including leading-zero IDs and names with spaces; reject invalid or duplicate creation. Preserve existing groups. Assign nodes via dropdown and free-text settings, move one to standalone, and save all assignments in one operation. Reject stale/invalid/incomplete batches without changing enrollment or unrelated settings. Confirm dashboard legend is absent only there and summary tiles navigate correctly.
 - [ ] Attach one or multiple named UPS devices. Verify All mode includes future UPS devices, Selected mode rejects empty/unknown selections, and attached UPS deletion is blocked. Verify unrelated UPS does not trigger an independent node; coordinated group includes all members.
 - [ ] From Nodes and Testing, exercise both manual confirmation stages, cancel at each stage, reject stale revision and session/CSRF failures. Use inert tests first; live tests only in the approved maintenance window.
 - [ ] Add IPv4 and CIDR entries without password; remove/narrow entries with both confirmations, cancel each stage, reject stale settings and current-browser lockout. Verify rollback and second-session connectivity. Keep console available.
