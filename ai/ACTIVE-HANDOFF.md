@@ -65,3 +65,7 @@ One active controller remains the supported deployment model (dedicated Debian 1
 ### PR #6: approved workspace redesign and native shutdown workflow
 
 Development branch `dev/cluster-verification-ui`: sidebar and standalone navigation, grouped cluster dashboard with direct shutdown controls, retained Settings tiles, and live pre-confirmation connection checks (3 total attempts, 2-second spacing). Session check expires in 120s, single-use and bound to revision/target; native override is explicit. No receiver protocol changes. Full regression on final branch head required before merge. Physical acceptance, independent audit, receiver-side request expiry and boot ID remain pending.
+
+### Browser update addition
+
+PR #6 now includes Settings → Backup & updates. The existing console updater bootstraps the root-owned worker in the migration transaction. Fixed detached check/install modes, administrator password for install, protection off, authenticated CSRF status polling, no arbitrary shell commands or URL, exact main CI and SHA-256 checks retained. Browser self-tests use nobody. No live VM install/update has been exercised; final regression required. Receiver protocol expiry and boot-ID remain deferred.
