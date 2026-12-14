@@ -24,3 +24,7 @@ Coordinated shutdown submits a fixed non-forced pvenode stopall operation to ord
 Automatic dispatch records durable intent before any network command, prevents overlapping target operations, keeps polling other UPS units, and never automatically retries an ambiguous guest/host operation. When the active VM host is marked local, the controller lease prevents its shutdown during other operations. The controller cannot prevent all manual actions performed outside UPS Control or guarantee that a guest does not restart after the status barrier; use a maintenance window. The configured deadline is best-effort, bounded SSH calls and physical shutdown require additional time. Verify storage and network power independently.
 
 See [VALIDATION.md](VALIDATION.md) for acceptance tests. No hardware has been shut down by the development regression tests.
+
+### Verify cluster before shutdown
+
+After an update, use **Protection → Nodes → Proxmox clusters → Verify cluster**. It performs read-only restricted SSH verification of all members concurrently, saves their verification results, and checks topology for coordinated mode. Missing host pins, failed verification and legacy receivers are shown per node. Verification does not send a shutdown command. A change to verification state resets automatic protection; re-enable explicitly when ready. Normal cluster poweroff still requires all receivers verified and rechecks them at dispatch. Keep the controller outside a coordinated protected cluster.
