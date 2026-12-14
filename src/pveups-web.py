@@ -553,6 +553,40 @@ def cluster_receiver_report(d, name):
     return dict(cluster_verification=True, cluster=name, rows=rows, passed=passed, topology=topology, changed=changed)
 
 
+def shutdown_preflight(d, f):
+    if not d.get("revision") or f.get("revision") != d["revision"]:
+        fail("Configuration changed. Refresh before checking shutdown targets.")
+    if not firewall_ok():
+        fail("Restore the managed firewall first.")
+    target = f.get("ip", "")
+    if target.startswith(("cluster:", "cluster-native:")):
+        name = target.split(":", 1)[1]
+        if name not in d.get("clusters", {}):
+            fail("Unknown cluster.")
+        members = [n for n in d["nodes"] if n.get("cluster") == name]
+    else:
+        members = [find(d["nodes"], addr(target))]
+    if not members:
+        fail("No shutdown targets.")
+    try:
+        report = json.loads(monitor_command("shutdown-check", target, timeout=35))
+    except (ValueError, OSError, sp.SubprocessError):
+        fail("Connection testing unavailable. No shutdown sent. Retry the connection test.")
+    if not isinstance(report, dict) or set(report) != {n["ip"] for n in members}:
+        fail("Incomplete shutdown connection report.")
+    rows = []
+    for n in members:
+        row = report[n["ip"]]
+        if (not isinstance(row, dict) or type(row.get("ready")) is not bool
+                or type(row.get("attempts")) is not int or not 0 <= row["attempts"] <= 3
+                or row.get("status") not in ("Connected", "Host key missing", "Connection or capability check failed")
+                or row["ready"] != (row["status"] == "Connected")
+                or row["ready"] and not n.get("hostkey")):
+            fail("Invalid shutdown connection report.")
+        rows.append(dict(name=n["name"], ip=n["ip"], **row))
+    return dict(rows=rows, failed=any(not r["ready"] for r in rows), revision=d["revision"], target=target)
+
+
 def manual_cluster_shutdown(d, f, name, native=False):
     if name not in d.get("clusters", {}) or not any(n.get("cluster") == name for n in d["nodes"]):
         fail("Select an existing nonempty cluster.")
@@ -561,12 +595,11 @@ def manual_cluster_shutdown(d, f, name, native=False):
     if not firewall_ok():
         fail("Restore the managed firewall first.")
     members = [n for n in d["nodes"] if n.get("cluster") == name]
-    if not native and any(not n.get("hostkey") or n.get("receiver") != "live" for n in members):
-        blocked = [n for n in members if not n.get("hostkey") or n.get("receiver") != "live"]
-        detail = "; ".join(n["name"] + " (" + n["ip"] + "): " + receiver_label(n) for n in blocked[:2])
-        fail("No shutdown sent. " + str(len(blocked)) + " cluster member(s) need verification. " + detail[:155] + ". Use Verify cluster in Proxmox management.")
-    if native and not any(n.get("hostkey") and n.get("receiver") == "live" for n in members):
-        fail("No previously verified pinned receiver in this cluster.")
+    if not any(n.get("hostkey") for n in members):
+        fail("No shutdown sent. No cluster members have pinned host keys.")
+    # The user can explicitly choose native best-effort delivery after failed
+    # connection checks. No silent downgrade of coordinated shutdown.
+    native = native or f.get("override") == "yes"
     d["revision"] = secrets.token_hex(16)
     write_config(d)
     try:
@@ -597,11 +630,6 @@ def manual_shutdown(d, f):
         fail("Restore the managed firewall first.")
     if not n.get("hostkey"):
         fail("Enroll the host and pin its key first.")
-    if n.get("receiver") != "live":
-        # Safe verification before allowing a real request from an enrolled host.
-        verify_receiver(d, n)
-        if n.get("receiver") != "live":
-            fail("No shutdown sent: live receiver verification failed.")
     # Consume this page revision before invoking the monitor to prevent POST replay.
     d["revision"] = secrets.token_hex(16)
     write_config(d)
@@ -907,14 +935,15 @@ def testing_panel(csrf, s):
                 nodes.append(("cluster:" + name, "Cluster " + name + " — " + ", ".join(members)))
                 nodes.append(("cluster-native:" + name, "NATIVE EMERGENCY " + name + " (quorum/guest risk) — " + ", ".join(members)))
         p += select("shutdown_target", "Target Proxmox node or cluster", nodes, nodes[0][0])
-        p += '<p class="muted">Individual hosts can be checked before poweroff. For cluster shutdown, first verify all members using Verify cluster. A missing host key must be pinned first.</p>'
+        p += '<p class="muted">Connection checks run before manual shutdown. Failed checks can be overridden only by explicit native shutdown confirmation. Host key and SSH authentication still apply.</p>'
         p += '<button type="button" class="danger" id="shutdown-open"' + ("" if s["firewall"] else " disabled") + '>Shut down selected target</button>'
         p += (
             '<dialog id="shutdown-dialog" aria-labelledby="shutdown-title"><h2 id="shutdown-title">Confirm actual shutdown?</h2>'
-            '<p>Power off <strong id="shutdown-target-name"></strong> and its guests now?</p>'
+            '<p>Target: <strong id="shutdown-target-name"></strong></p>'
             '<p class="critical">This is a real shutdown, not a simulation. Normal cluster requests follow the configured mode and deadline. Native emergency requests bypass the guest-first barrier; guests may be forcibly stopped and quorum may be lost.</p>'
-            + form(csrf, "manual_shutdown", hidden("ip", "") + hidden("revision", s.get("revision", "")) + hidden("review", "") + hidden("confirm", "")
-                   + '<p id="shutdown-step" role="status">Step 1 of 2 — Review the target.</p>'
+            + form(csrf, "manual_shutdown", hidden("ip", "") + hidden("revision", s.get("revision", "")) + hidden("review", "") + hidden("confirm", "") + hidden("override", "")
+                   + '<p id="shutdown-step" role="status">Checking connections…</p><div id="shutdown-check-results" aria-live="polite"></div>'
+                   + '<button type="button" class="secondary" id="shutdown-retest" hidden>Retest</button>'
                    + '<button type="button" class="secondary" id="shutdown-cancel" autofocus>Cancel</button>'
                    + '<button type="button" class="danger" id="shutdown-next">Continue</button>',
                    "Confirm shutdown", "danger") + "</dialog>"
@@ -999,6 +1028,8 @@ def perform(action, f):
         return out
     if action in ("save_management", "save_ssh"):
         return fresh_save_network(action, d, f)
+    if action == "shutdown_check":
+        return shutdown_preflight(d, f)
     if action == "manual_shutdown":
         try:
             return manual_shutdown(d, f)
@@ -2450,7 +2481,7 @@ def cluster_panel(csrf, s):
                 out += '<div class="cluster-member"><span><strong>' + esc(n["name"]) + '</strong><small>' + esc(n["ip"]) + '</small></span><span class="' + ("good" if good else "warn") + '">' + esc(receiver_label(n)) + '</span>' + ui_button("Manage", "node-" + n["ip"]) + '</div>'
             out += '</div><div class="actions">' + form(csrf, "verify_cluster", hidden("name", name), "Verify cluster", "secondary", True) + shutdown_button("cluster:" + name, "Shut down cluster", s.get("firewall", False)) + '</div>'
             if count != len(members):
-                out += '<p class="muted">Some receivers have not been verified. Use Verify cluster to diagnose their enrollment.</p>'
+                out += '<p class="muted">Saved verification is informational. Shut down runs fresh connection checks.</p>'
         else:
             out += '<p class="muted">No members</p>'
         out += '<details><summary>Cluster settings</summary>' + cluster_form(csrf, name, mode) + "</details>"
@@ -2922,7 +2953,28 @@ class Sessions:
     def __init__(self):
         self.data = {}
         self.failures = {}
+        self.shutdown_checks = {}
         self.lock = threading.Lock()
+
+    def record_shutdown_check(self, token, report):
+        with self.lock:
+            now = time.monotonic()
+            self.shutdown_checks = {k: v for k, v in self.shutdown_checks.items() if v[3] > now and k in self.data}
+            if token not in self.data:
+                return
+            self.shutdown_checks[token] = (report["target"], report["revision"], report["failed"], now + 120)
+
+    def consume_shutdown_check(self, token, fields):
+        with self.lock:
+            entry = self.shutdown_checks.pop(token, None)
+            return bool(entry and time.monotonic() < entry[3]
+                        and fields.get("ip") == entry[0] and fields.get("revision") == entry[1]
+                        and fields.get("review") == "yes" and fields.get("confirm") == "yes"
+                        and fields.get("override", "") == ("yes" if entry[2] else ""))
+
+    def clear_shutdown_check(self, token):
+        with self.lock:
+            self.shutdown_checks.pop(token, None)
 
     def create(self, record=None):
         with self.lock:
@@ -2947,10 +2999,12 @@ class Sessions:
     def remove(self, token):
         with self.lock:
             self.data.pop(token, None)
+            self.shutdown_checks.pop(token, None)
 
     def clear(self):
         with self.lock:
             self.data.clear()
+            self.shutdown_checks.clear()
 
     def attempt(self, ip):
         # Bound both per-address and global authentication attempts.
@@ -3200,11 +3254,39 @@ document.addEventListener('click',e=>{
 const shutdownDialog=document.getElementById('shutdown-dialog');
 if(shutdownDialog){
  const opener=document.getElementById('shutdown-open'), target=document.querySelector('[name=shutdown_target]'), cancel=document.getElementById('shutdown-cancel'), form=shutdownDialog.querySelector('form'), submit=form.querySelector('button[type=submit]'), next=document.getElementById('shutdown-next'), step=document.getElementById('shutdown-step');
- let sending=false,trigger=null;
+ const retest=document.getElementById('shutdown-retest'), results=document.getElementById('shutdown-check-results');
+ let sending=false,trigger=null,sequence=0,ready=false,failed=false,started=0;
  function reset(){
-  sending=false;form.reset();form.elements.review.value='';form.elements.confirm.value='';
-  submit.hidden=true;submit.disabled=true;next.hidden=false;
-  step.textContent='Step 1 of 2 — Review the target.';
+  ++sequence;sending=false;ready=false;failed=false;started=0;form.reset();form.elements.review.value='';form.elements.confirm.value='';form.elements.override.value='';
+  results.replaceChildren();submit.hidden=true;submit.disabled=true;next.hidden=true;next.disabled=true;retest.hidden=true;
+  step.textContent='Checking connections…';
+ }
+ async function check(){
+  const run=++sequence, value=form.elements.ip.value;
+  ready=false;failed=false;started=0;next.hidden=true;next.disabled=true;retest.hidden=true;submit.hidden=true;submit.disabled=true;
+  form.elements.review.value='';form.elements.override.value='';results.replaceChildren();
+  step.textContent='Checking connections in parallel · up to 3 attempts, 2 seconds between failures…';
+  try{
+   const body=new URLSearchParams({action:'shutdown_check',csrf:form.elements.csrf.value,ip:value,revision:form.elements.revision.value});
+   const response=await fetch('/shutdown-check',{method:'POST',body,credentials:'same-origin',cache:'no-store'});
+   if(!response.ok)throw new Error(await response.text());
+   const report=await response.json();
+   if(run!==sequence||!shutdownDialog.open)return;
+   if(report.target!==value||report.revision!==form.elements.revision.value||!Array.isArray(report.rows)||!report.rows.length)throw new Error('Invalid connection report.');
+   for(const r of report.rows){
+    const row=document.createElement('div');row.className='cluster-member';
+    const name=document.createElement('span'), title=document.createElement('strong'), addr=document.createElement('small');
+    title.textContent=r.name;addr.textContent=r.ip;name.append(title,addr);
+    const status=document.createElement('span');status.className=r.ready?'good':'warn';status.textContent=r.status;
+    const attempts=document.createElement('small');attempts.textContent=r.attempts+' / 3 attempts';row.append(name,status,attempts);results.append(row);
+   }
+   failed=report.failed===true;ready=true;started=Date.now();
+   step.textContent=failed?'Some connection checks failed. Cancel, retest, or explicitly attempt native shutdown anyway. Unreachable nodes may remain on; coordinated guest-first safety is bypassed if you send anyway.':'All connection checks passed. Review the target before confirming shutdown.';
+   next.textContent=failed?'Send anyway':'Continue';next.hidden=false;next.disabled=false;retest.hidden=!failed;
+  }catch(e){
+   if(run!==sequence||!shutdownDialog.open)return;
+   step.textContent='Connection check unavailable. No shutdown sent. '+String(e.message||'Retry the connection check.');retest.hidden=false;
+  }
  }
  function open(value,button){
   if(shutdownDialog.open||!value||opener.disabled)return;
@@ -3212,9 +3294,8 @@ if(shutdownDialog){
   if(!option)return;
   reset();trigger=button;form.elements.ip.value=value;
   document.getElementById('shutdown-target-name').textContent=option.text;
-  // Keep the dialog outside hidden navigation pages for direct node/group actions.
   if(shutdownDialog.parentElement!==document.body)document.body.appendChild(shutdownDialog);
-  shutdownDialog.showModal();cancel.focus();
+  shutdownDialog.showModal();cancel.focus();check();
  }
  reset();
  opener.addEventListener('click',()=>open(target.value,opener));
@@ -3222,18 +3303,22 @@ if(shutdownDialog){
   const button=e.target.closest('[data-shutdown-target]');
   if(button&&!button.disabled)open(button.dataset.shutdownTarget,button);
  });
+ retest.addEventListener('click',check);
  next.addEventListener('click',()=>{
-  form.elements.review.value='yes';next.hidden=true;
+  if(!ready||Date.now()-started>=120000){check();return;}
+  form.elements.review.value='yes';form.elements.override.value=failed?'yes':'';next.hidden=true;retest.hidden=true;
   submit.hidden=false;submit.disabled=false;
-  step.textContent='Step 2 of 2 — Final confirmation: send actual shutdown requests now?';
+  step.textContent=failed?'Final confirmation — attempt native shutdown even though checks failed?':'Final confirmation — send actual shutdown requests now?';
   cancel.focus();
  });
  cancel.addEventListener('click',()=>shutdownDialog.close());
  shutdownDialog.addEventListener('close',()=>{if(!sending){reset();if(trigger?.isConnected)trigger.focus();}trigger=null;});
  form.addEventListener('submit',e=>{
-  if(!shutdownDialog.open||sending||e.submitter!==submit||form.elements.review.value!=='yes'){e.preventDefault();return;}
-  sending=true;form.elements.confirm.value='yes';submit.disabled=true;
+  if(!shutdownDialog.open||sending||!ready||e.submitter!==submit||form.elements.review.value!=='yes'){e.preventDefault();return;}
+  if(Date.now()-started>=120000){e.preventDefault();check();return;}
+  sending=true;form.elements.confirm.value='yes';submit.disabled=true;cancel.disabled=true;
  });
+
 }
 function refreshUpsPicker(picker){
  const all=picker.querySelector('[name=all_ups]');
@@ -3626,10 +3711,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         token = self.token()
         csrf, initial = self.session_context()
         if not csrf:
-            if self.path in ("/probe", "/logs"):
+            if self.path in ("/probe", "/logs", "/shutdown-check"):
                 return self.send("Session expired", 401, plain=True)
             return self.send("", 303, cookie=self.cookie(""), location="/login")
-        if self.path not in ("/action", "/probe", "/logs"):
+        if self.path not in ("/action", "/probe", "/logs", "/shutdown-check"):
             return self.send("Not found", 404)
         if not hmac.compare_digest(csrf.encode(), f.pop("csrf", "").encode()):
             return self.send("Invalid or expired session / CSRF token", 403)
@@ -3644,6 +3729,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.ui_result_page = ui_action_route(action, f.pop("_ui_page", ""))
         if action == "save_management":
             f["client"] = self.client_address[0]
+        if self.path == "/shutdown-check":
+            if action != "shutdown_check":
+                return self.send("Invalid connection test action.", 400, plain=True)
+            self.server.sessions.clear_shutdown_check(token)
+            try:
+                report = ui_rpc("shutdown_check", {"ip": f.get("ip", ""), "revision": f.get("revision", "")})
+                self.server.sessions.record_shutdown_check(token, report)
+                return self.send(json.dumps(report, allow_nan=False), plain=True)
+            except (ValueError, OSError, KeyError, TypeError) as e:
+                return self.send(str(e) if isinstance(e, ValueError) else "Connection test unavailable.", 422, plain=True)
         if self.path == "/logs":
             if action != "logs":
                 return self.send("Invalid log action.", 400, plain=True)
@@ -3675,6 +3770,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "save_ssh",
         ) and not self.server.sessions.attempt(self.client_address[0]):
             return self.send("Authorization rate limited. Wait one minute.", 429)
+        if action == "manual_shutdown" and not self.server.sessions.consume_shutdown_check(token, f):
+            return self.render_dashboard(csrf, "No shutdown sent. Run a fresh connection check and confirm the displayed result.", True)
         if action == "logout":
             self.server.sessions.remove(token)
             return self.send(login_page(), cookie=self.cookie(""))
