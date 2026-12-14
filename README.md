@@ -40,3 +40,5 @@ The fresh-install and launcher-bootstrap guides select the exact current passing
 - [tools/](tools/) — offline host cleanup, diagnostics and regression tests.
 - [updates/](updates/) — migration code and historical ordered updates.
 - [archive/](archive/) — retained historical installers and fixtures.
+
+The workspace includes dedicated Proxmox and Clusters pages, a dashboard grouped by cluster, and a single tile-based Settings page. Manual shutdown begins with read-only connection checks (one initial attempt plus two retries, two seconds apart), followed by explicit confirmation. A failed check can be overridden using native best-effort shutdown; SSH identity and authentication remain mandatory. See [cluster shutdown](docs/CLUSTER-SHUTDOWN.md).
