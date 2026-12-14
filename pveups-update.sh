@@ -80,9 +80,28 @@ if [[ "${1:-}" == --self-test ]]; then
     echo 'PASS: migration order, same-version refresh, unknown-release refusal, old/new manifest paths and ambiguity rejection.'
     exit 0
 fi
+# The website may only invoke this root-owned installed launcher using the
+# fixed service modes. Interactive console updates remain non-root + sudo.
+browser=0
+launcher_path="$HOME/pveups-update.sh"
+if [[ "${1:-}" == --browser-check || "${1:-}" == --browser-update ]]; then
+    [[ $# == 1 && $EUID == 0 && "$0" == /usr/local/libexec/pveups-update.sh ]] || die 'Invalid browser worker invocation.'
+    python3 -I - "$0" <<'PYOWN'
+import os,stat,sys,pathlib
+p=pathlib.Path(sys.argv[1])
+for parent in [p,*p.parents]:
+    s=parent.lstat()
+    if s.st_uid or s.st_mode & 0o022 or stat.S_ISLNK(s.st_mode): sys.exit('Unsafe updater path.')
+    if parent==p and (not stat.S_ISREG(s.st_mode) or s.st_nlink!=1 or s.st_mode & 0o077): sys.exit('Unsafe updater launcher.')
+PYOWN
+    browser=1
+    launcher_path=/usr/local/libexec/pveups-update.sh
+    if [[ $1 == --browser-check ]]; then set -- --development --check; else set -- --development; fi
+    sudo(){ if [[ "${1:-}" == -v ]]; then return 0; fi; if [[ "${1:-}" == -- ]]; then shift; fi; command "$@"; }
+fi
 channel=production
 preference="$HOME/.pveups-update-channel"
-if [[ -f "$preference" && ! -L "$preference" ]]; then
+if (( ! browser )) && [[ -f "$preference" && ! -L "$preference" ]]; then
     channel=$(cat "$preference")
 fi
 check_only=0
@@ -98,14 +117,14 @@ for option in "$@"; do
 done
 [[ $channel == production || $channel == development ]] || die 'Invalid saved channel.'
 save_preference(){
-    if (( explicit && ! check_only )); then
+    if (( explicit && ! check_only && ! browser )); then
         local tmp
         tmp=$(mktemp "$HOME/.pveups-channel.XXXXXXXX")
         printf '%s\n' "$channel" > "$tmp"
         mv -fT -- "$tmp" "$preference"
     fi
 }
-[[ $EUID != 0 && ! -e /usr/bin/pveversion && ! -d /etc/pve ]] && ! systemd-detect-virt --container --quiet &&
+{ [[ $EUID != 0 ]] || (( browser )); } && [[ ! -e /usr/bin/pveversion && ! -d /etc/pve ]] && ! systemd-detect-virt --container --quiet &&
     grep -qx 'VERSION_ID="13"' /etc/os-release && grep -qx 'ID=debian' /etc/os-release ||
     die 'Use a normal administrator on the dedicated Debian 13 VM or PC, never Proxmox or a container.'
 for tool in curl python3 sha256sum nft sudo flock timeout getent; do
@@ -144,6 +163,13 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 exec 9</usr/local/libexec
 flock -n 9 || die 'Another updater is already running.'
+if (( browser && ! check_only )); then
+    python3 -I - <<'PYSAFE'
+import json,sys
+d=json.load(open('/etc/pveups/config.json'))
+if d.get('protection') is not False: sys.exit('Disable automatic protection before a browser update.')
+PYSAFE
+fi
 echo "===== PVEUPS UPDATE | Installed: $installed ====="
 uid=$(id -u)
 dns=$(python3 -I - <<'PYDNS'
@@ -272,9 +298,19 @@ for (( i=first; i<=target; i++ )); do
             "${CURL[@]}" "$base/$item" -o "$WORK/$item"
             printf '%s  %s\n' "$digest" "$WORK/$item" | sha256sum --strict -c -
         done
-        for item in "$WORK/src/"*.py; do python3 -I "$item" self-test; done
+        # Downloaded self-tests run unprivileged even when the detached
+        # browser worker itself is root. Only public release files are exposed.
+        if (( browser )); then
+            chmod 0755 "$WORK" "$WORK/src"
+            chmod 0644 "$WORK/src/"*.py "$WORK/pveups-update.sh"
+            for item in "$WORK/src/"*.py; do (cd "$WORK"; runuser -u nobody -- /usr/bin/python3 -I "$item" self-test); done
+            (cd "$WORK"; runuser -u nobody -- /bin/bash "$WORK/pveups-update.sh" --self-test)
+            chmod 0700 "$WORK"
+        else
+            for item in "$WORK/src/"*.py; do python3 -I "$item" self-test; done
+            bash "$WORK/pveups-update.sh" --self-test
+        fi
         bash -n "$WORK/pveups-update.sh"
-        bash "$WORK/pveups-update.sh" --self-test
         python3 -I - "$WORK" "${release[0]}" <<'PYPLAN'
 import ast, pathlib, sys
 root=pathlib.Path(sys.argv[1])
@@ -319,12 +355,23 @@ if (( target >= 20 )); then
     echo '===== COMPARING MANAGED FILES ====='
     changed=0
     compare_managed || changed=1
-    if ! cmp -s "$WORK/pveups-update.sh" "$HOME/pveups-update.sh" || [[ -L "$HOME/pveups-update.sh" ]]; then
+    if ! cmp -s "$WORK/pveups-update.sh" "$launcher_path" || [[ -L "$launcher_path" ]]; then
         echo '[DIFF] updater launcher'
     else
         echo '[MATCH] updater launcher'
     fi
-    if (( check_only )); then echo 'Check only. No application files changed.'; exit 0; fi
+    if ! sudo cmp -s "$WORK/pveups-update.sh" /usr/local/libexec/pveups-update.sh || sudo test -L /usr/local/libexec/pveups-update.sh; then
+        echo '[DIFF] installed browser updater'
+        changed=1
+    fi
+    if (( check_only )); then
+        if (( current != target || changed )) || [[ "${oldrev:-unknown}" != "$commit" ]]; then
+            echo 'UPDATE_AVAILABLE'
+        else
+            echo 'UP_TO_DATE'
+        fi
+        echo 'Check only. No application files changed.'; exit 0
+    fi
     if (( current == target && ! changed )); then first=$((target+1)); fi
 elif (( check_only )); then
     echo 'Check only. Historical migrations available; no files changed.'
@@ -335,7 +382,11 @@ for (( i=first; i<=target; i++ )); do
     if (( i > 19 )); then
         previous=$(sudo cat "$MARK")
         [[ ${previous%-local-lab-web} == "${versions[$((i-1))]}" || ( $previous == "${release[0]}" && $previous == "$installed" ) ]] || die 'Concurrent version change.'
-        sudo -- /usr/bin/python3 -I "$WORK/updates/pveups-upgrade.py" "$previous" "${release[0]}"
+        if (( browser )); then
+            /usr/bin/python3 -I "$WORK/updates/pveups-upgrade.py" "$previous" "${release[0]}" --browser
+        else
+            sudo -- /usr/bin/python3 -I "$WORK/updates/pveups-upgrade.py" "$previous" "${release[0]}"
+        fi
         [[ $(sudo cat "$MARK") == "${release[0]}" ]] || die 'Upgrade version mismatch.'
         break
     fi
@@ -347,12 +398,13 @@ for (( i=first; i<=target; i++ )); do
 done
 if (( target >= 20 )); then
     compare_managed || die 'Post-update managed file verification failed.'
-    if ! cmp -s "$WORK/pveups-update.sh" "$HOME/pveups-update.sh" || [[ -L "$HOME/pveups-update.sh" ]]; then
-        next=$(mktemp "$HOME/.pveups-update.XXXXXXXX")
+    if ! cmp -s "$WORK/pveups-update.sh" "$launcher_path" || [[ -L "$launcher_path" ]]; then
+        next=$(mktemp "$(dirname "$launcher_path")/.pveups-update.XXXXXXXX")
         install -m 700 "$WORK/pveups-update.sh" "$next"
-        mv -fT -- "$next" "$HOME/pveups-update.sh"
+        mv -fT -- "$next" "$launcher_path"
     fi
-    cmp -s "$WORK/pveups-update.sh" "$HOME/pveups-update.sh" || die 'Updater verification failed.'
+    cmp -s "$WORK/pveups-update.sh" "$launcher_path" || die 'Updater verification failed.'
+    sudo cmp -s "$WORK/pveups-update.sh" /usr/local/libexec/pveups-update.sh || die 'Installed browser updater verification failed.'
     sudo python3 -I - "$commit" <<'PYMARK'
 import os,re,sys,tempfile
 s=sys.argv[1]
