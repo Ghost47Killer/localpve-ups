@@ -26,6 +26,15 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
         def rpc(action,fields=None):
             calls.append(action)
             if action=='status': return status
+            if production and action=='update_status':
+                return dict(available=True,busy=False,state='complete' if mode.get('update_checked') else 'idle',log='UPDATE_AVAILABLE' if mode.get('update_checked') else '')
+            if production and action=='start_update':
+                if fields.get('mode')=='check':
+                    assert fields=={'mode':'check'},fields
+                    mode['update_checked']=True
+                    return 'SYNTHETIC — check started'
+                assert fields==dict(mode='install',revision='revision',current='test password 12345',confirm='yes'),fields
+                return 'SYNTHETIC — install started'
             if production and action=='save_assignments':
                 assert fields['revision']=='revision',fields
                 assert json.loads(fields['assignments'])==[['192.0.2.20','','selected',[address]]],fields
@@ -137,6 +146,23 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(page.locator('#dashboard .summary-grid .tile')).to_have_count(4)
                         page.locator('nav a[data-nav=settings]').click()
                         expect(page.locator('#settings [data-settings-tile]')).to_have_count(4)
+                        expect(page.locator('#browser-update-status')).to_have_text('Ready to check GitHub.')
+                        page.locator('#update-check-form button').click()
+                        expect(page.locator('[data-result-route=settings]')).to_contain_text('check started')
+                        expect(page.locator('#browser-update-status')).to_have_text('Update available.')
+                        page.locator('[data-dialog=install-update]').click()
+                        expect(page.locator('#ui-dialog')).to_be_visible()
+                        install_form=page.locator('#ui-dialog form')
+                        install_form.locator('[name=current]').fill('test password 12345')
+                        install_form.locator('[name=confirm]').check()
+                        page.locator('#ui-dialog-close').click()
+                        assert calls.count('start_update')==1
+                        page.locator('[data-dialog=install-update]').click()
+                        install_form.locator('[name=current]').fill('test password 12345')
+                        install_form.locator('[name=confirm]').check()
+                        install_form.get_by_role('button',name='Install update').click()
+                        expect(page.locator('[data-result-route=settings]')).to_contain_text('install started')
+                        assert calls.count('start_update')==2
                         page.locator('nav a[data-nav=dashboard]').click()
                         page.locator('#dashboard [data-dialog=add-ups]').click()
                         modal=page.locator('#ui-dialog')
@@ -380,7 +406,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                     server.sessions.clear()
                     expect(page.locator('form[action="/login"]')).to_be_visible(timeout=12000)
                     assert not errors,errors
-                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry','manual_shutdown','save_ups','save_assignments','remove_node','logs','verify_cluster','shutdown_check'} if production else {'status','telemetry'}),calls
+                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry','manual_shutdown','save_ups','save_assignments','remove_node','logs','verify_cluster','shutdown_check','update_status','start_update'} if production else {'status','telemetry'}),calls
                     browser.close()
             finally: server.shutdown();worker.join(5)
     print('PASS: actual authenticated HTTPS + browser DOM, clock skew, genuine staleness, missing reading, broker failure/recovery, stopped monitoring, session expiry; no physical transport.')
