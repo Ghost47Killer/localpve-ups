@@ -1,0 +1,17 @@
+name: Audit characterization (no physical transport)
+on:
+  push:
+    branches:
+      - audit/cluster-91f5a0b
+permissions:
+  contents: read
+jobs:
+  characterize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - name: Verify the original application and installer bytes
+        run: sha256sum -c SHA256SUMS
+      - name: Reproduce audit findings against the unmodified source
+        run: python3 tools/audit-cluster-91f5a0b.py
