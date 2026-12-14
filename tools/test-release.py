@@ -200,6 +200,22 @@ class Release(unittest.TestCase):
             w.perform("manual_shutdown", f)
         w.monitor_command.assert_called_once_with("manual-internal", node["ip"], timeout=25)
 
+    def test_manual_numbered_cluster_authorization(self):
+        self.d["clusters"] = {"7": dict(mode="independent")}
+        self.d["nodes"][0]["cluster"] = "7"
+        fields = dict(ip="cluster:7", revision=self.d["revision"], review="yes",
+                      confirm="yes", current="test")
+        w.check_password.return_value = False
+        with self.assertRaisesRegex(ValueError, "administrator password"):
+            w.perform("manual_shutdown", fields)
+        w.monitor_command.assert_not_called()
+        w.check_password.return_value = True
+        w.monitor_command.return_value = '[["192.0.2.30", "ACCEPTED"]]'
+        w.perform("manual_shutdown", fields)
+        w.monitor_command.assert_called_once_with("manual-cluster-internal", "7", timeout=330)
+        with self.assertRaises(ValueError):
+            w.perform("manual_shutdown", fields)
+
     def test_numbered_cluster_creation(self):
         fields = dict(create="yes", name="7", mode="independent")
         w.perform("save_cluster", fields)
@@ -511,6 +527,27 @@ class Release(unittest.TestCase):
             self.assertEqual(
                 json.loads((self.tmp / "config.json").read_text())["ups"][0]["authpass"], ups["authpass"]
             )
+
+    def test_allowlist_edit_uses_session_without_password(self):
+        state = settings.copy()
+        w.settings.return_value = state
+        self.stub(w, "grp")
+        self.stub(c, "put", side_effect=lambda path, text, *a: state.update(json.loads(text)))
+        w.check_password.return_value = False
+        fields = dict(client="192.0.2.8", confirm="yes",
+                      management="ens18|192.0.2.1",
+                      clients="192.0.2.0/24,198.51.100.5")
+        w.perform("save_management", fields)
+        self.assertEqual(state["clients"], "192.0.2.0/24,198.51.100.5/32")
+        w.check_password.assert_not_called()
+        c.firewall_apply_config.assert_called_once()
+        with self.assertRaisesRegex(ValueError, "Current password"):
+            w.perform("save_ssh", {"enabled": "no"})
+        for changes in (dict(confirm=""), dict(clients="0.0.0.0/0"),
+                        dict(management="ens19|192.0.2.1")):
+            with self.assertRaises(ValueError):
+                w.perform("save_management", dict(fields, **changes))
+        c.firewall_apply_config.assert_called_once()
 
     def test_allowlist_lockout(self):
         with self.assertRaisesRegex(ValueError, "current browser"):
