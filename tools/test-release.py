@@ -239,7 +239,7 @@ class Release(unittest.TestCase):
                                       "assigned_ups_192.0.2.11": "yes"}))
         self.assertEqual(self.d["nodes"][0]["ups_ips"], ["192.0.2.10", "192.0.2.11"])
         self.assertFalse(self.d["protection"])
-        self.assertNotIn("authorization", self.d)
+        self.assertNotIn("authorization", w.write_config.call_args.args[0])
         self.assertNotEqual(self.d["revision"], before["revision"])
         self.assertTrue(self.d["monitor_enabled"])
         with self.assertRaisesRegex(ValueError, "Reassign this UPS"):
