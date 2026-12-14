@@ -1,6 +1,6 @@
 # Appliance updates
 
-The [v1.0.0 migration](pveups-upgrade.py) installs a verified complete payload over 0.5.4-local-lab-web. See [upgrade and rollback](../docs/LOCAL-APPLIANCE.md). Future payloads must explicitly support each incoming version and preserve administrator data, verified history and authorization boundaries.
+The [v1.0.0 migration](pveups-upgrade.py) installs a verified complete payload over 0.5.4-local-lab-web or an earlier v1.0.0 build. See [upgrade and rollback](../docs/LOCAL-APPLIANCE.md). Future payloads must explicitly support each incoming version and preserve administrator data, verified history and authorization boundaries.
 
 ## Historical migrations
 

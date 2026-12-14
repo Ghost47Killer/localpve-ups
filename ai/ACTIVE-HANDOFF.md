@@ -11,7 +11,7 @@ Controller removal rolls forward on broker or firewall startup. Preserve the jou
 ## Source of truth
 
 - [Core](../src/pveups.py) contains the monitor, incident latch, isolated simulations, generated restricted receiver, firewall, installation and embedded tests.
-- [Web](../src/pveups-web.py) contains the HTTPS application, browser assets, broker, policy and authorization. The underscore-named sources are historical fixtures.
+- [Web](../src/pveups-web.py) contains the HTTPS application, browser assets, broker, policy and authorization. The [legacy web sources](../archive/src/) are regression fixtures.
 - [Installer](../pveups-install.sh) pins canonical sources. [Updater](../pveups-update.sh) retains approved channel checks. [Production migration](../updates/pveups-upgrade.py) replaces both historical 0.5.4 lineages and earlier v1.0.0 builds using saved state. Preserve older migrations and archived assertions.
 - Run `python3 tools/checksums.py` after payload or workflow changes, then verify `sha256sum --strict -c SHA256SUMS`, `bash pveups-install.sh --self-test`, `python3 tools/test-release.py`, `python3 tools/test-removal.py` and `python3 tools/test-telemetry-browser.py`. Run the full [workflow](../.github/workflows/lab-regression.yml) as well. Update immutable download references only to a successful push run.
 - Read the [audit](../docs/AUDIT.md), [security notes](../docs/SECURITY.md) and [migration guide](../docs/LOCAL-APPLIANCE.md). No real addresses, hostnames, keys, credentials, generated scripts, journal dumps or raw backups in public updates.

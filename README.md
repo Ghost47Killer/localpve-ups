@@ -12,4 +12,11 @@ PVEUPS monitors network UPS devices from a dedicated Debian 13 VM and requests g
 - [Security boundaries](docs/SECURITY.md) · [Engineering audit](docs/AUDIT.md) · [Changelog](CHANGELOG.md)
 - [Verified application run](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49184706305) · [Developer handoff](ai/ACTIVE-HANDOFF.md)
 
-For approved updates, run `clear` followed by `bash ~/pveups-update.sh` from the VM administrator account. Keep deployment keys, enrollment scripts, configuration, backups and operator evidence private.
+Use the direct upgrade guide above for v1.0.0. The channel updater only installs approved releases. Keep deployment keys, enrollment scripts, configuration, backups and operator evidence private.
+
+## Repository layout
+
+- [Current application](src/) contains the controller and HTTPS website.
+- [Tools](tools/) includes offline host cleanup, diagnostics and regression tests.
+- [Updates](updates/) contains the v1.0.0 migration and the ordered upgrade scripts for older appliances.
+- [Archive](archive/) preserves historical installers and test fixtures.

@@ -59,10 +59,10 @@ jobs:
           from pathlib import Path
           s=Path('archive/installers/pveups-installer-v0.3.0.sh').read_text()
           embedded=s.split("<<'PVEUPS_WEB_PYTHON_EOF'\n",1)[1].split('PVEUPS_WEB_PYTHON_EOF\n',1)[0]
-          assert embedded==Path('src/pveups_web.py').read_text()
+          assert embedded==Path('archive/src/pveups_web.py').read_text()
           s=Path('archive/installers/pveups-installer-v0.3.1.sh').read_text()
           embedded=s.split("<<'PVEUPS_WEB_PYTHON_EOF'\n",1)[1].split('PVEUPS_WEB_PYTHON_EOF\n',1)[0]
-          assert embedded==Path('src/pveups_web_v0_3_1.py').read_text()
+          assert embedded==Path('archive/src/pveups_web_v0_3_1.py').read_text()
           print('Both embedded web sources match exactly.')
           PY
       - name: Check local appliance updater syntax
@@ -90,7 +90,7 @@ jobs:
           n=load_update('0.3.4')
           s=Path('archive/installers/pveups-installer-v0.3.0.sh').read_text()
           core=s.split("<<'PVEUPS_PYTHON_EOF'\n",1)[1].split('\nPVEUPS_PYTHON_EOF\n',1)[0]
-          web=Path('src/pveups_web.py').read_text()
+          web=Path('archive/src/pveups_web.py').read_text()
           # Reconstruct only touched anchors using the checked-in common baseline
           # and the v0.3.3 migration; actual local source is tested on the VM.
           core=core.replace("VERSION='0.3.0-lab-web'","VERSION='0.3.3-local-lab-web'")
@@ -113,7 +113,7 @@ jobs:
               exec(compile(code,'migration-'+v,'exec'),ns)
               return ns
           p,q,n=map(load,('0.3.3','0.3.4','0.3.5'))
-          web=Path('src/pveups_web.py').read_text().replace('Version 0.3.0 ·','Version 0.3.2-local ·')
+          web=Path('archive/src/pveups_web.py').read_text().replace('Version 0.3.0 ·','Version 0.3.2-local ·')
           web=p['patch_web'](web)
           web=q['patch_web'](web)
           c,w=n['prepare']("VERSION='0.3.4-local-lab-web'\n",web)
@@ -172,7 +172,7 @@ jobs:
               exec(compile(code,'migration-'+v,'exec'),ns)
               return ns
           p,q,k,n=map(load,('0.3.3','0.3.4','0.3.5','0.4.0'))
-          web=Path('src/pveups_web.py').read_text().replace('Version 0.3.0 ·','Version 0.3.2-local ·')
+          web=Path('archive/src/pveups_web.py').read_text().replace('Version 0.3.0 ·','Version 0.3.2-local ·')
           web=p['patch_web'](web)
           web=q['patch_web'](web)
           web=k['patch_web'](web)
