@@ -81,13 +81,19 @@ def transaction(c, changes, backup, activate, recover, repair=None):
         raise
 
 
-def upgrade(previous, target):
+def upgrade(previous, target, mode=""):
     c = module("pveups")
     w = module("pveups-web")
     w.CORE = c
     c.root()
     c.vm_only()
-    c.administrator()
+    if mode == "--browser":
+        if os.geteuid() != 0 or json.loads((c.CFG / "config.json").read_text()).get("protection") is not False:
+            raise RuntimeError("Browser update requires disabled automatic protection.")
+    elif not mode:
+        c.administrator()
+    else:
+        raise RuntimeError("Unknown migration mode.")
     if (
         previous not in (PREVIOUS, "1.0.0", "1.0.1", "1.0.2")
         or target != c.VERSION
@@ -141,6 +147,7 @@ def upgrade(previous, target):
     changes = {
         c.APP: (BASE / "pveups.py").read_text(),
         w.LIB / "pveups-web.py": (BASE / "pveups-web.py").read_text(),
+        w.LIB / "pveups-update.sh": (BASE.parent / "pveups-update.sh").read_text(),
         c.UNIT: c.SERVICE,
         c.FWUNIT: c.FW_SERVICE,
         SYSTEM / "pveups-web.service": w.WEB_UNIT,
@@ -149,7 +156,7 @@ def upgrade(previous, target):
         config: json.dumps(d, indent=2) + "\n",
         mark: target + "\n",
     }
-    repair = {p: (0o755 if p.suffix == '.py' else 0o644, 0) for p in changes if p not in (config, mark)}
+    repair = {p: (0o700 if p.name == "pveups-update.sh" else 0o755 if p.suffix == '.py' else 0o644, 0) for p in changes if p not in (config, mark)}
     for p in changes:
         try:
             checked(p)
