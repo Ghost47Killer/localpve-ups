@@ -2028,7 +2028,7 @@ def ui_enrollment_panel(csrf, n, result):
         )
     return (
         out
-        + '</div><div class="enrollment-step"><h3>2. Pin and verify</h3><p>Copy the HOST Ed25519 public key and SHA256 fingerprint printed by the trusted console. PVEUPS will test restricted SSH without powering off the host.</p></div>'
+        + '</div><div class="enrollment-step"><h3>2. Pin and verify</h3><p>Copy the single value line from each numbered console section into its matching field. The public key starts with ssh-ed25519; the fingerprint starts with SHA256:. Do not include headings or other text. PVEUPS will test restricted SSH without powering off the host.</p></div>'
     )
 
 
@@ -2270,8 +2270,8 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             csrf,
             "pin",
             hidden("ip", a)
-            + field("hostkey", "HOST Ed25519 public key from trusted console")
-            + field("fingerprint", "HOST SHA256 fingerprint from trusted console")
+            + field("hostkey", "1. HOST Ed25519 public key from trusted console")
+            + field("fingerprint", "2. HOST SHA256 fingerprint from trusted console")
             + check("confirm", "I independently verified this fingerprint"),
             "Pin & verify",
         )

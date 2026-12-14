@@ -515,6 +515,28 @@ def ensure_host_sudo():
     say("[OK] sudo installed.")
 
 
+def show_host_identity(hostkey):
+    import base64
+    import hashlib
+
+    fingerprint = "SHA256:" + base64.b64encode(
+        hashlib.sha256(base64.b64decode(hostkey.split()[1])).digest()
+    ).decode().rstrip("=")
+    say("")
+    say("===== 1. HOST ED25519 PUBLIC KEY =====")
+    say("Copy only the next line into the HOST public key field.")
+    say("")
+    say(hostkey)
+    say("")
+    say("===== 2. HOST SHA256 FINGERPRINT =====")
+    say("Copy only the next line into the HOST fingerprint field.")
+    say("")
+    say(fingerprint)
+    say("")
+    say("===== ENROLLMENT COMPLETE =====")
+    say("Compare the fingerprint on this trusted console, then choose Pin & verify in PVEUPS.")
+
+
 def host_setup(src=None, key=None, target=None):
     root()
     host_only()
@@ -561,9 +583,8 @@ def host_setup(src=None, key=None, target=None):
                 "Existing enrollment differs. Run Host cleanup from Protection → Nodes before enrolling again."
             )
         host_verify(src)
-        say("Existing matching enrollment verified. HOST public key:")
-        say(hostkey)
-        say(capture(["ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub"]))
+        say("Existing matching enrollment verified.")
+        show_host_identity(hostkey)
         return
     for p in (HB, SHELL, RULE, MATCH):
         if p.exists() or p.is_symlink():
@@ -630,10 +651,9 @@ def host_setup(src=None, key=None, target=None):
             HB.rmdir()
         raise
     say(
-        "LIVE RECEIVER: authorized requests initiate graceful shutdown. SSH daemon configuration unchanged.\nCopy this HOST public key from the trusted console:"
+        "LIVE RECEIVER: authorized requests initiate graceful shutdown. SSH daemon configuration unchanged."
     )
-    say(hostkey)
-    say(capture(["ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub"]))
+    show_host_identity(hostkey)
 
 
 def managed_receiver():
@@ -734,6 +754,7 @@ ARM=Path('/run/pveups-host-armed')
         verify_ssh_policy,
         host_verify,
         ensure_host_sudo,
+        show_host_identity,
         host_setup,
         managed_receiver,
         host_remove,
@@ -1827,12 +1848,31 @@ def selftest():
                     ["-n -- /usr/bin/systemctl poweroff"],
                 )
 
+        def test_host_identity_output(self):
+            import base64
+            import hashlib
+
+            key = "ssh-ed25519 " + base64.b64encode(b"fixture key").decode()
+            fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(b"fixture key").digest()).decode().rstrip("=")
+            with patch("__main__.say") as output:
+                show_host_identity(key)
+            lines = [call.args[0] for call in output.call_args_list]
+            self.assertEqual(lines.count(key), 1)
+            self.assertEqual(lines.count(fingerprint), 1)
+            for value in (key, fingerprint):
+                index = lines.index(value)
+                self.assertEqual(lines[index - 1], "")
+                self.assertEqual(lines[index + 1], "")
+
         def test_enrollment_payload(self):
             payload = enrollment_text("10.0.0.1", "10.0.0.2", "ssh-ed25519 TESTKEY")
             self.assertIn("10.0.0.1", payload)
             self.assertIn("10.0.0.2", payload)
             self.assertIn("ssh-ed25519 TESTKEY", payload)
             self.assertIn("yes('Authorize this controller key to request real poweroff?',True)", payload)
+            self.assertIn("def show_host_identity(", payload)
+            self.assertIn("1. HOST ED25519 PUBLIC KEY", payload)
+            self.assertIn("2. HOST SHA256 FINGERPRINT", payload)
             self.assertIn("sudo -v", payload)
             self.assertIn("sudo -- /usr/bin/python3 -I", payload)
             self.assertNotIn("def monitor(", payload)

@@ -70,7 +70,7 @@ bash pveups-host-cleanup.sh
 
 4. Verify the physical host identity before typing `REMOVE`. The script has no controller address or target binding. It checks both ordinary and old lab enrollments. It needs the installed Python 3 and local system tools only. Review all conflicts, including missing validators. Resolve unexpected contents manually and rerun after an interruption. Validate SSH access from a second session before leaving the console.
 5. Add the same hostname and IPv4 again. PVEUPS generates a fresh dedicated controller key pair. Run the new connecting script on that host. For an interrupted attempt, clean partial host files and retry **Generate connecting script**. Remove and add the record again to discard a damaged controller key.
-6. Enter the HOST Ed25519 public key and the complete `SHA256:…` fingerprint printed on the trusted console. Independently compare the fingerprint using the command below. Confirm it and choose **Pin & verify**. After OS replacement treat the key as new. Investigate any unexplained change before accepting it.
+6. Copy only the value line from each numbered section of the trusted console: 1. HOST ED25519 PUBLIC KEY (starts with `ssh-ed25519`); 2. HOST SHA256 FINGERPRINT (starts with `SHA256:`). Do not copy the headings or metadata. For older enrollment scripts copy only the fingerprint token from the ssh-keygen output. Independently compare the fingerprint using the command below. Confirm it and choose **Pin & verify**. After OS replacement treat the key as new. Investigate any unexplained change before accepting it.
 
 ```bash
 ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub

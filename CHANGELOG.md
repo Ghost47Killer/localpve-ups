@@ -2,6 +2,8 @@
 
 ## 1.0.0 — live shutdown, physical acceptance pending
 
+- Separate enrollment public key and fingerprint into numbered, blank-line-delimited copy sections and match web form labels; omit fingerprint metadata.
+
 - Fresh installations use admin/password with a mandatory server-enforced password change, restricted setup session and credential-bound session invalidation. Preserve existing passwords and random console recovery.
 
 - Default the generated host enrollment confirmation to Yes; retain explicit confirmation for actual shutdown and protection activation.
