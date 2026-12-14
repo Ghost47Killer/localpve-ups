@@ -510,6 +510,49 @@ def verify_receiver(d, n):
     )
 
 
+def receiver_label(n):
+    if not n.get("hostkey", n.get("pinned", False)):
+        return "Host key missing"
+    return {"live": "Verified", "legacy": "Legacy receiver", "unverified": "Verification failed"}.get(n.get("receiver"), "Verification required")
+
+
+def cluster_receiver_report(d, name):
+    members = [n for n in d["nodes"] if n.get("cluster") == name]
+    if name not in d.get("clusters", {}) or not members:
+        fail("Select an existing nonempty cluster.")
+    if not firewall_ok():
+        fail("Restore the managed firewall first.")
+    try:
+        statuses = json.loads(monitor_command("verify-cluster-receivers", name, timeout=45))
+    except (ValueError, OSError, sp.SubprocessError):
+        fail("Receiver check unavailable. No shutdown sent. Check the controller service and retry verification.")
+    if not isinstance(statuses, dict) or set(statuses) != {n["ip"] for n in members} or any(v not in ("live", "legacy", "unverified") for v in statuses.values()):
+        fail("Invalid receiver verification report. No shutdown sent.")
+    if any(not n.get("hostkey") and statuses[n["ip"]] != "unverified" for n in members):
+        fail("Invalid receiver verification report. No shutdown sent.")
+    changed = False
+    for n in members:
+        if n.get("receiver") != statuses[n["ip"]]:
+            n["receiver"] = statuses[n["ip"]]
+            changed = True
+    if changed:
+        save_config(d)
+    rows = [dict(name=n["name"], ip=n["ip"], status=receiver_label(n), ready=bool(n.get("hostkey") and n.get("receiver") == "live")) for n in members]
+    ready = all(r["ready"] for r in rows)
+    coordinated = core().cluster_mode(d, name) == "coordinated"
+    topology = "Not required for independent mode"
+    if coordinated and ready:
+        try:
+            topology = monitor_command("verify-cluster", name, timeout=45)
+        except (ValueError, OSError, sp.SubprocessError):
+            topology = "FAIL — cluster topology check unavailable."
+    elif coordinated:
+        topology = "Not checked — resolve receiver failures first."
+    passed = ready and (not coordinated or topology.startswith("PASS —"))
+    testing_save([dict(scenario="Verify cluster " + name, status="PASS" if passed else "FAIL", events=[r["name"] + " · " + r["ip"] + " — " + r["status"] for r in rows] + [topology, "No shutdown sent."])])
+    return dict(cluster_verification=True, cluster=name, rows=rows, passed=passed, topology=topology, changed=changed)
+
+
 def manual_cluster_shutdown(d, f, name, native=False):
     if name not in d.get("clusters", {}) or not any(n.get("cluster") == name for n in d["nodes"]):
         fail("Select an existing nonempty cluster.")
@@ -519,7 +562,9 @@ def manual_cluster_shutdown(d, f, name, native=False):
         fail("Restore the managed firewall first.")
     members = [n for n in d["nodes"] if n.get("cluster") == name]
     if not native and any(not n.get("hostkey") or n.get("receiver") != "live" for n in members):
-        fail("Verify every cluster receiver in Testing before requesting shutdown.")
+        blocked = [n for n in members if not n.get("hostkey") or n.get("receiver") != "live"]
+        detail = "; ".join(n["name"] + " (" + n["ip"] + "): " + receiver_label(n) for n in blocked[:2])
+        fail("No shutdown sent. " + str(len(blocked)) + " cluster member(s) need verification. " + detail[:155] + ". Use Verify cluster in Proxmox management.")
     if native and not any(n.get("hostkey") and n.get("receiver") == "live" for n in members):
         fail("No previously verified pinned receiver in this cluster.")
     d["revision"] = secrets.token_hex(16)
@@ -847,6 +892,9 @@ def testing_panel(csrf, s):
             True,
             not n["pinned"],
         )
+    for name in cluster_order(s):
+        if any(n.get("cluster") == name for n in s["nodes"]):
+            p += form(csrf, "verify_cluster", hidden("name", name), "Verify cluster " + name, "secondary", True)
     p += '</section></div><section class="test-card" id="actual-shutdown"><h2>Actual shutdown</h2><p class="critical">This requests real graceful poweroff of a selected host or cluster. Schedule downtime first.</p>'
     nodes = [
         (n["ip"], n["name"] + " · " + n["ip"])
@@ -859,7 +907,7 @@ def testing_panel(csrf, s):
                 nodes.append(("cluster:" + name, "Cluster " + name + " — " + ", ".join(members)))
                 nodes.append(("cluster-native:" + name, "NATIVE EMERGENCY " + name + " (quorum/guest risk) — " + ", ".join(members)))
         p += select("shutdown_target", "Target Proxmox node or cluster", nodes, nodes[0][0])
-        p += '<p class="muted">Unverified receivers will be checked before poweroff. A missing host key must be pinned first.</p>'
+        p += '<p class="muted">Individual hosts can be checked before poweroff. For cluster shutdown, first verify all members using Verify cluster. A missing host key must be pinned first.</p>'
         p += '<button type="button" class="danger" id="shutdown-open"' + ("" if s["firewall"] else " disabled") + '>Shut down selected target</button>'
         p += (
             '<dialog id="shutdown-dialog" aria-labelledby="shutdown-title"><h2 id="shutdown-title">Confirm actual shutdown?</h2>'
@@ -1037,10 +1085,7 @@ def perform(action, f):
         save_config(d)
         return "UPS removed. Automatic protection is off. Review and enable it again."
     if action == "verify_cluster":
-        name = f.get("name", "")
-        if name not in d.get("clusters", {}) or c.cluster_mode(d, name) != "coordinated":
-            fail("Select a coordinated cluster.")
-        return monitor_command("verify-cluster", name, timeout=45)
+        return cluster_receiver_report(d, f.get("name", ""))
     if action == "save_assignments":
         return save_node_assignments(d, f)
     if action == "save_cluster":
@@ -1584,6 +1629,12 @@ small,.small{font-size:11px}
 section.error{border-color:var(--danger)}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}
 .summary-grid{grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:10px}
+.action-message{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;padding:8px 0}
+.cluster-readiness{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin:8px 0}
+.cluster-members{display:grid;gap:5px;margin:8px 0}
+.cluster-member{display:grid;grid-template-columns:minmax(90px,1fr) minmax(95px,auto) auto;gap:10px;align-items:center;padding:8px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.cluster-member small{display:block}
+@media(max-width:550px){.cluster-member{grid-template-columns:1fr auto}.cluster-member>span:nth-child(2){grid-row:2;grid-column:1/-1}}
 .tile{padding:10px 13px;background:var(--panel);border:1px solid var(--line);border-radius:7px;min-width:0}
 .metric{font-size:21px;font-weight:660;margin:3px 0}
 .row,.actions,.toolbar,.panelhead{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
@@ -2219,6 +2270,7 @@ def ui_action_route(action, requested=""):
         "test_ups_all": ("testing", "ups"),
         "test_ups": ("ups", "testing"),
         "test_node": ("nodes", "testing"),
+        "verify_cluster": ("nodes", "testing"),
         "policy": ("policy", "settings"),
     }
     if action in allowed:
@@ -2323,13 +2375,20 @@ def cluster_panel(csrf, s):
     out = '<section id="cluster-management"><h2>Proxmox clusters</h2><p>Groups are configured locally in UPS Control. No Corosync, quorum or HA settings are changed.</p>'
     for name in cluster_order(s):
         mode = s["clusters"][name]
-        members = [n["name"] + " · " + n["ip"] for n in s["nodes"] if n.get("cluster") == name]
-        out += '<section class="cluster-card"><div class="panelhead"><h3>Cluster ' + esc(name) + '</h3><span>' + str(len(members)) + ' nodes</span></div><p>' + esc(", ".join(members) or "No members") + "</p>"
+        members = [n for n in s["nodes"] if n.get("cluster") == name]
+        count = sum(bool(n.get("pinned") and n.get("receiver") == "live") for n in members)
+        out += '<section class="cluster-card"><div class="panelhead"><h3>Cluster ' + esc(name) + '</h3><span>' + str(len(members)) + ' nodes</span></div>'
         if members:
-            out += '<div class="actions">' + shutdown_button("cluster:" + name, "Shut down cluster", s.get("firewall", False)) + '</div>'
+            out += '<div class="cluster-readiness"><strong>' + str(count) + ' / ' + str(len(members)) + ' receivers verified</strong><small class="muted">Saved verification, not live power status.</small></div><div class="cluster-members">'
+            for n in members:
+                good = n.get("pinned") and n.get("receiver") == "live"
+                out += '<div class="cluster-member"><span><strong>' + esc(n["name"]) + '</strong><small>' + esc(n["ip"]) + '</small></span><span class="' + ("good" if good else "warn") + '">' + esc(receiver_label(n)) + '</span>' + ui_button("Manage", "node-" + n["ip"]) + '</div>'
+            out += '</div><div class="actions">' + form(csrf, "verify_cluster", hidden("name", name), "Verify cluster", "secondary", True) + shutdown_button("cluster:" + name, "Shut down cluster", s.get("firewall", False) and count == len(members)) + '</div>'
+            if count != len(members):
+                out += '<p class="muted">Verify every member before cluster shutdown is available.</p>'
+        else:
+            out += '<p class="muted">No members</p>'
         out += '<details><summary>Cluster settings</summary>' + cluster_form(csrf, name, mode) + "</details>"
-        if members and isinstance(mode, dict) and mode.get("mode") == "coordinated":
-            out += form(csrf, "verify_cluster", hidden("name", name), "Verify cluster (read-only)", "secondary", True)
         if not members:
             out += form(csrf, "remove_cluster", hidden("name", name) + check("confirm", "Confirm removal"), "Remove empty cluster", "danger")
         out += "</section>"
@@ -2367,15 +2426,24 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     issues = missing(s)
     out = ""
     msg, _, technical = msg.partition("\nTechnical details\n")
-    if msg:
+    if isinstance(result, dict) and result.get("cluster_verification"):
+        passed = result["passed"]
+        out += '<section id="ui-action-result" class="result' + ("" if passed else " error") + '"><div class="panelhead"><h2>' + ("Cluster verification passed" if passed else "Cluster needs attention") + '</h2><button type="button" id="ui-dismiss-result" class="secondary">Dismiss</button></div><p><strong>' + esc(result["cluster"]) + '</strong> · No shutdown sent.</p><div class="cluster-members">'
+        for row in result["rows"]:
+            out += '<div class="cluster-member"><span><strong>' + esc(row["name"]) + '</strong><small>' + esc(row["ip"]) + '</small></span><span class="' + ("good" if row["ready"] else "warn") + '">' + esc(row["status"]) + '</span>' + ui_button("Manage", "node-" + row["ip"]) + '</div>'
+        out += '</div><p>' + esc(result["topology"]) + '</p>'
+        if result["changed"]:
+            out += '<p class="muted">Verification status updated. Automatic protection is off; review and re-enable it explicitly.</p>'
+        out += '<a href="#nodes">Proxmox management</a></section>'
+    elif msg:
         out += (
             '<section id="ui-action-result" class="result'
             + (" error" if error else "")
             + '"><div class="panelhead"><h2>'
             + ("Action failed" if error else "Result")
-            + '</h2><button type="button" id="ui-dismiss-result" class="secondary" aria-label="Dismiss result">Dismiss</button></div><pre id="local-action-result">'
+            + '</h2><button type="button" id="ui-dismiss-result" class="secondary" aria-label="Dismiss result">Dismiss</button></div><div id="local-action-result" class="action-message" role="status">'
             + esc(msg)
-            + "</pre>"
+            + "</div>"
             + (
                 "<details><summary>Technical details</summary><pre>"
                 + esc(technical)
@@ -3572,7 +3640,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             )
             if initial:
                 return self.send(initial_password_page(csrf, message), 422)
-            if action == "manual_shutdown":
+            if action == "manual_shutdown" and not message.startswith("No shutdown sent."):
                 message += " Check the host independently before sending another request."
             return self.render_dashboard(csrf, message, True)
 
