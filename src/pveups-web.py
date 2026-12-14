@@ -428,6 +428,15 @@ def fresh_save_network(action, d, f):
             fail(
                 "Keep the current browser address in the allowlist. Add the new network before switching clients."
             )
+        previous = [ipaddress.IPv4Network(net) for net in old["clients"].split(",")]
+        proposed = [ipaddress.IPv4Network(net) for net in new["clients"].split(",")]
+        # Normalized networks are collapsed: a previously allowed range is
+        # retained only if it is wholly covered by the proposed allowlist.
+        if any(not any(net.subnet_of(allowed) for allowed in proposed) for net in previous):
+            if f.get("previous_clients") != old["clients"]:
+                fail("The allowlist changed. Refresh before removing access.")
+            if f.get("remove_review") != "yes" or f.get("remove_confirm") != "yes":
+                fail("Complete both confirmations before removing allowed access.")
     elif action == "save_ssh":
         if f.get("enabled") not in ("yes", "no"):
             fail("Choose a valid SSH setting.")
@@ -526,11 +535,10 @@ def manual_cluster_shutdown(d, f, name, native=False):
 
 
 def manual_shutdown(d, f):
-    # Require fresh administrator authorization for every manual target.
+    # Authenticated administrator session and CSRF are checked by the web handler.
+    # Both explicit confirmations are required for every manual target.
     if f.get("review") != "yes" or f.get("confirm") != "yes":
         fail("Complete both shutdown confirmations.")
-    if not check_password(f.get("current", ""), auth_record()):
-        fail("Current administrator password required.")
     raw = f.get("ip", "")
     if raw.startswith("cluster-native:"):
         return manual_cluster_shutdown(d, f, raw[15:], native=True)
@@ -863,7 +871,6 @@ def testing_panel(csrf, s):
             '<p class="critical">This is a real shutdown, not a simulation. Normal cluster requests follow the configured mode and deadline. Native emergency requests bypass the guest-first barrier; guests may be forcibly stopped and quorum may be lost.</p>'
             + form(csrf, "manual_shutdown", hidden("ip", "") + hidden("revision", s.get("revision", "")) + hidden("review", "") + hidden("confirm", "")
                    + '<p id="shutdown-step" role="status">Step 1 of 2 — Review the target.</p>'
-                   + '<div id="shutdown-password" hidden>' + field("current", "Current administrator password", "", "password") + '</div>'
                    + '<button type="button" class="secondary" id="shutdown-cancel" autofocus>Cancel</button>'
                    + '<button type="button" class="danger" id="shutdown-next">Continue</button>',
                    "Confirm shutdown", "danger") + "</dialog>"
@@ -2609,6 +2616,8 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             "save_management",
             select("management", "Current management interface", choices, selected)
             + field("clients", "Authorized management IPv4 addresses / networks", st["clients"])
+            + hidden("previous_clients", st["clients"])
+            + hidden("remove_review", "") + hidden("remove_confirm", "")
             + '<div id="allowlist-editor" hidden><p class="muted">Add an individual IPv4 address or a CIDR network. Existing access is retained until you apply changes.</p><div id="allowlist-rows"></div><button type="button" class="secondary" id="allowlist-add">+ Add IP / network</button><p id="allowlist-message" role="status"></p></div>'
             + check("confirm", "Apply with console access"),
             "Apply network settings",
@@ -2967,11 +2976,11 @@ document.addEventListener('click',e=>{
 });
 const shutdownDialog=document.getElementById('shutdown-dialog');
 if(shutdownDialog){
- const opener=document.getElementById('shutdown-open'), target=document.querySelector('[name=shutdown_target]'), cancel=document.getElementById('shutdown-cancel'), form=shutdownDialog.querySelector('form'), submit=form.querySelector('button[type=submit]'), next=document.getElementById('shutdown-next'), password=document.getElementById('shutdown-password'), step=document.getElementById('shutdown-step');
+ const opener=document.getElementById('shutdown-open'), target=document.querySelector('[name=shutdown_target]'), cancel=document.getElementById('shutdown-cancel'), form=shutdownDialog.querySelector('form'), submit=form.querySelector('button[type=submit]'), next=document.getElementById('shutdown-next'), step=document.getElementById('shutdown-step');
  let sending=false,trigger=null;
  function reset(){
   sending=false;form.reset();form.elements.review.value='';form.elements.confirm.value='';
-  form.elements.current.disabled=true;password.hidden=true;submit.hidden=true;submit.disabled=true;next.hidden=false;
+  submit.hidden=true;submit.disabled=true;next.hidden=false;
   step.textContent='Step 1 of 2 — Review the target.';
  }
  function open(value,button){
@@ -2991,15 +3000,15 @@ if(shutdownDialog){
   if(button&&!button.disabled)open(button.dataset.shutdownTarget,button);
  });
  next.addEventListener('click',()=>{
-  form.elements.review.value='yes';next.hidden=true;password.hidden=false;
-  form.elements.current.disabled=false;submit.hidden=false;submit.disabled=false;
-  step.textContent='Step 2 of 2 — Enter the administrator password and confirm actual shutdown.';
-  form.elements.current.focus();
+  form.elements.review.value='yes';next.hidden=true;
+  submit.hidden=false;submit.disabled=false;
+  step.textContent='Step 2 of 2 — Final confirmation: send actual shutdown requests now?';
+  cancel.focus();
  });
  cancel.addEventListener('click',()=>shutdownDialog.close());
  shutdownDialog.addEventListener('close',()=>{if(!sending){reset();if(trigger?.isConnected)trigger.focus();}trigger=null;});
  form.addEventListener('submit',e=>{
-  if(!shutdownDialog.open||sending||e.submitter!==submit||form.elements.review.value!=='yes'||!form.elements.current.value){e.preventDefault();return;}
+  if(!shutdownDialog.open||sending||e.submitter!==submit||form.elements.review.value!=='yes'){e.preventDefault();return;}
   sending=true;form.elements.confirm.value='yes';submit.disabled=true;
  });
 }
@@ -3025,7 +3034,21 @@ if(allowEditor){
  for(const value of initial)row(value);
  if(!initial.length)row('');
  add.addEventListener('click',()=>{if(rows.children.length<16)row('',true);});
- form.addEventListener('submit',sync);allowEditor.hidden=false;
+ form.addEventListener('submit',event=>{
+  sync();form.elements.remove_review.value='';form.elements.remove_confirm.value='';
+  const removed=initial.filter(net=>!values().includes(net));
+  if(removed.length){
+   // Conservative review of edited or removed rows; the broker independently checks actual address coverage.
+   if(!window.confirm('Review removed or changed allowlist entries:\n'+removed.join('\n')+'\nContinue?')){
+    event.preventDefault();return;
+   }
+   form.elements.remove_review.value='yes';
+   if(!window.confirm('Final confirmation: apply changes that may revoke management access?')){
+    form.elements.remove_review.value='';event.preventDefault();return;
+   }
+   form.elements.remove_confirm.value='yes';
+  }
+ });allowEditor.hidden=false;
 }
 const removeDialog=document.getElementById('remove-node-dialog');
 if(removeDialog){
