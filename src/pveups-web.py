@@ -21,6 +21,7 @@ import re
 import secrets
 import socket
 import ssl
+import stat
 import struct
 import subprocess as sp
 import sys
@@ -2084,6 +2085,9 @@ body.workspace>header{position:fixed;inset:0 auto 0 0;width:224px;display:flex;f
 .workspace input,.workspace select,.workspace textarea{border-radius:7px;padding:8px 10px}
 .workspace input[type=checkbox]{padding:0}
 .workspace .settings-grid{gap:16px}
+#browser-update-progress{width:100%;height:8px;accent-color:var(--accent);margin:8px 0}
+#browser-update-log{max-height:240px}
+#browser-update-status{font-weight:600;margin-top:12px}
 .workspace .settings-grid>div>section{margin:0}
 .workspace .cluster-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:14px}
 .workspace .dashboard-group{background:var(--field);border:1px solid var(--line);border-radius:9px;padding:13px;min-width:0}
@@ -3014,7 +3018,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + '<p class="muted">Dashboard refresh: 5 seconds. Optional voltage and load readings: every 30 seconds. Saving settings preserves monitoring and disables automatic protection.</p></section></div>'
     )
     out += (
-        '<div data-settings-tile="backups" id="backups"><section><h2>Backup &amp; updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.2</strong></div><div class="settingsrow"><span>Update source</span><strong>GitHub main · verified development</strong></div><p class="muted">Only exact passing GitHub revisions with verified SHA-256 files can be installed. Disable automatic protection before installation. Backup restoration still requires the VM console.</p><div id="browser-update-status" role="status">Checking updater status…</div><div class="actions">'
+        '<div data-settings-tile="backups" id="backups"><section><h2>Backup &amp; updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.2</strong></div><div class="settingsrow"><span>Update source</span><strong>GitHub main · verified development</strong></div><p class="muted">Only exact passing GitHub revisions with verified SHA-256 files can be installed. Disable automatic protection before installation. Backup restoration still requires the VM console.</p><div id="browser-update-status" role="status">Checking updater status…</div><progress id="browser-update-progress" aria-label="Update operation progress" hidden></progress><p id="browser-update-phase" class="muted small"></p><div class="actions">'
         + form(csrf, "start_update", hidden("mode", "check"), "Check for updates", "secondary", True).replace("<form ", '<form id="update-check-form" ', 1)
         + ui_button("Install update", "install-update", True)
         + '</div><details><summary>Update progress and details</summary><pre id="browser-update-log">No update operation recorded.</pre></details>'
@@ -3339,7 +3343,7 @@ function route(){
  if(page==='events')document.dispatchEvent(new Event('ups-control-events-open'));
 }
 window.addEventListener('hashchange',route);route();
-const updateStatus=document.getElementById('browser-update-status'),updateForm=document.getElementById('update-check-form'),updateLog=document.getElementById('browser-update-log');
+const updateStatus=document.getElementById('browser-update-status'),updateForm=document.getElementById('update-check-form'),updateLog=document.getElementById('browser-update-log'),updateProgress=document.getElementById('browser-update-progress'),updatePhase=document.getElementById('browser-update-phase');
 if(updateStatus&&updateForm&&updateLog){
  let updating=false;
  async function updatePoll(){
@@ -3355,6 +3359,8 @@ if(updateStatus&&updateForm&&updateLog){
    updateStatus.textContent=lines[d.state]||'Update status unavailable.';
    updateStatus.className=d.state==='failed'?'warn':d.state==='running'?'muted':'good';
    updateLog.textContent=d.log||'No update operation recorded.';
+   if(updateProgress)updateProgress.hidden=!d.busy;
+   if(updatePhase){const phases=d.log.split('\n').filter(l=>l.startsWith('===== '));updatePhase.textContent=d.busy?(phases.at(-1)||'Starting verified updater…').replace(/=/g,'').trim():'';}
    updateForm.querySelector('button').disabled=d.busy||!d.available;
    const install=document.querySelector('[data-dialog="install-update"]');if(install)install.disabled=d.busy||!d.available;
   }catch{updateStatus.textContent='Waiting for controller response. If the website restarted, sign in again.';}
