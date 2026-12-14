@@ -17,3 +17,6 @@ The pinned regression passed and the one-time verified launcher bootstrap is in 
 
 ## Development
 Canonical src/pveups.py, src/pveups-web.py, pveups-install.sh, pveups-update.sh, updates/pveups-upgrade.py. Keep archived installers and migrations. Run tools/checksums.py after changes, verify manifest, self-tests, tools/test-release.py, tools/test-removal.py, tools/test-telemetry-browser.py and full GitHub workflow. Never expose real host addresses, keys, credentials or raw journals in public repository. Do not modify quorum, HA or guest configuration. Use minimal host receiver and no automatic retry of ambiguous shutdown.
+
+## Cluster/node policies — development branch only
+First implementation adds operator-defined cluster inventory, manual whole-group native shutdown, per-node UPS selection and threshold overrides, disabled individual automatic triggers, durable per-node incident state and tests. Coordinated guest-first receiver work and bare-metal controller support are not yet included in this commit. Do not merge or deploy until the complete development candidate passes regression and physical acceptance.

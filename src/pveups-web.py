@@ -169,6 +169,10 @@ def validate_draft(d):
             fail("Invalid hosting-node value.")
         if n.get("hostkey"):
             core().keyline(n["hostkey"])
+    try:
+        core().validate_scopes(d)
+    except (RuntimeError, KeyError, ValueError, TypeError) as e:
+        fail(str(e))
     return d
 
 
@@ -285,10 +289,11 @@ def sanitized(d):
             for u in d["ups"]
         ],
         "nodes": [
-            {k: n[k] for k in ("ip", "name", "local", "receiver", "enrollment_id") if k in n}
+            {k: n[k] for k in ("ip", "name", "local", "receiver", "enrollment_id", "cluster", "policy_mode", "ups_ips", "charge", "runtime") if k in n}
             | {"pinned": bool(n.get("hostkey"))}
             for n in d["nodes"]
         ],
+        "clusters": d.get("clusters", {}),
         "policy": {k: d[k] for k in POLICY},
         "protection": d.get("protection") is True,
         "monitor_enabled": d.get("monitor_enabled", True),
@@ -484,8 +489,31 @@ def verify_receiver(d, n):
     )
 
 
+def manual_cluster_shutdown(d, f, name):
+    if name not in d.get("clusters", {}) or not any(n.get("cluster") == name for n in d["nodes"]):
+        fail("Select an existing nonempty cluster.")
+    if f.get("confirm") != "yes" or not d.get("revision") or f.get("revision") != d["revision"]:
+        fail("Confirm cluster shutdown on the current configuration.")
+    if not firewall_ok():
+        fail("Restore the managed firewall first.")
+    members = [n for n in d["nodes"] if n.get("cluster") == name]
+    if any(not n.get("hostkey") or n.get("receiver") != "live" for n in members):
+        fail("Verify every cluster receiver in Testing before requesting shutdown.")
+    d["revision"] = secrets.token_hex(16)
+    write_config(d)
+    try:
+        result = json.loads(monitor_command("manual-cluster-internal", name, timeout=90))
+        events = [str(a) + " — " + str(status) for a, status in result]
+    except (ValueError, OSError, sp.SubprocessError):
+        events = ["DELIVERY UNCONFIRMED — inspect every cluster member; no automatic retry."]
+    return testing_save([dict(scenario="Actual cluster shutdown: " + name, status="Review per-node delivery", events=events)])
+
+
 def manual_shutdown(d, f):
-    a = addr(f.get("ip", ""))
+    raw = f.get("ip", "")
+    if raw.startswith("cluster:"):
+        return manual_cluster_shutdown(d, f, raw[8:])
+    a = addr(raw)
     n = find(d["nodes"], a)
     if f.get("confirm") != "yes":
         fail("Confirm actual shutdown.")
@@ -792,15 +820,19 @@ def testing_panel(csrf, s):
             True,
             not n["pinned"],
         )
-    p += '</section></div><section class="test-card" id="actual-shutdown"><h2>Actual shutdown</h2><p class="critical">This requests immediate graceful poweroff of one real host and its guests. Schedule downtime first.</p>'
+    p += '</section></div><section class="test-card" id="actual-shutdown"><h2>Actual shutdown</h2><p class="critical">This requests real graceful poweroff of a selected host or cluster. Schedule downtime first.</p>'
     nodes = [
         (n["ip"], n["name"] + " · " + n["ip"])
         for n in s["nodes"]
     ]
     if nodes:
-        p += select("shutdown_target", "Target Proxmox node", nodes, nodes[0][0])
+        for name in sorted(s.get("clusters", {})):
+            members = [n["name"] + " · " + n["ip"] for n in s["nodes"] if n.get("cluster") == name]
+            if members:
+                nodes.append(("cluster:" + name, "Cluster " + name + " — " + ", ".join(members)))
+        p += select("shutdown_target", "Target Proxmox node or cluster", nodes, nodes[0][0])
         p += '<p class="muted">Unverified receivers will be checked before poweroff. A missing host key must be pinned first.</p>'
-        p += '<button type="button" class="danger" id="shutdown-open"' + ("" if s["firewall"] else " disabled") + '>Shut down selected node</button>'
+        p += '<button type="button" class="danger" id="shutdown-open"' + ("" if s["firewall"] else " disabled") + '>Shut down selected target</button>'
         p += (
             '<dialog id="shutdown-dialog" aria-labelledby="shutdown-title"><h2 id="shutdown-title">Confirm actual shutdown?</h2>'
             '<p>Power off <strong id="shutdown-target-name"></strong> and its guests now?</p>'
@@ -914,6 +946,20 @@ def perform(action, f):
         d["ups"] = [u for u in d["ups"] if u["ip"] != a]
         save_config(d)
         return "UPS removed."
+    if action == "save_cluster":
+        name = f.get("name", "").strip()
+        d.setdefault("clusters", {})[name] = f.get("mode", "")
+        save_config(d)
+        return "Cluster saved. Automatic protection is off."
+    if action == "remove_cluster":
+        name = f.get("name", "")
+        if f.get("confirm") != "yes" or name not in d.get("clusters", {}):
+            fail("Confirm removal of an existing cluster.")
+        if any(n.get("cluster") == name for n in d["nodes"]):
+            fail("Move members to standalone or another cluster before removing.")
+        del d["clusters"][name]
+        save_config(d)
+        return "Empty cluster removed."
     if action == "save_node":
         a = addr(f["ip"])
         old = next((n for n in d["nodes"] if n["ip"] == a), {})
@@ -924,6 +970,12 @@ def perform(action, f):
             "hostkey": old.get("hostkey", ""),
             "enrollment_id": old.get("enrollment_id", secrets.token_hex(16)),
         }
+        n["cluster"] = f.get("cluster", old.get("cluster", ""))
+        n["policy_mode"] = f.get("policy_mode", old.get("policy_mode", "global"))
+        n["ups_ips"] = [addr(a.strip()) for a in f["ups_ips"].split(",") if a.strip()] if "ups_ips" in f else old.get("ups_ips", [])
+        if n["policy_mode"] == "custom":
+            n["charge"] = c.number(f.get("charge", old.get("charge", d["charge"])), 1, 100)
+            n["runtime"] = c.number(f.get("runtime", old.get("runtime", d["runtime"])), 1, 120)
         d["nodes"] = replace(d["nodes"], n)
         if old.get("receiver"):
             n["receiver"] = old["receiver"]
@@ -1070,12 +1122,14 @@ def broker():
                     if req["action"] != "remove_node":
                         fail("Another operation is running; retry when it finishes.")
                     lock.seek(0)
-                    manual = lock.read() == addr(req["fields"]["ip"])
+                    marker = lock.read()
+                    manual = marker.startswith("cluster:") or marker == addr(req["fields"]["ip"])
                     fcntl.flock(lock, fcntl.LOCK_EX)
                 c.finish_removal()
                 lock.truncate(0)
                 if req["action"] == "manual_shutdown":
-                    lock.write(addr(req["fields"]["ip"]))
+                    target = req["fields"]["ip"]
+                    lock.write(target if target.startswith("cluster:") else addr(target))
                     lock.flush()
                 try:
                     result = perform(req["action"], req["fields"])
@@ -1927,15 +1981,24 @@ def ups_form(csrf, u=None, version="3"):
     return out.replace("</form>", '<pre class="local-probe-result" hidden></pre></form>', 1)
 
 
-def node_form(csrf, n=None):
+def node_form(csrf, n=None, s=None):
     n = n or {}
+    s = s or {}
+    groups = [("", "Standalone")] + [(k, k) for k in sorted(s.get("clusters", {}))]
+    p = s.get("policy", POLICY)
+    choices = ", ".join(u["name"] + " (" + u["ip"] + ")" for u in s.get("ups", []))
     return form(
         csrf,
         "save_node",
         '<div class="grid">'
         + field("name", "Node name", n.get("name", ""))
         + field("ip", "Proxmox IPv4", n.get("ip", ""))
-        + "</div>"
+        + select("cluster", "Cluster membership", groups, n.get("cluster", ""))
+        + select("policy_mode", "Automatic policy", [("global", "Global thresholds"), ("custom", "Node thresholds"), ("disabled", "Monitor only")], n.get("policy_mode", "global"))
+        + field("ups_ips", "Assigned UPS IPs (comma separated; blank = ANY UPS)", ", ".join(n.get("ups_ips", [])), required=False)
+        + field("charge", "Node battery threshold (%)", n.get("charge", p["charge"]), "number")
+        + field("runtime", "Node runtime threshold (minutes)", n.get("runtime", p["runtime"]), "number")
+        + "</div><p class=\"muted\">Configured UPS units: " + esc(choices or "None") + ". Custom thresholds apply only in Node thresholds mode; poll, confirmation and loss timeout are global.</p>"
         + check("local", "This physical host runs the PVEUPS VM", n.get("local", False)),
         "Save node" if n else "Save & generate script",
     )
@@ -2007,7 +2070,7 @@ def ui_action_route(action, requested=""):
         ("testing", ("testing_run", "testing_history", "manual_shutdown")),
         ("events", ("logs",)),
         ("ups", ("save_ups", "remove_ups")),
-        ("nodes", ("save_node", "remove_node", "enroll", "download_cleanup", "pin")),
+        ("nodes", ("save_node", "remove_node", "enroll", "download_cleanup", "pin", "save_cluster", "remove_cluster")),
         ("policy", ("enable_protection", "disable_protection")),
         ("settings", ("save_management", "save_ssh", "backup", "backups", "password")),
     ]:
@@ -2076,6 +2139,16 @@ def ui_enrollment_panel(csrf, n, result):
     )
 
 
+def cluster_panel(csrf, s):
+    out = '<section id="cluster-management"><h2>Proxmox clusters</h2><p>Groups are configured locally in UPS Control. No Corosync, quorum or HA settings are changed.</p>'
+    for name, mode in sorted(s.get("clusters", {}).items()):
+        members = [n["name"] for n in s["nodes"] if n.get("cluster") == name]
+        out += "<h3>" + esc(name) + "</h3><p>" + esc(", ".join(members) or "No members") + "</p>"
+        if not members:
+            out += form(csrf, "remove_cluster", hidden("name", name) + check("confirm", "Confirm removal"), "Remove empty cluster", "danger")
+    return out + form(csrf, "save_cluster", field("name", "Cluster name (letters, digits, hyphen or underscore)") + select("mode", "Shutdown policy", [("independent", "Independent (manual whole-cluster shutdown available)")], "independent"), "Save cluster") + "</section>"
+
+
 def dashboard_nodes(s):
     out = (
         '<section class="tile" id="dashboard-nodes"><div class="panelhead"><h2>Proxmox nodes · '
@@ -2094,7 +2167,7 @@ def dashboard_nodes(s):
         out += (
             '<div class="node-mini"><div><strong>' + esc(n["name"])
             + '</strong><small>' + esc(n["ip"])
-            + ' · ' + ("VM host · last" if n["local"] else "Parallel")
+            + ' · ' + esc(n.get("cluster") or "Standalone") + ' · ' + ("VM host · last" if n["local"] else "Parallel")
             + '</small><small class="' + ("good" if n["pinned"] and n.get("receiver") == "live" else "muted")
             + '">' + esc(status) + '</small></div>'
             + ui_button("Manage", "node-" + n["ip"]) + "</div>"
@@ -2320,7 +2393,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         out += (
             "<tr><td>"
             + esc(n["name"])
-            + "</td><td>"
+            + "<br><small>" + esc(n.get("cluster") or "Standalone") + " · " + esc(n.get("policy_mode", "global")) + "</small></td><td>"
             + esc(a)
             + "</td><td>"
             + ("VM host · last" if n["local"] else "Parallel")
@@ -2358,7 +2431,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             + '">Remove node</button>'
         )
         edit = (
-            node_form(csrf, n)
+            node_form(csrf, n, s)
             + form(csrf, "enroll", hidden("ip", a), "Install / connecting script", "secondary", True)
             + other_actions
         )
@@ -2381,12 +2454,13 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + ("" if s["nodes"] else '<p class="empty">No nodes configured.</p>')
         + "</section>"
         + dialogs
-        + ui_details("add-node", "Add Proxmox node", node_form(csrf))
+        + ui_details("add-node", "Add Proxmox node", node_form(csrf, s=s))
+        + cluster_panel(csrf, s)
         + cleanup_panel(csrf)
         + "<section><h2>Shutdown order</h2><p>All nodes receive requests concurrently unless an optional VM host is marked last. If this controller stops early, remaining delivery cannot be guaranteed.</p></section></div>"
     )
     out += (
-        '<div data-subpage="policy" id="policy"><section><h2>Shutdown policy</h2><p>ANY UPS on battery can trigger all nodes. Charge or runtime at or below threshold requires consecutive samples. Low or depleted battery alarms act immediately on battery. A nonzero loss timeout applies after two battery samples.</p><p>Saving inventory or policy changes disables protection.</p>'
+        '<div data-subpage="policy" id="policy"><section><h2>Shutdown policy</h2><p>ANY UPS on battery can trigger nodes using global defaults. Individual assignments and thresholds are configured in Nodes. Charge or runtime at or below threshold requires consecutive samples. Low or depleted battery alarms act immediately on battery. A nonzero loss timeout applies after two battery samples.</p><p>Saving inventory or policy changes disables protection.</p>'
         + ui_policy(csrf, s)
         + "</section><section><h2>Automatic shutdown</h2>"
     )
@@ -2398,7 +2472,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         out += form(
             csrf,
             "enable_protection",
-            confirmation(s, "ENABLE", "I authorize real graceful shutdown of all configured nodes."),
+            confirmation(s, "ENABLE", "I authorize real graceful shutdown according to the configured node and cluster policies."),
             "Enable protection",
             "danger",
         )

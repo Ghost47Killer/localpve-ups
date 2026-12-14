@@ -211,6 +211,39 @@ class Release(unittest.TestCase):
         self.assertTrue(self.d["monitor_enabled"])
         w.cmd.assert_called_with(["systemctl", "enable", "--now", "pveups.service"])
 
+    def test_independent_ups_policy(self):
+        other = dict(node, ip="192.0.2.31", policy_mode="custom", charge=10, runtime=5, ups_ips=["192.0.2.11"])
+        self.d.update(protection=True, authorization="test", ups=[ups, dict(ups, ip="192.0.2.11")],
+                      nodes=[dict(node, ups_ips=[ups["ip"]]), other])
+        c.validate_scopes(self.d)
+        send = self.stub(c, "live_dispatch", return_value=[])
+        for tick in range(5):
+            c.automatic_step(self.d, c.read_state(), [(ups["ip"], battery), ("192.0.2.11", battery)], tick)
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual([n["ip"] for n in send.call_args.args[0]["nodes"]], [node["ip"]])
+        for tick in range(5, 10):
+            c.automatic_step(self.d, c.read_state(), [(ups["ip"], battery), ("192.0.2.11", dict(battery, charge=5))], tick)
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual([n["ip"] for n in send.call_args.args[0]["nodes"]], [other["ip"]])
+        self.assertEqual(len(c.read_state()["incidents"]), 2)
+
+    def test_cluster_manual_scope(self):
+        other = dict(node, ip="192.0.2.31", cluster="lab")
+        self.d.update(clusters={"lab": "independent"}, nodes=[dict(node, cluster="lab"), other])
+        self.stub(c, "verify_node", return_value="live")
+        send = self.stub(c, "live_dispatch", return_value=[])
+        c.manual_cluster(self.d, "lab")
+        self.assertEqual(len(send.call_args.args[0]["nodes"]), 2)
+        self.assertIsNone(send.call_args.args[0]["authorization"])
+        c.verify_node.return_value = "legacy"
+        c.manual_cluster(self.d, "lab")
+        self.assertEqual(send.call_count, 1)
+
+    def test_invalid_scope(self):
+        self.d["nodes"][0]["ups_ips"] = ["192.0.2.99"]
+        with self.assertRaises(RuntimeError):
+            c.validate_scopes(self.d)
+
     def test_incident_restart(self):
         self.stub(c, "guarded_power", side_effect=lambda n, a: c.ssh(n, c.POWER))
         self.d.update(protection=True, authorization="test", ups=[ups, dict(ups, ip="192.0.2.11")])

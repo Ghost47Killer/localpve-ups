@@ -282,6 +282,49 @@ def load():
     return c
 
 
+def validate_scopes(c):
+    clusters = c.get("clusters", {})
+    if not isinstance(clusters, dict) or len(clusters) > 32:
+        fail("Invalid cluster inventory.")
+    for name, mode in clusters.items():
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}", name):
+            fail("Cluster name must be 1–40 letters, digits, hyphens or underscores.")
+        if mode not in ("independent",):
+            fail("Unsupported cluster mode.")
+    ups = {u["ip"] for u in c["ups"]}
+    for n in c["nodes"]:
+        cluster = n.get("cluster", "")
+        if cluster and cluster not in clusters:
+            fail("Unknown cluster.")
+        mode = n.get("policy_mode", "global")
+        if mode not in ("global", "custom", "disabled"):
+            fail("Invalid node policy mode.")
+        selected = n.get("ups_ips", [])
+        if not isinstance(selected, list) or any(not isinstance(a, str) for a in selected):
+            fail("Invalid UPS assignment.")
+        if len(set(selected)) != len(selected) or not set(selected) <= ups:
+            fail("Node UPS assignments must refer to configured UPS units.")
+        if mode == "custom":
+            number(n["charge"], 1, 100)
+            number(n["runtime"], 1, 120)
+    return c
+
+
+def scoped_config(c):
+    return bool(c.get("clusters")) or any(
+        n.get("policy_mode", "global") != "global" or n.get("ups_ips")
+        for n in c["nodes"]
+    )
+
+
+def node_policy(c, n):
+    selected = set(n.get("ups_ips", []))
+    policy = dict(c)
+    if n.get("policy_mode") == "custom":
+        policy.update(charge=n["charge"], runtime=n["runtime"])
+    return policy, selected
+
+
 def validate(c):
     if not c["ups"] or not c["nodes"]:
         fail("At least one UPS and one node required.")
@@ -304,7 +347,7 @@ def validate(c):
         fail("Loss timeout must be zero or at least 30 s.")
     for u in c["ups"]:
         profile(u)
-    return c
+    return validate_scopes(c)
 
 
 def install_dependencies():
@@ -1048,6 +1091,18 @@ def live_dispatch(c, deliver_one=deliver):
     return results
 
 
+def manual_cluster(c, name):
+    if name not in c.get("clusters", {}):
+        fail("Unknown cluster.")
+    nodes = [n for n in c["nodes"] if n.get("cluster") == name]
+    if not nodes:
+        fail("No cluster members.")
+    # Entire group is explicitly preflighted; no arbitrary client-supplied IPs.
+    if any(n.get("receiver") != "live" for n in nodes) or parallel(nodes, verify_node) != ["live"] * len(nodes):
+        return [(n["ip"], "NOT SENT — cluster receiver preflight failed") for n in nodes]
+    return live_dispatch(dict(c, nodes=nodes, authorization=None))
+
+
 def evaluate(c, history, addr, r, now):
     h = history.setdefault(
         addr, {"battery_count": 0, "threshold_count": 0, "last_battery": None, "confirmed": False}
@@ -1225,9 +1280,45 @@ def simulation_report(policy, scenario, charge=25, runtime=8):
     return {"scenario": scenario, "status": "PASS" if ok else "FAIL", "events": events}
 
 
+def scoped_automatic_step(c, state, readings, now):
+    # Independent durable intent per address; prior global intent is inherited
+    # conservatively. Reconfiguration/restart never clears an unrecovered latch.
+    scopes = state.setdefault("node_scopes", {})
+    previous = state.get("sent")
+    authorization = c["authorization"]
+    targets, reasons = [], []
+    for n in c["nodes"]:
+        address = n["ip"]
+        ns = scopes.setdefault(address, dict(history={}, sent=previous, recovery=0))
+        if ns.get("authorization") != authorization:
+            ns.update(history={}, recovery=0, authorization=authorization)
+        policy, selected = node_policy(c, n)
+        relevant = [(a, r) for a, r in readings if not selected or a in selected]
+        trips = incident_step(policy, ns, relevant, now, "cluster")
+        if trips and n.get("policy_mode", "global") != "disabled":
+            targets.append(n)
+            reasons.extend(address + " via " + reason for reason in trips)
+    if not targets:
+        if all(scopes[n["ip"]]["sent"] is None for n in c["nodes"]):
+            state["sent"] = None
+        save_state(state)
+        return
+    record = dict(at=now, reasons=reasons, results="Dispatch started — delivery unconfirmed")
+    for n in targets:
+        scopes[n["ip"]]["sent"] = dict(record)
+    state["sent"] = record
+    state["incidents"] = (state.get("incidents", []) + [record])[-20:]
+    save_state(state)
+    LOG.warning("Automatic scoped graceful shutdown: %s", reasons)
+    record["results"] = live_dispatch(dict(c, nodes=targets))
+    save_state(state)
+
+
 def automatic_step(c, state, readings, now):
     if c.get("protection") is not True or not c.get("authorization"):
         return
+    if scoped_config(c) or "node_scopes" in state:
+        return scoped_automatic_step(c, state, readings, now)
     if state.get("authorization") != c["authorization"]:
         state.update(history={}, recovery=0, authorization=c["authorization"])
     reasons = incident_step(c, state, readings, now, "cluster")
@@ -1996,6 +2087,9 @@ def main():
         d = json.loads((CFG / "config.json").read_text())
         n = next(n for n in d["nodes"] if n["ip"] == ip(args[0]))
         say(deliver(n))
+    elif cmd == "manual-cluster-internal":
+        d = json.loads((CFG / "config.json").read_text())
+        say(json.dumps(manual_cluster(d, args[0])))
     elif cmd == "verify-all":
         d = json.loads((CFG / "config.json").read_text())
         say(json.dumps(parallel(d["nodes"], verify_node)))
