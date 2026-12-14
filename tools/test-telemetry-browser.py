@@ -215,6 +215,16 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         status['nodes'][0]['cluster']='fixture'
                         status['nodes'].append({'ip':'192.0.2.21','name':'Second PVE','pinned':True,'local':False,'receiver':'live','cluster':'fixture'})
                         page.reload()
+                        page.locator('nav a[data-nav=protection]').click()
+                        page.locator('[data-subnav=nodes]').click()
+                        page.locator('[data-shutdown-target="192.0.2.20"]').click()
+                        expect(confirm).to_be_visible()
+                        confirm.get_by_role('button',name='Cancel').click()
+                        page.locator('[data-shutdown-target="cluster:fixture"]').click()
+                        expect(confirm).to_contain_text('Second PVE')
+                        confirm.get_by_role('button',name='Continue').click()
+                        confirm.get_by_role('button',name='Cancel').click()
+                        assert calls.count('manual_shutdown')==1
                         page.locator('nav a[data-nav=testing]').click()
                         panel.locator('select[name=shutdown_target]').select_option('cluster:fixture')
                         panel.locator('#shutdown-open').click()
