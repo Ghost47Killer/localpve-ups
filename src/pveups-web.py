@@ -2580,10 +2580,10 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         out += (
             '<tr data-assignment-node="' + esc(a) + '"><td>'
             + esc(n["name"])
-            + "<br><small>" + esc(n.get("policy_mode", "global")) + " · " + esc(str(n.get("charge", s["policy"]["charge"]))) + "% / " + esc(str(n.get("runtime", s["policy"]["runtime"]))) + " min</small></td><td>'
+            + "<br><small>" + esc(n.get("policy_mode", "global")) + " · " + esc(str(n.get("charge", s["policy"]["charge"]))) + "% / " + esc(str(n.get("runtime", s["policy"]["runtime"]))) + " min</small></td><td>"
             + esc(a)
             + "</td><td>" + select("cluster", "Cluster", [("", "Standalone")] + [(k, k) for k in cluster_order(s)], n.get("cluster", ""))
-            + '</td><td><details class="inline-ups"><summary>' + esc(ups_assignment_label(n, s)) + '</summary>' + ups_assignment_fields(n, s, compact=True) + '</details></td><td>"
+            + '</td><td><details class="inline-ups"><summary>' + esc(ups_assignment_label(n, s)) + '</summary>' + ups_assignment_fields(n, s, compact=True) + '</details></td><td>'
             + ("VM host · last" if n["local"] else "Parallel")
             + "</td><td>"
             + (
@@ -3115,6 +3115,8 @@ function refreshUpsPicker(picker){
  const all=picker.querySelector('[name=all_ups]');
  const choices=Array.from(picker.querySelectorAll('[name^=assigned_ups_]'));
  for(const choice of choices){choice.disabled=all.checked;if(all.checked)choice.checked=true;}
+ const summary=picker.closest('details.inline-ups')?.querySelector('summary');
+ if(summary)summary.textContent=all.checked?'All UPS devices (ANY)':choices.filter(i=>i.checked).map(i=>i.closest('label').textContent.trim()).join(', ')||'Select UPS devices';
 }
 for(const picker of document.querySelectorAll('[data-ups-picker]')){
  refreshUpsPicker(picker);
