@@ -2,6 +2,8 @@
 
 ## 1.0.2 — development candidate, physical acceptance pending
 
+- Cluster verification workflow: read-only batch receiver checks, per-node readiness and remediation, clearer pre-dispatch shutdown errors and non-terminal-style results. Existing shutdown guards retained.
+
 - Single-controller UI refinement: dashboard-only legend removal, clickable UPS/node summary tiles, free-text cluster IDs/names, explicit UPS attachments and atomic table-wide assignments. New inline groups default to independent mode until coordinated prerequisites are explicitly reviewed. Multi-controller synchronization deferred.
 
 - Correct the legacy migration-target guard to accept v1.0.2 (index 22) and reject unsupported later targets. Fresh candidate installs select verified development updates and refuse stale or symlinked home launchers. Self-tests exercise the actual guard and installer launcher setup.
