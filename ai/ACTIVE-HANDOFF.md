@@ -61,3 +61,7 @@ Browser suite needs Playwright and Chromium/Chrome as in the workflow. Do not co
 ## Deferred architecture
 
 One active controller remains the supported deployment model (dedicated Debian 13 PC or VM). Multi-controller pairing, synchronization, shared incident state and multi-receiver authorization are deferred until the single-controller candidate is stable and physically accepted. Do not configure multiple active controllers or change receiver/quorum behavior in this UI iteration.
+
+### PR #6: approved workspace redesign and native shutdown workflow
+
+Development branch `dev/cluster-verification-ui`: sidebar and standalone navigation, grouped cluster dashboard with direct shutdown controls, retained Settings tiles, and live pre-confirmation connection checks (3 total attempts, 2-second spacing). Session check expires in 120s, single-use and bound to revision/target; native override is explicit. No receiver protocol changes. Full regression on final branch head required before merge. Physical acceptance, independent audit, receiver-side request expiry and boot ID remain pending.
