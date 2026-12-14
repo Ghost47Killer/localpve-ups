@@ -9,25 +9,31 @@ clear
 bash ~/pveups-update.sh
 ```
 
-The production channel remains at **0.5.4** until physical acceptance. To explicitly opt into development synchronization on a v1 controller, run `bash ~/pveups-update.sh --development`. Successful selection is saved for subsequent normal runs. Use `--production` to select the approved channel (downgrades are refused). `--check` compares without installing; `--repair` uses the normal verified synchronization path. Development requires the exact current main commit to have a successful push regression; pending or failed CI blocks updates. Same-version code and unit changes are refreshed transactionally; application and launcher bytes are verified after deployment. Configuration and secrets are not synchronized from GitHub. A real migration disables protection and requires explicit re-enablement. A missing/unsafe firewall or configuration requires console recovery. The root-owned revision marker prevents older or divergent revisions once established. The v1.0.0 development launcher hardcodes that version and cannot install v1.0.1. Use the one-time bootstrap below. A v1 installation ahead of that channel will refuse to downgrade. Older historical launchers may restrict versions to 0.x; use the direct deployment path below. The updater requires direct IPv4 DNS and GitHub HTTPS. It temporarily permits the invoking UID to use configured DNS servers and two resolved GitHub destinations. A timer reapplies the managed firewall after abnormal termination. Verify cleanup from the console if interrupted. Local DNS proxies that need separate outbound access can require administrator configuration.
+The production channel remains at **0.5.4** until physical acceptance. To explicitly opt into development synchronization on a v1 controller, run `bash ~/pveups-update.sh --development`. Successful selection is saved for subsequent normal runs. Use `--production` to select the approved channel (downgrades are refused). `--check` compares without installing; `--repair` uses the normal verified synchronization path. Development requires the exact current main commit to have a successful push regression; pending or failed CI blocks updates. Same-version code and unit changes are refreshed transactionally; application and launcher bytes are verified after deployment. Configuration and secrets are not synchronized from GitHub. A real migration disables protection and requires explicit re-enablement. A missing/unsafe firewall or configuration requires console recovery. The root-owned revision marker prevents older or divergent revisions once established. The v1.0.0 and v1.0.1 development launchers hardcode their target version and cannot install v1.0.2. Replace the launcher once using the verified bootstrap below. A v1 installation ahead of that channel will refuse to downgrade. Older historical launchers may restrict versions to 0.x; use the direct deployment path below. The updater requires direct IPv4 DNS and GitHub HTTPS. It temporarily permits the invoking UID to use configured DNS servers and two resolved GitHub destinations. A timer reapplies the managed firewall after abnormal termination. Verify cleanup from the console if interrupted. Local DNS proxies that need separate outbound access can require administrator configuration.
 
-The launcher validates ordered version history, a 40-character commit, successful push workflow and checksums from that commit. It closes download access before migration. Historical migrations in [updates](../updates/) remain available for local versions from 0.3.2 through 0.5.4. Upgrade and verify the old appliance at 0.5.4 before moving to 1.0.1. Future production releases must include a complete payload and a migration that explicitly supports their incoming versions.
+The launcher validates ordered version history, a 40-character commit, successful push workflow and checksums from that commit. It closes download access before migration. Historical migrations in [updates](../updates/) remain available for local versions from 0.3.2 through 0.5.4. Upgrade and verify the old appliance at 0.5.4 before moving to 1.0.2. Future production releases must include a complete payload and a migration that explicitly supports their incoming versions.
 
-## One-time v1.0.0 launcher bootstrap
+## One-time v1.0.0 / v1.0.1 launcher bootstrap
 
-The pinned launcher below is a historical verified bootstrap, not a pin to the newest application. It retrieves the current passing main candidate when invoked with `--development`.
+The launcher below is fetched from the exact current passing main commit and checked against its manifest. It supports v1.0.2 and same-version synchronization. Existing v1.0.0/1.0.1 launchers must be replaced first; do not run their older version-selection logic against the new main payload.
 
-Use a maintenance window, take a private VM snapshot, disable automatic protection, and keep independent console access. From a trusted Windows workstation with authorized SSH access and OpenSSH client installed, paste the following into PowerShell. Verify the VM's SSH host key independently before accepting it. The launcher is pinned to the passing application commit, not mutable main. Its SHA-256 is checked before transfer and again on the VM. The managed firewall is not relaxed for this transfer.
+Use a maintenance window, take a private VM snapshot, disable automatic protection, and keep independent console access. From a trusted Windows workstation with authorized SSH access and OpenSSH client installed, paste the following into PowerShell. Verify the VM's SSH host key independently before accepting it. The launcher is fetched from an immutable passing application commit resolved from main. Its SHA-256 is checked against that commit's manifest before transfer and again on the controller. This trusts GitHub and repository maintainers, not an independent signature. The managed firewall is not relaxed for this transfer.
 
 ```powershell
 Clear-Host
 & {
     $ErrorActionPreference = 'Stop'
     $repo = 'Ghost47Killer/localpve-ups'
-    $commit = '08ad921034bf309aa6aff015b6ae9cc4be809cce'
-    $digest = '2ff69a18bbbcdf7d5e14f34814eaa40772dcf679d76f0895efac07b5069f814b'
-    $ci = Invoke-RestMethod "https://api.github.com/repos/$repo/actions/runs/49193697616"
-    if ($ci.head_sha -ne $commit -or $ci.conclusion -ne 'success' -or $ci.status -ne 'completed' -or $ci.event -ne 'push' -or $ci.head_branch -ne 'main' -or $ci.path -ne '.github/workflows/lab-regression.yml' -or $ci.repository.full_name -ne $repo) { throw 'Pinned regression not verified.' }
+    $head = Invoke-RestMethod "https://api.github.com/repos/$repo/git/ref/heads/main"
+    $commit = $head.object.sha
+    if ($head.ref -ne 'refs/heads/main' -or $commit -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid main revision.' }
+    $runs = Invoke-RestMethod "https://api.github.com/repos/$repo/actions/workflows/lab-regression.yml/runs?branch=main&event=push&head_sha=$commit&per_page=20"
+    $ci = $runs.workflow_runs | Where-Object { $_.head_sha -eq $commit -and $_.head_branch -eq 'main' -and $_.event -eq 'push' } | Sort-Object id -Descending | Select-Object -First 1
+    if ($null -eq $ci -or $ci.conclusion -ne 'success' -or $ci.status -ne 'completed' -or $ci.path -ne '.github/workflows/lab-regression.yml' -or $ci.repository.full_name -ne $repo) { throw 'Exact-main regression not verified.' }
+    $manifest = (Invoke-WebRequest -UseBasicParsing "https://raw.githubusercontent.com/$repo/$commit/SHA256SUMS").Content
+    $pins = @($manifest -split '\r?\n' | Where-Object { $_ -cmatch '^[a-f0-9]{64}  pveups-update\.sh$' })
+    if ($pins.Count -ne 1) { throw 'Missing or ambiguous launcher checksum.' }
+    $digest = $pins[0].Substring(0,64)
     $target = Read-Host 'VM administrator SSH destination (user@address)'
     if ($target -notmatch '^[a-z_][a-z0-9_-]*@[a-zA-Z0-9][a-zA-Z0-9.-]*$') { throw 'Use user@hostname or user@IPv4.' }
     $work = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
@@ -48,14 +54,14 @@ trap 'rm -f -- "$f"' EXIT
 test "$(id -u)" -ne 0
 test ! -e /usr/bin/pveversion
 test ! -d /etc/pve
-systemd-detect-virt --vm --quiet
+! systemd-detect-virt --container --quiet
 grep -qx 'VERSION_ID="13"' /etc/os-release
 grep -qx 'ID=debian' /etc/os-release
 printf '%s  %s\n' DIGEST "$f" | sha256sum --strict -c -
 bash -n "$f"
 bash "$f" --self-test
 sudo -v
-case "$(sudo cat /etc/pveups/.managed)" in 1.0.0|1.0.1) ;; *) echo 'Unexpected installed version.' >&2; exit 1;; esac
+case "$(sudo cat /etc/pveups/.managed)" in 0.5.4-local-lab-web|1.0.0|1.0.1|1.0.2) ;; *) echo 'Unexpected installed version.' >&2; exit 1;; esac
 if [ -f "$HOME/pveups-update.sh" ] && [ ! -L "$HOME/pveups-update.sh" ]; then
     cp --backup=numbered "$HOME/pveups-update.sh" "$HOME/pveups-update.sh.previous"
 fi
@@ -73,34 +79,31 @@ bash "$HOME/pveups-update.sh" --development
 }
 ```
 
-If the current main workflow is pending or failed, the new launcher refuses to deploy; after it passes, run the normal development updater from the VM. If SSH transfer is unavailable, use a trusted SFTP or console transfer of the exact launcher and verify the same SHA-256 before replacing it. Never disable the firewall to obtain the launcher.
+If the current main workflow is pending or failed, the bootstrap refuses to transfer the launcher. After a successful run, repeat the bootstrap. If SSH transfer is unavailable, use a trusted SFTP or console transfer of the exact launcher and verify the same SHA-256 before replacing it. Never disable the firewall to obtain the launcher.
 
-After the first successful update, run the normal updater as the same administrator. Same-version changes, including subsequent launcher revisions, synchronize automatically from passing main. A future version beyond v1.0.1 is not supported by this launcher until an appropriate migration-aware launcher is published. The approved production channel stays unchanged.
+After the first successful update, run the normal updater as the same administrator. Same-version changes, including subsequent launcher revisions, synchronize automatically from passing main. A future version beyond v1.0.2 is not supported by this launcher until an appropriate migration-aware launcher is published. The approved production channel stays unchanged.
 
-## Direct deployment from v0.5.4 or an earlier v1.0.0 build
+## Direct deployment from v0.5.4 or earlier v1 releases
 
-The following pinned archive is the older verified baseline. After successful migration, use `bash ~/pveups-update.sh --development` to synchronize current main before enrolling live hosts. The exact-main CI gate remains mandatory.
+Use a maintenance window, private snapshot, trusted console and independent host access. Disable protection and finish pending removal first. Keep UPS monitoring available elsewhere during service interruption.
 
-This is the controlled deployment path before channel promotion. Use a maintenance window, a tested private VM snapshot, a trusted VM console and independent access to each host. Keep UPS monitoring available elsewhere during service interruption. Disable automatic protection and finish any pending controller removal. Do not enroll live hosts from a legacy controller.
+For a managed v0.5.4 appliance, first use the verified launcher-transfer procedure above; the known local marker `0.5.4-local-lab-web` is accepted. Older 0.x appliances must reach the verified v0.5.4 baseline through their ordered historical migrations first.
 
-1. Verify the [pinned regression run](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49193697616) passed on commit `08ad921034bf309aa6aff015b6ae9cc4be809cce`. On a trusted workstation obtain [that exact source archive](https://github.com/Ghost47Killer/localpve-ups/archive/08ad921034bf309aa6aff015b6ae9cc4be809cce.tar.gz). Extract and transfer the repository privately to the VM. Keep the default-deny firewall in place.
-2. From the extracted directory, run the following block as the normal sudo administrator. It verifies the pinned manifest, tests the new application, migrates either supported 0.5.4 lineage or refreshes an earlier v1.0.0 installation and installs the launcher for future updates.
+For an offline transfer instead, resolve the exact passing main commit and obtain its source archive on a trusted workstation. Verify its SHA256SUMS against the same immutable revision and transfer the checkout privately. From the extracted repository, as the normal sudo administrator:
 
 ```bash
 clear
 (
     set -euo pipefail
-    umask 077
     [[ $EUID != 0 && ! -e /usr/bin/pveversion && ! -d /etc/pve ]]
-    systemd-detect-virt --vm --quiet
+    ! systemd-detect-virt --container --quiet
     grep -qx 'VERSION_ID="13"' /etc/os-release
     grep -qx 'ID=debian' /etc/os-release
-    echo '3ffd0bb07167fe0f460a2161fbf78310008d596660d9c61386772a3e681bf616  SHA256SUMS' | sha256sum --strict -c -
     sha256sum --strict -c SHA256SUMS
     bash pveups-install.sh --self-test
     previous=$(sudo cat /etc/pveups/.managed)
-    sudo -- /usr/bin/python3 -I updates/pveups-upgrade.py "$previous" 1.0.0
-    if [[ -f ~/pveups-update.sh ]]; then
+    sudo -- /usr/bin/python3 -I updates/pveups-upgrade.py "$previous" 1.0.2
+    if [[ -f ~/pveups-update.sh && ! -L ~/pveups-update.sh ]]; then
         cp --backup=numbered ~/pveups-update.sh ~/pveups-update.sh.previous
     fi
     install -m 700 pveups-update.sh ~/pveups-update.sh
@@ -108,8 +111,7 @@ clear
 )
 ```
 
-3. Check the management URL, firewall, SSH, certificate, accounts and logs. Existing TLS, password hash, private keys, host pins, network policy, incident state, tests and backups remain in place. The migration checks data and file safety rather than matching historical Python text. Unknown layouts may fail preflight. A previously stopped, configured monitor stays stopped because historical state cannot distinguish an explicit stop from an old save action. Start monitoring from Dashboard if needed. Empty configurations default to automatic monitoring on first save.
-4. **Protection is off.** Every node must be verified again. A legacy receiver has no live capability. Follow the receiver steps below and the [physical acceptance checklist](VALIDATION.md).
+Do not use this path to bypass the exact-main CI gate. Check TLS, management network, firewall, SSH, service health, configuration and keys. Migration preserves credentials and assignments, clears receiver verification and turns protection off. Verify receivers and re-enable only after review. Prefer the normal updater, which also records the verified revision and checks ancestry.
 
 ## Receiver replacement
 
