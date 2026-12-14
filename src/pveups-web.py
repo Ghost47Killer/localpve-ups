@@ -2277,15 +2277,14 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         )
         other_actions = local_control(
             csrf, "test_node", hidden("ip", a), "Test restricted SSH", "secondary", True, not n["pinned"]
-        ) + form(
-            csrf,
-            "remove_node",
-            hidden("ip", a)
-            + hidden("enrollment_id", n.get("enrollment_id", ""))
-            + '<p class="warn">Removal disables automatic protection and deletes controller keys. Host files remain, even when unreachable. Run host cleanup separately. UPS polling continues.</p>'
-            + check("confirm", "Remove " + a + " from this controller"),
-            "Remove node",
-            "danger",
+        ) + (
+            '<button type="button" class="danger" data-remove-node="'
+            + esc(a)
+            + '" data-node-name="'
+            + esc(n["name"])
+            + '" data-enrollment-id="'
+            + esc(n.get("enrollment_id", ""))
+            + '">Remove node</button>'
         )
         edit = (
             node_form(csrf, n)
@@ -2431,6 +2430,21 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + "</section></div></div></div>"
     )
     out += '<dialog id="ui-dialog" aria-labelledby="ui-dialog-title"><div class="panelhead"><h2 id="ui-dialog-title">Settings</h2><button class="dialog-close" id="ui-dialog-close" type="button" aria-label="Close dialog">Close</button></div><div id="ui-dialog-slot"></div></dialog>'
+    out += (
+        '<dialog id="remove-node-dialog" aria-labelledby="remove-node-title">'
+        '<h2 id="remove-node-title">Remove Proxmox node?</h2>'
+        '<p>Are you sure you want to remove <strong id="remove-node-target"></strong> from PVEUPS?</p>'
+        '<p class="warn">Removal disables automatic protection and deletes controller keys. Host files remain, even when unreachable. Run host cleanup separately. UPS polling continues.</p>'
+        + form(
+            csrf,
+            "remove_node",
+            hidden("ip", "") + hidden("enrollment_id", "") + hidden("confirm", "")
+            + '<button type="button" class="secondary" id="remove-node-cancel" autofocus>Cancel</button>',
+            "Confirm removal",
+            "danger",
+        )
+        + "</dialog>"
+    )
     out = ui_place_feedback(out, feedback, page)
     return wrap(out, csrf=csrf).replace(
         "</head>",
@@ -2692,6 +2706,30 @@ document.addEventListener('click',e=>{
  if(modal.open)return;
  placeholder=document.createComment('dialog position');d.before(placeholder);moved=d;trigger=b;title.textContent=d.querySelector('summary').textContent;slot.appendChild(d);d.open=true;modal.showModal();
 });
+const removeDialog=document.getElementById('remove-node-dialog');
+if(removeDialog){
+ const removeForm=removeDialog.querySelector('form'), cancel=document.getElementById('remove-node-cancel'), submit=removeForm.querySelector('button[type=submit]');
+ let removeTrigger=null, submitting=false;
+ document.addEventListener('click',e=>{
+  const b=e.target.closest('[data-remove-node]');
+  if(!b||removeDialog.open||typeof removeDialog.showModal!=='function')return;
+  removeTrigger=b;submitting=false;submit.disabled=false;
+  removeForm.elements.ip.value=b.dataset.removeNode;
+  removeForm.elements.enrollment_id.value=b.dataset.enrollmentId;
+  removeForm.elements.confirm.value='';
+  document.getElementById('remove-node-target').textContent=b.dataset.nodeName+' · '+b.dataset.removeNode;
+  removeDialog.showModal();cancel.focus();
+ });
+ cancel.addEventListener('click',()=>removeDialog.close());
+ removeDialog.addEventListener('close',()=>{
+  if(!submitting){removeForm.reset();removeForm.elements.confirm.value='';if(removeTrigger?.isConnected)removeTrigger.focus();}
+  removeTrigger=null;
+ });
+ removeForm.addEventListener('submit',e=>{
+  if(!removeDialog.open||!removeTrigger||submitting||e.submitter!==submit){e.preventDefault();return;}
+  submitting=true;removeForm.elements.confirm.value='yes';submit.disabled=true;
+ });
+}
 for(const form of document.querySelectorAll('form'))form.addEventListener('submit',e=>{
  if(e.submitter&&e.submitter.hasAttribute('data-local-probe'))return;
  const source=form.querySelector('input[name="_ui_page"]')||document.createElement('input');

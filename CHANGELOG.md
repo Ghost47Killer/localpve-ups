@@ -2,6 +2,8 @@
 
 ## 1.0.0 — live shutdown, physical acceptance pending
 
+- Replace the node removal checkbox with a dedicated confirmation dialog; show target identity and consequences, retain authenticated backend checks.
+
 - Separate enrollment public key and fingerprint into numbered, blank-line-delimited copy sections and match web form labels; omit fingerprint metadata.
 
 - Fresh installations use admin/password with a mandatory server-enforced password change, restricted setup session and credential-bound session invalidation. Preserve existing passwords and random console recovery.

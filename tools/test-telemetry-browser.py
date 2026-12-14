@@ -26,6 +26,10 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
         def rpc(action,fields=None):
             calls.append(action)
             if action=='status': return status
+            if production and action=='remove_node':
+                assert fields==dict(ip='192.0.2.20',enrollment_id='',confirm='yes'),fields
+                status['nodes']=[]
+                return 'SYNTHETIC — node removed'
             if production and action=='manual_shutdown':
                 assert fields==dict(ip='192.0.2.20',revision='revision',current='test password 12345',phrase='192.0.2.20',confirm='yes')
                 return 'SYNTHETIC — ACCEPTED'
@@ -118,9 +122,32 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         page.locator('nav a[data-nav=protection]').click()
                         page.locator('[data-subnav=nodes]').click()
                         page.locator('#nodes [data-dialog^="node-"]').click()
-                        expect(modal.get_by_role('button',name='Remove node')).to_be_visible()
-                        expect(modal).to_contain_text('Host files remain')
-                        page.locator('#ui-dialog-close').click()
+                        remove=modal.get_by_role('button',name='Remove node',exact=True)
+                        expect(remove).to_be_visible()
+                        remove.click()
+                        confirm=page.locator('#remove-node-dialog')
+                        expect(confirm).to_be_visible()
+                        expect(confirm).to_contain_text('Fixture PVE · 192.0.2.20')
+                        expect(confirm).to_contain_text('Host files remain')
+                        assert confirm.locator('input[type=checkbox]').count()==0
+                        assert 'remove_node' not in calls
+                        confirm.get_by_role('button',name='Cancel',exact=True).click()
+                        expect(confirm).not_to_be_visible()
+                        expect(modal).to_be_visible()
+                        assert 'remove_node' not in calls
+                        remove.click()
+                        expect(confirm).to_be_visible()
+                        page.keyboard.press('Escape')
+                        expect(confirm).not_to_be_visible()
+                        assert 'remove_node' not in calls
+                        remove.click()
+                        confirm.get_by_role('button',name='Confirm removal').click()
+                        expect(page.locator('[data-result-route=nodes]')).to_contain_text('SYNTHETIC')
+                        expect(page.locator('#nodes')).to_contain_text('No nodes configured')
+                        assert calls.count('remove_node')==1
+                        status['nodes']=original
+                        page.reload()
+                        page.locator('nav a[data-nav=protection]').click()
                         page.locator('[data-subnav=policy]').click()
                         expect(page.get_by_role('button',name='Enable protection')).to_be_visible()
                     page.locator('nav a[data-nav=testing]').click()
@@ -215,7 +242,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                     server.sessions.clear()
                     expect(page.locator('form[action="/login"]')).to_be_visible(timeout=12000)
                     assert not errors,errors
-                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry','manual_shutdown','save_ups'} if production else {'status','telemetry'}),calls
+                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry','manual_shutdown','save_ups','remove_node'} if production else {'status','telemetry'}),calls
                     browser.close()
             finally: server.shutdown();worker.join(5)
     print('PASS: actual authenticated HTTPS + browser DOM, clock skew, genuine staleness, missing reading, broker failure/recovery, stopped monitoring, session expiry; no physical transport.')

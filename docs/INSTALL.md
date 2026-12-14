@@ -60,7 +60,7 @@ For a lost web password use `sudo /usr/bin/python3 -I /usr/local/libexec/pveups.
 
 ## Remove and re-enroll a node
 
-1. Open **Protection → Nodes → Manage** for the intended IPv4 address. If the enrollment dialog is open, expand **Other node settings**. Check the removal confirmation and choose **Remove node**. This works even if the host is offline, enrollment failed or no pin exists. UPS polling keeps its current state. Automatic protection turns off for the whole inventory.
+1. Open **Protection → Nodes → Manage** for the intended IPv4 address. If the enrollment dialog is open, expand **Other node settings**. Click **Remove node**, review the name, IP and warning in the confirmation popup, then select **Confirm removal** or **Cancel**. This works even if the host is offline, enrollment failed or no pin exists. UPS polling keeps its current state. Automatic protection turns off for the whole inventory.
 2. Check the result. A shutdown already dispatched may still power off the host. Check its console or BMC and Testing history before taking further action. If removal is pending, check controller storage and firewall health and refresh to resume. Leave the removal marker in place.
 3. **The host can still have authorized files.** Under **Protection → Nodes → Host cleanup**, use **Copy cleanup command** or **Download cleanup script**, even with no nodes. Transfer the [standalone script](../tools/pveups-host-cleanup.sh) privately. On the intended Proxmox root console paste the complete command or run the following from the download directory.
 
