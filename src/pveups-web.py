@@ -986,9 +986,12 @@ def perform(action, f):
         find(d["ups"], a)
         if f.get("confirm") != "yes":
             fail("Confirm removal.")
+        attached = [n["name"] for n in d["nodes"] if a in n.get("ups_ips", [])]
+        if attached:
+            fail("Reassign this UPS before removing it. Attached nodes: " + ", ".join(attached)[:230])
         d["ups"] = [u for u in d["ups"] if u["ip"] != a]
         save_config(d)
-        return "UPS removed."
+        return "UPS removed. Automatic protection is off. Review and enable it again."
     if action == "verify_cluster":
         name = f.get("name", "")
         if name not in d.get("clusters", {}) or c.cluster_mode(d, name) != "coordinated":
@@ -1031,7 +1034,18 @@ def perform(action, f):
         n["cluster"] = f.get("cluster", old.get("cluster", ""))
         n["late_guests"] = f.get("late_guests") == "yes" if "policy_mode" in f else old.get("late_guests", False)
         n["policy_mode"] = f.get("policy_mode", old.get("policy_mode", "global"))
-        n["ups_ips"] = [addr(a.strip()) for a in f["ups_ips"].split(",") if a.strip()] if "ups_ips" in f else old.get("ups_ips", [])
+        if "ups_assignment" in f:
+            scope = f["ups_assignment"]
+            available = {u["ip"] for u in d["ups"]}
+            selected = [addr(k.removeprefix("assigned_ups_")) for k, v in f.items()
+                        if k.startswith("assigned_ups_") and v == "yes"]
+            if scope not in ("all", "selected") or not set(selected) <= available:
+                fail("Invalid UPS assignment. Refresh the node configuration.")
+            if scope == "selected" and not selected:
+                fail("Select at least one UPS, or explicitly choose All UPS devices.")
+            n["ups_ips"] = sorted(selected) if scope == "selected" else []
+        else:
+            n["ups_ips"] = [addr(a.strip()) for a in f["ups_ips"].split(",") if a.strip()] if "ups_ips" in f else old.get("ups_ips", [])
         if n["policy_mode"] == "custom":
             n["charge"] = c.number(f.get("charge", old.get("charge", d["charge"])), 1, 100)
             n["runtime"] = c.number(f.get("runtime", old.get("runtime", d["runtime"])), 1, 120)
@@ -1051,7 +1065,7 @@ def perform(action, f):
                 return {"script": enroll(n), "ip": a}
             except (RuntimeError, ValueError, OSError, sp.SubprocessError):
                 return {"enrollment_error": True, "ip": a}
-        return "Node saved. Existing enrollment retained."
+        return "Node saved. Existing enrollment retained. Automatic protection is off; review and enable it again."
     if action == "enroll":
         n = find(d["nodes"], addr(f["ip"]))
         payload = enroll(n)
@@ -1697,6 +1711,9 @@ main{padding:12px}
 
 .script-legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11px}
 #nodes td:last-child .actions{justify-content:flex-end}
+.ups-assignment{border:1px solid var(--line);border-radius:6px;padding:10px;margin:10px 0;min-width:0}
+.ups-assignment legend{font-weight:600;padding:0 5px}
+.ups-assignment label{overflow-wrap:anywhere}
 .cluster-card{margin:10px 0;padding:12px;border:1px solid var(--line);border-radius:8px}
 .allowlist-row{display:flex;align-items:end;gap:8px;margin:5px 0}
 .allowlist-row label{flex:1;min-width:0;margin:0}
@@ -2046,13 +2063,34 @@ def ups_form(csrf, u=None, version="3"):
     return out.replace("</form>", '<pre class="local-probe-result" hidden></pre></form>', 1)
 
 
+def ups_assignment_fields(n, s):
+    selected = set(n.get("ups_ips", []))
+    out = '<fieldset class="ups-assignment"><legend>Attached UPS devices</legend>'
+    out += select("ups_assignment", "UPS trigger scope",
+                  [("all", "All UPS devices (ANY)"), ("selected", "Selected UPS devices only")],
+                  "selected" if selected else "all")
+    out += '<p class="muted">Select the UPS units supplying this node. In Selected mode, any attached UPS can trigger its policy. All mode includes future UPS devices.</p>'
+    for u in s.get("ups", []):
+        out += check("assigned_ups_" + u["ip"], u["name"] + " · " + u["ip"], u["ip"] in selected)
+    if not s.get("ups"):
+        out += '<p class="muted">No UPS devices configured. Add a UPS first.</p>'
+    return out + '<p class="muted">A coordinated cluster shuts down as a group when an enabled member reaches its assigned UPS threshold.</p></fieldset>'
+
+
+def ups_assignment_label(n, s):
+    selected = n.get("ups_ips", [])
+    if not selected:
+        return "All UPS devices (ANY)"
+    names = {u["ip"]: u["name"] for u in s.get("ups", [])}
+    return ", ".join(names.get(ip, ip) + " (" + ip + ")" for ip in selected)
+
+
 def node_form(csrf, n=None, s=None):
     n = n or {}
     s = s or {}
     groups = [("", "Standalone (no cluster)")] + [(k, "Cluster " + k) for k in cluster_order(s)]
 
     p = s.get("policy", POLICY)
-    choices = ", ".join(u["name"] + " (" + u["ip"] + ")" for u in s.get("ups", []))
     return form(
         csrf,
         "save_node",
@@ -2062,10 +2100,10 @@ def node_form(csrf, n=None, s=None):
         + select("cluster", "Cluster number / group", groups, n.get("cluster", ""))
         + '<p class="muted">Create a cluster below the Proxmox inventory, then assign the same number to each member.</p>'
         + select("policy_mode", "Automatic policy", [("global", "Global thresholds"), ("custom", "Node thresholds"), ("disabled", "Monitor only")], n.get("policy_mode", "global"))
-        + field("ups_ips", "Assigned UPS IPs (comma separated; blank = ANY UPS)", ", ".join(n.get("ups_ips", [])), required=False)
         + field("charge", "Node battery threshold (%)", n.get("charge", p["charge"]), "number")
         + field("runtime", "Node runtime threshold (minutes)", n.get("runtime", p["runtime"]), "number")
-        + "</div><p class=\"muted\">Configured UPS units: " + esc(choices or "None") + ". Custom thresholds apply only in Node thresholds mode; poll, confirmation and loss timeout are global.</p>"
+        + "</div>" + ups_assignment_fields(n, s)
+        + '<p class="muted">Custom thresholds apply only in Node thresholds mode; poll, confirmation and loss timeout are global. Saving node settings resets automatic protection to off.</p>'
         + check("late_guests", "Guest shutdown last (storage/dependency host)", n.get("late_guests", False))
         + check("local", "This physical host runs the active UPS Control VM", n.get("local", False)),
         "Save node" if n else "Save & generate script",
@@ -2345,7 +2383,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             or (
                 "Automatic graceful shutdown active."
                 if enabled
-                else "Ready. Enable automatic protection in Shutdown policy."
+                else "Automatic protection is OFF. Monitoring continues; review the saved configuration and enable protection in Shutdown policy."
             )
         )
         + '</p><a href="#policy">Configure protection</a>'
@@ -2491,7 +2529,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         out += (
             "<tr><td>"
             + esc(n["name"])
-            + "<br><small>" + esc(n.get("cluster") or "Standalone") + " · " + esc(n.get("policy_mode", "global")) + "</small><br><small>" + esc(", ".join(n.get("ups_ips", [])) or "ANY UPS") + " · " + esc(str(n.get("charge", s["policy"]["charge"]))) + "% / " + esc(str(n.get("runtime", s["policy"]["runtime"]))) + " min</small></td><td>"
+            + "<br><small>" + esc(n.get("cluster") or "Standalone") + " · " + esc(n.get("policy_mode", "global")) + "</small><br><small>" + esc(ups_assignment_label(n, s)) + " · " + esc(str(n.get("charge", s["policy"]["charge"]))) + "% / " + esc(str(n.get("runtime", s["policy"]["runtime"]))) + " min</small></td><td>"
             + esc(a)
             + "</td><td>"
             + ("VM host · last" if n["local"] else "Parallel")
@@ -2559,7 +2597,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + "<section><h2>Shutdown order</h2><p>All nodes receive requests concurrently unless an optional VM host is marked last. If this controller stops early, remaining delivery cannot be guaranteed.</p></section></div>"
     )
     out += (
-        '<div data-subpage="policy" id="policy"><section><h2>Shutdown policy</h2><p>ANY UPS on battery can trigger nodes using global defaults. Individual assignments and thresholds are configured in Nodes. Charge or runtime at or below threshold requires consecutive samples. Low or depleted battery alarms act immediately on battery. A nonzero loss timeout applies after two battery samples.</p><p>Saving inventory or policy changes disables protection.</p>'
+        '<div data-subpage="policy" id="policy"><section><h2>Shutdown policy</h2><p>ANY UPS on battery can trigger nodes using global defaults. Individual assignments and thresholds are configured in Nodes. Charge or runtime at or below threshold requires consecutive samples. Low or depleted battery alarms act immediately on battery. A nonzero loss timeout applies after two battery samples.</p><p>Saving inventory, UPS assignments or shutdown policy resets automatic protection to off. Monitoring reloads the saved configuration. Review and enable protection again.</p>'
         + ui_policy(csrf, s)
         + "</section><section><h2>Automatic shutdown</h2>"
     )
