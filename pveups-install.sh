@@ -32,7 +32,7 @@ if [[ $mode == install ]]; then
     fi
 fi
 cat > "$work/pins" <<'PINS'
-639133b7c8b39028d6b1ee3dccc00d0ef644a03c73da11bfac34636a163f42b0  pveups-update.sh
+d3389f2d830c8442d33968673534e0c1289c2deae64f193852654af1b76410b8  pveups-update.sh
 13e614cb509f7eaecc3cc8388475017e9f64c1b9ec5f81a8e7ee825e6fa26b62  src/pveups-web.py
 d558d23aca37811906bf56ec268681f3026d12573f65fe96286c16faa9df8376  src/pveups.py
 PINS
@@ -51,13 +51,52 @@ for file in pveups.py pveups-web.py; do
 done
 bash -n "$src/pveups-update.sh"
 bash "$src/pveups-update.sh" --self-test
-if [[ $mode == --self-test ]]; then exit 0; fi
+# Installing this candidate explicitly opts into verified development updates.
+# Do not silently retain an incompatible launcher or follow a home symlink.
+check_update_home(){
+    local dest=$1 launcher=$2
+    if [[ -L "$dest/pveups-update.sh" || -L "$dest/.pveups-update-channel" ]]; then
+        echo 'Unsafe updater launcher or channel preference symlink.' >&2; return 1
+    fi
+    if [[ -e "$dest/pveups-update.sh" ]] && { [[ ! -f "$dest/pveups-update.sh" ]] || ! cmp -s "$launcher" "$dest/pveups-update.sh"; }; then
+        echo 'Existing different updater found. Back it up and remove it before fresh installation.' >&2; return 1
+    fi
+    if [[ -e "$dest/.pveups-update-channel" && ! -f "$dest/.pveups-update-channel" ]]; then
+        echo 'Unsafe updater channel preference.' >&2; return 1
+    fi
+}
+configure_update_home(){
+    local dest=$1 launcher=$2 next
+    check_update_home "$dest" "$launcher" || return 1
+    if [[ ! -e "$dest/pveups-update.sh" ]]; then
+        install -m 700 "$launcher" "$dest/pveups-update.sh"
+    else
+        chmod 700 "$dest/pveups-update.sh"
+    fi
+    next=$(mktemp "$dest/.pveups-channel.XXXXXXXX")
+    printf '%s\n' development > "$next"
+    mv -fT -- "$next" "$dest/.pveups-update-channel"
+}
+if [[ $mode == --self-test ]]; then
+    mkdir "$work/test-home"
+    configure_update_home "$work/test-home" "$src/pveups-update.sh"
+    cmp -s "$src/pveups-update.sh" "$work/test-home/pveups-update.sh"
+    [[ $(cat "$work/test-home/.pveups-update-channel") == development ]]
+    configure_update_home "$work/test-home" "$src/pveups-update.sh"
+    printf 'stale launcher\n' > "$work/test-home/pveups-update.sh"
+    if check_update_home "$work/test-home" "$src/pveups-update.sh"; then
+        echo 'FAIL: incompatible launcher accepted.' >&2; exit 1
+    fi
+    echo 'PASS: fresh candidate updater installation, default development channel and stale launcher refusal.'
+    exit 0
+fi
 if [[ $mode == --build-only ]]; then
     dest=$(mktemp -d "$PWD/pveups-build.XXXXXXXX")
     install -m 600 "$src"/src/pveups{,-web}.py "$dest/"
     echo "Build output: $dest"
     exit 0
 fi
+check_update_home "$HOME" "$src/pveups-update.sh"
 echo 'Installing PVEUPS v1.0.2'
 sudo -v
 if ! sudo test -x /usr/sbin/sshd || ! command -v ip; then
@@ -65,9 +104,6 @@ if ! sudo test -x /usr/sbin/sshd || ! command -v ip; then
     sudo apt-get install -y --no-install-recommends openssh-server iproute2
 fi
 sudo -- /usr/bin/python3 -I "$src/src/pveups.py" install "${SSH_CONNECTION:-}"
-if [[ ! -e "$HOME/pveups-update.sh" && ! -L "$HOME/pveups-update.sh" ]]; then
-    install -m 700 "$src/pveups-update.sh" "$HOME/pveups-update.sh"
-else
-    echo 'Existing updater retained. Compare its checksum with the current release before use.'
-fi
-echo 'Installation complete. Future updates use bash ~/pveups-update.sh'
+configure_update_home "$HOME" "$src/pveups-update.sh"
+echo 'Installation complete. Verified development channel selected.'
+echo 'Future updates use bash ~/pveups-update.sh'
