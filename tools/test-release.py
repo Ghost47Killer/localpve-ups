@@ -734,6 +734,48 @@ class Release(unittest.TestCase):
         self.assertIsNone(json.loads((self.tmp / "telemetry.json").read_text())["readings"][ups["ip"]])
         c.ssh.assert_not_called()
 
+    def test_browser_update_dispatch(self):
+        self.stub(w, "update_launcher_ready", return_value=True)
+        self.stub(w, "update_state", return_value=dict(available=True,busy=False,state="idle",log=""))
+        self.stub(w, "firewall_ok", return_value=True)
+        w.perform("start_update", {"mode":"check"})
+        args = w.cmd.call_args.args[0]
+        self.assertEqual(args[0],"systemd-run")
+        self.assertIn("--unit=pveups-browser-update.service",args)
+        self.assertEqual(args[-3:],["/bin/bash",str(w.UPDATE_LAUNCHER),"--browser-check"])
+        w.cmd.reset_mock()
+        with self.assertRaisesRegex(ValueError,"Select Check"):
+            w.perform("start_update", {"mode":"arbitrary"})
+        with self.assertRaisesRegex(ValueError,"Confirm the update"):
+            w.perform("start_update", {"mode":"install"})
+        fields=dict(mode="install",confirm="yes",current="password",revision=self.d["revision"])
+        self.d["protection"]=True
+        with self.assertRaisesRegex(ValueError,"Disable automatic protection"):
+            w.perform("start_update",fields)
+        self.d["protection"]=False
+        w.check_password.return_value=False
+        with self.assertRaisesRegex(ValueError,"current administrator password"):
+            w.perform("start_update",fields)
+        w.check_password.return_value=True
+        with self.assertRaisesRegex(ValueError,"Configuration changed"):
+            w.perform("start_update",dict(fields,revision="stale"))
+        w.update_state.return_value=dict(available=True,busy=True,state="running",log="")
+        with self.assertRaisesRegex(ValueError,"already running"):
+            w.perform("start_update",fields)
+        w.cmd.assert_not_called()
+        w.update_state.return_value=dict(available=True,busy=False,state="idle",log="")
+        w.perform("start_update",fields)
+        self.assertEqual(w.cmd.call_args.args[0][-3:],["/bin/bash",str(w.UPDATE_LAUNCHER),"--browser-update"])
+        self.assertFalse(self.d["protection"])
+        w.write_config.assert_not_called()
+
+    def test_browser_update_worker_not_installed(self):
+        self.stub(w,"update_launcher_ready",return_value=False)
+        self.assertEqual(w.perform("update_status",{})["state"],"bootstrap")
+        with self.assertRaisesRegex(ValueError,"console update"):
+            w.perform("start_update",{"mode":"check"})
+        w.cmd.assert_not_called()
+
     def test_update_rollback(self):
         file = self.tmp / "app"
         file.write_text("previous")
