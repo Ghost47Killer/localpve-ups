@@ -49,7 +49,7 @@ da176ad44d8b6fddc46b75a083ecf3ab80c3095a52d90aaa07fe81895c8132c2  updates/pveups
 81da6aa645314e26c1a18f21499b4b2e65a3ecc913ee590d168036b696c47d6a  updates/pveups-local-update-v0.3.4.sh
 2b17d63c5396eb989da48348c33f76391b586c6ccd920c2964f776b53f43828c  updates/pveups-local-update-v0.3.3.sh
 f340e0859ea8dfb6c9c5f022c84fb26148761e777fdd513faabb083e5320bd69  archive/installers/pveups-installer-v0.3.0.sh
-c0484a14afff3b17f3202243646b13328a1cbea64e9682e1f746816af9f99db9  src/pveups_web.py
+c0484a14afff3b17f3202243646b13328a1cbea64e9682e1f746816af9f99db9  archive/src/pveups_web.py
 PVEUPS_SOURCE_HASHES
 BASE="https://raw.githubusercontent.com/Ghost47Killer/localpve-ups/0ec0b48144675b36a4c6e318cdedac0b46856601"
 echo '===== FETCHING AND VERIFYING V0.5.4 BUILD INPUTS ====='
@@ -76,7 +76,7 @@ def load(v):
     return env
 shell=(src/'archive/installers/pveups-installer-v0.3.0.sh').read_text()
 c=shell.split("<<'PVEUPS_PYTHON_EOF'\n",1)[1].split('\nPVEUPS_PYTHON_EOF\n',1)[0]+'\n'
-w=(src/'src/pveups_web.py').read_text()
+w=(src/'archive/src/pveups_web.py').read_text()
 # The original local 0.3.2 source is not checked in. Reconstruct its documented
 # network-policy extension on the public baseline; never relabel an installed VM.
 c=once(c,"VERSION='0.3.0-lab-web'","VERSION='0.3.2-local-lab-web'")
