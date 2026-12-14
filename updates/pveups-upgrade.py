@@ -54,19 +54,29 @@ def checked(path):
     return st
 
 
-def transaction(c, changes, backup, activate, recover):
+def transaction(c, changes, backup, activate, recover, repair=None):
+    repair = repair or {}
     originals = {}
     for p in changes:
-        mode = checked(p)
+        try:
+            mode = checked(p)
+        except FileNotFoundError:
+            if p not in repair:
+                raise
+            originals[p] = None
+            continue
         originals[p] = (p.read_text(), stat.S_IMODE(mode.st_mode), mode.st_gid)
         c.put(backup / p.name, originals[p][0], 0o600)
     try:
         for p, data in changes.items():
-            c.put(p, data, *originals[p][1:])
+            c.put(p, data, *(originals[p][1:] if originals[p] is not None else repair[p]))
         activate()
     except BaseException:
         for p, data in originals.items():
-            c.put(p, *data)
+            if data is None:
+                p.unlink(missing_ok=True)
+            else:
+                c.put(p, *data)
         recover()
         raise
 
@@ -139,8 +149,13 @@ def upgrade(previous, target):
         config: json.dumps(d, indent=2) + "\n",
         mark: target + "\n",
     }
+    repair = {p: (0o755 if p.suffix == '.py' else 0o644, 0) for p in changes if p not in (config, mark)}
     for p in changes:
-        checked(p)
+        try:
+            checked(p)
+        except FileNotFoundError:
+            if p not in repair:
+                raise
     backup = Path(tempfile.mkdtemp(prefix="pveups-pre-" + target + "-", dir="/var/backups"))
     print("Private rollback backup", backup, flush=True)
     services = ["pveups-web-broker.socket", "pveups-web.service"]
@@ -171,7 +186,7 @@ def upgrade(previous, target):
 
     try:
         w.cmd(["systemctl", "stop", "pveups.service", *services])
-        transaction(c, changes, backup, activate, recover)
+        transaction(c, changes, backup, activate, recover, repair)
     except BaseException:
         if not w.active("pveups-web.service") or running and not w.active("pveups.service"):
             recover()

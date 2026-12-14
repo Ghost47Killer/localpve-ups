@@ -54,7 +54,31 @@ if [[ "${1:-}" == --self-test ]]; then
     echo 'PASS: migration order, unknown-release refusal, old/new manifest paths and ambiguity rejection.'
     exit 0
 fi
-[[ $# == 0 ]] || die 'Usage: pveups-update.sh'
+channel=production
+preference="$HOME/.pveups-update-channel"
+if [[ -f "$preference" && ! -L "$preference" ]]; then
+    channel=$(cat "$preference")
+fi
+check_only=0
+explicit=0
+for option in "$@"; do
+    case "$option" in
+        --development) channel=development; explicit=1 ;;
+        --production) channel=production; explicit=1 ;;
+        --check) check_only=1 ;;
+        --repair) ;;
+        *) die 'Usage: pveups-update.sh [--development|--production] [--check|--repair]' ;;
+    esac
+done
+[[ $channel == production || $channel == development ]] || die 'Invalid saved channel.'
+save_preference(){
+    if (( explicit && ! check_only )); then
+        local tmp
+        tmp=$(mktemp "$HOME/.pveups-channel.XXXXXXXX")
+        printf '%s\n' "$channel" > "$tmp"
+        mv -fT -- "$tmp" "$preference"
+    fi
+}
 [[ $EUID != 0 && ! -e /usr/bin/pveversion && ! -d /etc/pve ]] && systemd-detect-virt --vm --quiet ||
     die 'Use a normal administrator on the dedicated Debian VM, never Proxmox.'
 for tool in curl python3 sha256sum nft sudo flock timeout getent; do
@@ -125,8 +149,33 @@ insert rule inet pveups_guard output meta skuid $uid ip daddr { $api, $raw } tcp
 insert rule inet pveups_guard input ip saddr { $api, $raw } tcp sport 443 ct state established accept comment "$TAG"
 EOF
 CURL=(curl -q -4 --fail --silent --show-error --connect-timeout 10 --max-time 60 --proto '=https' --tlsv1.2 --noproxy '*' --resolve "api.github.com:443:$api" --resolve "raw.githubusercontent.com:443:$raw")
-echo '===== CHECKING VERIFIED RELEASE ====='
-"${CURL[@]}" "https://raw.githubusercontent.com/$REPO/main/release-channel.json" -o "$WORK/channel.json"
+echo "===== CHECKING VERIFIED RELEASE ($channel) ====="
+if [[ $channel == development ]]; then
+    # Pin the current main head; never fall back to a stale passing run.
+    "${CURL[@]}" "https://api.github.com/repos/$REPO/git/ref/heads/main" -o "$WORK/head.json"
+    head=$(python3 -I - "$WORK/head.json" <<'PYHEAD'
+import json,re,sys
+d=json.load(open(sys.argv[1]))
+s=d.get('object',{}).get('sha','')
+if d.get('ref')!='refs/heads/main' or not re.fullmatch(r'[a-f0-9]{40}',s): sys.exit('Invalid main head.')
+print(s)
+PYHEAD
+)
+    "${CURL[@]}" "https://api.github.com/repos/$REPO/actions/workflows/lab-regression.yml/runs?branch=main&event=push&head_sha=$head&per_page=20" -o "$WORK/runs.json"
+    python3 -I - "$WORK/runs.json" "$head" "${versions[@]}" > "$WORK/channel.json" <<'PYDEV'
+import json,sys
+d=json.load(open(sys.argv[1]))
+head=sys.argv[2]
+runs=[r for r in d.get('workflow_runs',[]) if r.get('head_sha')==head and r.get('head_branch')=='main' and r.get('event')=='push']
+if not runs: sys.exit('No regression run for current main; no changes applied.')
+r=max(runs,key=lambda x:x['id'])
+if r.get('status')!='completed' or r.get('conclusion')!='success': sys.exit('Current main regression is not successful; no changes applied.')
+# This launcher knows the 1.0.0 migration only. Verify canonical VERSION below.
+print(json.dumps(dict(version='1.0.0',commit=head,run_id=r['id'],migrations=sys.argv[3:]+['1.0.0'])))
+PYDEV
+else
+    "${CURL[@]}" "https://raw.githubusercontent.com/$REPO/main/release-channel.json" -o "$WORK/channel.json"
+fi
 validate_channel "$WORK/channel.json" >"$WORK/release"
 mapfile -t release < "$WORK/release"
 # The published list must preserve all known migration anchors. Later approved
@@ -149,18 +198,48 @@ if not (d.get('head_sha')==sys.argv[2] and d.get('conclusion')=='success' and d.
     sys.exit('Release CI has not passed for this exact commit.')
 PY
 echo "[PASS] Verified release: ${release[0]} ($commit)"
-if (( current >= target )); then
+if (( current > target )); then die 'Refusing downgrade.'; fi
+if (( current == target && target <= 19 )); then
     close_egress
-    echo 'No eligible upgrade required. No downgrade performed.'
+    echo 'No eligible historical upgrade required. No downgrade performed.'
+    save_preference
     exit 0
+fi
+if (( target > 20 )); then die 'This launcher does not support the target migration yet.'; fi
+if (( target == 20 )); then
+    revpath=/etc/pveups/.revision
+    oldrev=unknown
+    if sudo test -e "$revpath" || sudo test -L "$revpath"; then
+        oldrev=$(sudo python3 -I - "$revpath" <<'PYREV'
+import os,re,stat,sys
+p=sys.argv[1]; st=os.lstat(p)
+if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_mode & 0o022 or st.st_nlink!=1: sys.exit('Unsafe revision marker.')
+s=open(p).read().strip()
+if not re.fullmatch(r'[a-f0-9]{40}',s): sys.exit('Invalid revision marker.')
+print(s)
+PYREV
+)
+    fi
+    echo "Installed revision: $oldrev"
+    echo "GitHub revision:    $commit"
+    if [[ $oldrev != unknown && $oldrev != "$commit" ]]; then
+        "${CURL[@]}" "https://api.github.com/repos/$REPO/compare/$oldrev...$commit" -o "$WORK/compare.json"
+        python3 -I - "$WORK/compare.json" "$oldrev" <<'PYCMP'
+import json,sys
+d=json.load(open(sys.argv[1]))
+if d.get('status')!='ahead' or d.get('merge_base_commit',{}).get('sha')!=sys.argv[2]: sys.exit('Refusing older or divergent revision.')
+PYCMP
+    fi
 fi
 base="https://raw.githubusercontent.com/$REPO/$commit"
 "${CURL[@]}" "$base/SHA256SUMS" -o "$WORK/SHA256SUMS"
 echo '===== DOWNLOADING AND VERIFYING ====='
-for (( i=current+1; i<=target; i++ )); do
+first=$((current+1))
+if (( current == target && target == 20 )); then first=20; fi
+for (( i=first; i<=target; i++ )); do
     if (( i > 19 )); then
         mkdir -p "$WORK/src" "$WORK/updates"
-        for item in src/pveups.py src/pveups-web.py updates/pveups-upgrade.py; do
+        for item in src/pveups.py src/pveups-web.py updates/pveups-upgrade.py pveups-update.sh; do
             entry=$(migration_entry "$item" "$WORK/SHA256SUMS") || die "Invalid checksum entry for $item"
             read -r digest path <<< "$entry"
             [[ $path == "$item" ]] || die 'Unexpected payload path.'
@@ -168,6 +247,18 @@ for (( i=current+1; i<=target; i++ )); do
             printf '%s  %s\n' "$digest" "$WORK/$item" | sha256sum --strict -c -
         done
         for item in "$WORK/src/"*.py; do python3 -I "$item" self-test; done
+        bash -n "$WORK/pveups-update.sh"
+        bash "$WORK/pveups-update.sh" --self-test
+        python3 -I - "$WORK" "${release[0]}" <<'PYPLAN'
+import ast, pathlib, sys
+root=pathlib.Path(sys.argv[1])
+def constants(file):
+    return {n.targets[0].id:n.value.value for n in ast.parse(file.read_text()).body if isinstance(n,ast.Assign) and len(n.targets)==1 and isinstance(n.targets[0],ast.Name) and isinstance(n.value,ast.Constant)}
+c=constants(root/'src/pveups.py'); w=constants(root/'src/pveups-web.py')
+if c.get('VERSION')!=sys.argv[2]: sys.exit('Unsupported source version.')
+for name,value in [('pveups.service',c['SERVICE']),('pveups-firewall.service',c['FW_SERVICE']),('pveups-web.service',w['WEB_UNIT']),('pveups-web-broker.socket',w['SOCKET_UNIT']),('pveups-web-broker@.service',w['BROKER_UNIT'])]:
+    (root/name).write_text(value)
+PYPLAN
         break
     fi
     file="pveups-local-update-v${versions[$i]}.sh"
@@ -182,11 +273,42 @@ for (( i=current+1; i<=target; i++ )); do
 done
 echo '===== RESTORING MANAGED FIREWALL ====='
 close_egress || die 'Cannot verify firewall cleanup; no update applied.'
+compare_managed(){
+    local difference=0 item expected actual
+    for item in pveups.py pveups-web.py pveups.service pveups-firewall.service pveups-web.service pveups-web-broker.socket pveups-web-broker@.service; do
+        case "$item" in
+            *.py) expected="$WORK/src/$item"; actual="/usr/local/libexec/$item" ;;
+            *) expected="$WORK/$item"; actual="/etc/systemd/system/$item" ;;
+        esac
+        if sudo cmp -s -- "$expected" "$actual" && ! sudo test -L "$actual"; then
+            echo "[MATCH] $actual"
+        else
+            echo "[DIFF] $actual"
+            difference=1
+        fi
+    done
+    return "$difference"
+}
+if (( target == 20 )); then
+    echo '===== COMPARING MANAGED FILES ====='
+    changed=0
+    compare_managed || changed=1
+    if ! cmp -s "$WORK/pveups-update.sh" "$HOME/pveups-update.sh" || [[ -L "$HOME/pveups-update.sh" ]]; then
+        echo '[DIFF] updater launcher'
+    else
+        echo '[MATCH] updater launcher'
+    fi
+    if (( check_only )); then echo 'Check only. No application files changed.'; exit 0; fi
+    if (( current == target && ! changed )); then first=$((target+1)); fi
+elif (( check_only )); then
+    echo 'Check only. Historical migrations available; no files changed.'
+    exit 0
+fi
 echo '===== APPLYING VERIFIED MIGRATIONS ====='
-for (( i=current+1; i<=target; i++ )); do
+for (( i=first; i<=target; i++ )); do
     if (( i > 19 )); then
         previous=$(sudo cat "$MARK")
-        [[ ${previous%-local-lab-web} == "${versions[$((i-1))]}" ]] || die 'Concurrent version change.'
+        [[ ${previous%-local-lab-web} == "${versions[$((i-1))]}" || $previous == "${release[0]}" && $previous == "$installed" ]] || die 'Concurrent version change.'
         sudo -- /usr/bin/python3 -I "$WORK/updates/pveups-upgrade.py" "$previous" "${release[0]}"
         [[ $(sudo cat "$MARK") == "${release[0]}" ]] || die 'Upgrade version mismatch.'
         break
@@ -197,6 +319,30 @@ for (( i=current+1; i<=target; i++ )); do
     bash "$WORK/pveups-local-update-v${versions[$i]}.sh"
     [[ "$(sudo cat "$MARK")" == "${versions[$i]}-local-lab-web" ]] || die 'Migration did not reach expected version.'
 done
+if (( target == 20 )); then
+    compare_managed || die 'Post-update managed file verification failed.'
+    if ! cmp -s "$WORK/pveups-update.sh" "$HOME/pveups-update.sh" || [[ -L "$HOME/pveups-update.sh" ]]; then
+        next=$(mktemp "$HOME/.pveups-update.XXXXXXXX")
+        install -m 700 "$WORK/pveups-update.sh" "$next"
+        mv -fT -- "$next" "$HOME/pveups-update.sh"
+    fi
+    cmp -s "$WORK/pveups-update.sh" "$HOME/pveups-update.sh" || die 'Updater verification failed.'
+    sudo python3 -I - "$commit" <<'PYMARK'
+import os,re,sys,tempfile
+s=sys.argv[1]
+if not re.fullmatch(r'[a-f0-9]{40}',s): sys.exit('Invalid revision.')
+fd,p=tempfile.mkstemp(prefix='.revision-',dir='/etc/pveups')
+try:
+    with os.fdopen(fd,'w') as f:
+        f.write(s+'\n'); f.flush(); os.fsync(f.fileno())
+    os.replace(p,'/etc/pveups/.revision')
+finally:
+    if os.path.exists(p): os.unlink(p)
+PYMARK
+    echo "[PASS] Managed application files match verified GitHub revision $commit."
+    if (( first<=target )); then echo 'Automatic shutdown protection is OFF following migration; verify receivers and re-enable explicitly.'; fi
+fi
+save_preference
 echo '===== UPDATE COMPLETE ====='
 sudo cat "$MARK"
 for service in pveups.service pveups-web.service pveups-web-broker.socket pveups-firewall.service; do

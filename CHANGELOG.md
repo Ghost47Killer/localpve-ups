@@ -2,6 +2,8 @@
 
 ## 1.0.0 — live shutdown, physical acceptance pending
 
+- Added opt-in development synchronization against the exact passing main commit, same-version file comparisons, repair, revision tracking, check-only mode and atomic launcher refresh. Production channel remains unchanged.
+
 - Added confirmed controller removal with dispatch synchronization, recovery on interruption and key deletion. UPS monitoring continues. Protection turns off.
 - Added standalone offline Proxmox cleanup, empty-inventory copy and download, fresh keys on re-enrollment and required SHA256 verification for new or changed pins. Earlier v1.0.0 builds can use the direct upgrade.
 - Added authorized real graceful poweroff for one selected node or all verified nodes under the ANY UPS policy. New receiver protocol, harmless capability checks, legacy detection, optional host-last delivery and durable intent before dispatch.
