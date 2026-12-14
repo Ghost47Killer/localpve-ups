@@ -26,6 +26,11 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
         def rpc(action,fields=None):
             calls.append(action)
             if action=='status': return status
+            if production and action=='save_assignments':
+                assert fields['revision']=='revision',fields
+                assert json.loads(fields['assignments'])==[['192.0.2.20','','selected',[address]]],fields
+                status['nodes'][0]['ups_ips']=[address]
+                return 'SYNTHETIC — assignments saved'
             if production and action=='remove_node':
                 assert fields==dict(ip='192.0.2.20',enrollment_id='',confirm='yes'),fields
                 status['nodes']=[]
@@ -136,15 +141,35 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         page.locator('#ui-dialog-close').click()
                         page.locator('#dashboard [data-dialog=add-node]').click()
                         expect(modal.locator('input[name=ip]')).to_be_visible()
-                        expect(modal.locator('[name=ups_assignment]')).to_have_value('all')
-                        modal.locator('[name=ups_assignment]').select_option('selected')
+                        expect(modal.locator('[name=all_ups]')).to_be_checked()
+                        modal.locator('[name=all_ups]').uncheck()
+                        expect(modal.locator('input[name=cluster]')).to_be_visible()
+                        modal.locator('input[name=cluster]').fill('Home Lab')
                         assigned=modal.locator('input[name="assigned_ups_'+address+'"]')
                         expect(assigned).to_be_visible()
                         assigned.check()
                         expect(assigned).to_be_checked()
                         page.locator('#ui-dialog-close').click()
-                        page.locator('nav a[data-nav=protection]').click()
+                        expect(page.locator('#dashboard .legend')).to_have_count(0)
+                        page.locator('#dashboard .summary-link[href="#ups"]').click()
+                        expect(page.locator('#ups')).to_be_visible()
+                        expect(page.locator('#ups .legend')).to_be_visible()
+                        page.locator('nav a[data-nav=dashboard]').click()
+                        page.locator('#dashboard .summary-link[href="#nodes"]').click()
+                        expect(page.locator('#nodes')).to_be_visible()
+                        expect(page.locator('#assignment-table select[name=cluster]')).to_be_visible()
+                        page.locator('#nodes .panelhead [data-dialog=add-cluster]').first.click()
+                        expect(modal.locator('input[name=name]')).to_be_visible()
+                        modal.locator('input[name=name]').fill('Home Lab')
+                        page.locator('#ui-dialog-close').click()
                         expect(page.locator('#protection')).not_to_contain_text('Simulation')
+                        row=page.locator('#assignment-table [data-assignment-node]')
+                        row.locator('details.inline-ups summary').click()
+                        row.locator('[name=all_ups]').uncheck()
+                        expect(row.locator('input[name="assigned_ups_'+address+'"]')).to_be_checked()
+                        page.locator('#assignment-form button[type=submit]').click()
+                        expect(page.locator('#ui-action-result')).to_contain_text('assignments saved')
+                        assert 'save_assignments' in calls
                         page.locator('[data-subnav=nodes]').click()
                         original=status['nodes']
                         status['nodes']=[]
@@ -319,7 +344,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                     server.sessions.clear()
                     expect(page.locator('form[action="/login"]')).to_be_visible(timeout=12000)
                     assert not errors,errors
-                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry','manual_shutdown','save_ups','remove_node','logs'} if production else {'status','telemetry'}),calls
+                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry','manual_shutdown','save_ups','save_assignments','remove_node','logs'} if production else {'status','telemetry'}),calls
                     browser.close()
             finally: server.shutdown();worker.join(5)
     print('PASS: actual authenticated HTTPS + browser DOM, clock skew, genuine staleness, missing reading, broker failure/recovery, stopped monitoring, session expiry; no physical transport.')

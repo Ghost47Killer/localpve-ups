@@ -8,13 +8,13 @@ PVEUPS monitors network UPS devices from a dedicated Debian 13 controller and re
 
 1. [Install on a dedicated controller](docs/INSTALL.md) using a normal sudo administrator. Do not install the controller on Proxmox itself.
 2. [Update an existing controller](docs/LOCAL-APPLIANCE.md) using the verified development channel for the latest passing main revision.
-3. Add and test UPS devices; create numbered clusters; add and enroll nodes, pin their host keys and attach UPS devices.
+3. Add and test UPS devices; enter cluster IDs/names; add and enroll nodes, pin their host keys and attach UPS devices.
 4. Review the [operator guide](docs/UPS-ONLY.md) and [cluster shutdown guide](docs/CLUSTER-SHUTDOWN.md), verify all targets, and enable protection only after reviewing the saved configuration.
 5. Complete [physical acceptance](docs/VALIDATION.md) before production use.
 
 ## Operator controls
 
-- Numbered cluster groups (1–9999), existing named groups preserved, independent or coordinated shutdown; standalone nodes supported.
+- Free-text cluster IDs/names, existing groups preserved, independent or coordinated shutdown; standalone nodes supported. Assign groups and attached UPS devices directly in the node table and save together. One active controller; multi-controller synchronization is deferred.
 - Named UPS attachments per node, global/custom thresholds and monitor-only mode. Any assigned UPS can trigger the policy.
 - Manual individual or group shutdown from Protection or Testing; two confirmations, no password re-entry.
 - Friendly IPv4/CIDR allowlist editing without password re-entry; two confirmations to remove access; current browser must remain allowed.

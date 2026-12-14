@@ -283,13 +283,17 @@ def cluster_mode(c, name):
     return cluster_settings(c, name)["mode"]
 
 
+def valid_cluster_name(name):
+    return isinstance(name, str) and name == name.strip() and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}", name))
+
+
 def validate_scopes(c):
     clusters = c.get("clusters", {})
     if not isinstance(clusters, dict) or len(clusters) > 32:
         fail("Invalid cluster inventory.")
     for name, mode in clusters.items():
-        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}", name):
-            fail("Cluster name must be 1–40 letters, digits, hyphens or underscores.")
+        if not valid_cluster_name(name):
+            fail("Cluster ID/name must be 1–40 letters, digits, spaces, dots, hyphens or underscores; start with a letter or digit.")
         spec = cluster_settings(c, name)
         if not isinstance(spec, dict) or spec.get("mode") not in ("independent", "coordinated"):
             fail("Unsupported cluster mode.")

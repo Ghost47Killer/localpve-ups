@@ -215,15 +215,42 @@ class Release(unittest.TestCase):
         with self.assertRaises(ValueError):
             w.perform("manual_shutdown", fields)
 
-    def test_numbered_cluster_creation(self):
+    def test_free_text_cluster_creation(self):
         fields = dict(create="yes", name="7", mode="independent")
-        w.perform("save_cluster", fields)
-        self.assertIn("7", self.d["clusters"])
-        for name in ("7", "07", "0", "10000", "abc"):
+        for name in ("7", "07", "0", "10000", "Home Lab", "Cluster-A"):
+            w.perform("save_cluster", dict(fields, name=name))
+            self.assertIn(name, self.d["clusters"])
+        for name in ("7", "", "../bad", "a"*41):
             with self.assertRaises(ValueError):
                 w.perform("save_cluster", dict(fields, name=name))
-        w.perform("save_node", dict(node, cluster="7"))
-        self.assertEqual(self.d["nodes"][0]["cluster"], "7")
+        w.perform("save_node", dict(node, cluster="New Lab"))
+        self.assertEqual(self.d["nodes"][0]["cluster"], "New Lab")
+        self.assertEqual(self.d["clusters"]["New Lab"]["mode"], "independent")
+        w.perform("save_node", dict(node, cluster=""))
+        self.assertEqual(self.d["nodes"][0]["cluster"], "")
+
+    def test_bulk_assignments(self):
+        other = dict(node, ip="192.0.2.31", name="PVE2")
+        self.d["nodes"].append(other)
+        self.d["ups"].append(dict(ups, ip="192.0.2.11"))
+        self.d.update(protection=True, authorization="test")
+        before = copy.deepcopy(self.d)
+        rows = [[node["ip"], "Home Lab", "selected", [ups["ip"]]], [other["ip"], "Home Lab", "all", []]]
+        for invalid in (rows[:1], rows[:1]*2, [rows[0], [other["ip"], "Home Lab", "selected", []]], [rows[0], [other["ip"], "Home Lab", "selected", ["192.0.2.99"]]]):
+            with self.assertRaises(ValueError):
+                w.perform("save_assignments", dict(revision=before["revision"], assignments=json.dumps(invalid)))
+            self.assertEqual(self.d, before)
+        with self.assertRaises(ValueError):
+            w.perform("save_assignments", dict(revision="stale", assignments=json.dumps(rows)))
+        w.perform("save_assignments", dict(revision=before["revision"], assignments=json.dumps(rows)))
+        self.assertEqual([n["cluster"] for n in self.d["nodes"]], ["Home Lab", "Home Lab"])
+        self.assertEqual(self.d["nodes"][0]["ups_ips"], [ups["ip"]])
+        self.assertEqual(self.d["nodes"][1]["ups_ips"], [])
+        self.assertEqual(self.d["nodes"][0]["hostkey"], "pin")
+        self.assertEqual(self.d["nodes"][0]["receiver"], "live")
+        self.assertFalse(self.d["protection"])
+        self.assertTrue(self.d["monitor_enabled"])
+        w.write_config.assert_called_once()
 
     def test_node_ups_assignment_and_protection_reset(self):
         self.d["ups"].append(dict(ups, ip="192.0.2.11"))
