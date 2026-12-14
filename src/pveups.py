@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 APP = Path("/usr/local/libexec/pveups.py")
 CFG = Path("/etc/pveups")
 STATE = Path("/var/lib/pveups")
