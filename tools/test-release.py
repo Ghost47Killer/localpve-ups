@@ -226,7 +226,9 @@ class Release(unittest.TestCase):
         self.assertEqual(self.d["nodes"][0]["cluster"], "7")
 
     def test_protection(self):
-        f = dict(phrase="ENABLE", revision=self.d["revision"], confirm="yes")
+        self.assertFalse(self.d["protection"])
+        f = dict(revision=self.d["revision"], confirm="yes")
+        w.check_password.return_value = False
         with self.assertRaises(ValueError):
             w.perform("enable_protection", {})
         w.monitor_command.return_value = '["legacy"]'
@@ -235,7 +237,20 @@ class Release(unittest.TestCase):
         w.monitor_command.return_value = '["live"]'
         w.perform("enable_protection", f)
         self.assertTrue(self.d["protection"])
-        w.perform("disable_protection", {})
+        w.check_password.assert_not_called()
+        disabled = dict(revision=self.d["revision"])
+        with self.assertRaisesRegex(ValueError, "administrator password"):
+            w.perform("disable_protection", disabled)
+        with self.assertRaisesRegex(ValueError, "administrator password"):
+            w.perform("disable_protection", dict(disabled, current="wrong"))
+        with self.assertRaisesRegex(ValueError, "Disable automatic protection"):
+            w.perform("stop", {})
+        w.perform("start_ups", {})
+        self.assertTrue(self.d["protection"])
+        w.check_password.return_value = True
+        with self.assertRaises(ValueError):
+            w.perform("disable_protection", dict(disabled, revision="stale", current="test"))
+        w.perform("disable_protection", dict(disabled, current="test"))
         self.assertFalse(self.d["protection"])
         self.assertTrue(self.d["monitor_enabled"])
         w.cmd.assert_called_with(["systemctl", "enable", "--now", "pveups.service"])
