@@ -185,34 +185,33 @@ class Release(unittest.TestCase):
 
     def test_manual(self):
         self.d.update(ups=[])
-        f = dict(ip=node["ip"], revision=self.d["revision"], review="yes", confirm="yes", current="test")
+        f = dict(ip=node["ip"], revision=self.d["revision"], review="yes", confirm="yes")
         for change in [dict(revision="stale"), dict(confirm=""), dict(review="")]:
             with self.assertRaises(ValueError):
                 w.perform("manual_shutdown", dict(f, **change))
         w.check_password.return_value = False
-        with self.assertRaisesRegex(ValueError, "administrator password"):
-            w.perform("manual_shutdown", f)
-        w.check_password.return_value = True
         w.monitor_command.assert_not_called()
         w.monitor_command.side_effect = TimeoutError()
         self.assertIn("UNCONFIRMED", str(w.perform("manual_shutdown", f)))
         with self.assertRaises(ValueError):
             w.perform("manual_shutdown", f)
         w.monitor_command.assert_called_once_with("manual-internal", node["ip"], timeout=25)
+        w.check_password.assert_not_called()
 
     def test_manual_numbered_cluster_authorization(self):
         self.d["clusters"] = {"7": dict(mode="independent")}
         self.d["nodes"][0]["cluster"] = "7"
         fields = dict(ip="cluster:7", revision=self.d["revision"], review="yes",
-                      confirm="yes", current="test")
+                      confirm="yes")
         w.check_password.return_value = False
-        with self.assertRaisesRegex(ValueError, "administrator password"):
-            w.perform("manual_shutdown", fields)
+        for changes in (dict(review=""), dict(confirm="")):
+            with self.assertRaisesRegex(ValueError, "both shutdown confirmations"):
+                w.perform("manual_shutdown", dict(fields, **changes))
         w.monitor_command.assert_not_called()
-        w.check_password.return_value = True
         w.monitor_command.return_value = '[["192.0.2.30", "ACCEPTED"]]'
         w.perform("manual_shutdown", fields)
         w.monitor_command.assert_called_once_with("manual-cluster-internal", "7", timeout=330)
+        w.check_password.assert_not_called()
         with self.assertRaises(ValueError):
             w.perform("manual_shutdown", fields)
 
@@ -549,6 +548,24 @@ class Release(unittest.TestCase):
                 w.perform("save_management", dict(fields, **changes))
         c.firewall_apply_config.assert_called_once()
 
+    def test_allowlist_removal_requires_both_confirmations(self):
+        state = dict(settings, clients="192.0.2.0/24,198.51.100.5/32")
+        w.settings.return_value = state
+        self.stub(w, "grp")
+        self.stub(c, "put", side_effect=lambda path, text, *a: state.update(json.loads(text)))
+        w.check_password.return_value = False
+        fields = dict(client="192.0.2.8", confirm="yes",
+                      management="ens18|192.0.2.1", clients="192.0.2.0/24",
+                      previous_clients=state["clients"], remove_review="yes", remove_confirm="yes")
+        for changes in (dict(remove_review=""), dict(remove_confirm=""), dict(previous_clients="stale")):
+            with self.assertRaises(ValueError):
+                w.perform("save_management", dict(fields, **changes))
+        c.firewall_apply_config.assert_not_called()
+        w.perform("save_management", fields)
+        self.assertEqual(state["clients"], "192.0.2.0/24")
+        c.firewall_apply_config.assert_called_once()
+        w.check_password.assert_not_called()
+
     def test_allowlist_lockout(self):
         with self.assertRaisesRegex(ValueError, "current browser"):
             w.perform(
@@ -579,7 +596,7 @@ class Release(unittest.TestCase):
         self.assertEqual([call.args[1] for call in c.ssh.call_args_list], ["capabilities-v1", c.POWER])
 
     def test_manual_denial(self):
-        fields = dict(review="yes", confirm="yes", current="test", ip=node["ip"], revision=self.d["revision"])
+        fields = dict(review="yes", confirm="yes", ip=node["ip"], revision=self.d["revision"])
         self.d["nodes"][0]["hostkey"] = ""
         with self.assertRaises(ValueError):
             w.perform("manual_shutdown", fields)
