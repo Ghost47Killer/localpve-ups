@@ -31,7 +31,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                 status['nodes']=[]
                 return 'SYNTHETIC — node removed'
             if production and action=='manual_shutdown':
-                assert fields==dict(ip='192.0.2.20',revision='revision',confirm='yes')
+                assert fields in (dict(ip='192.0.2.20',revision='revision',confirm='yes'),dict(ip='cluster:fixture',revision='revision',confirm='yes'))
                 return 'SYNTHETIC — ACCEPTED'
             if production and action=='logs':
                 assert fields['category'] in ('monitor','shutdown','web','firewall','all')
@@ -208,6 +208,21 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         confirm.get_by_role('button',name='Confirm shutdown').click()
                         expect(page.locator('[data-result-route=testing]')).to_contain_text('SYNTHETIC')
                         assert calls.count('manual_shutdown')==1
+                        status['clusters']={'fixture':{'mode':'coordinated','deadline':180,'reserve':60,'fallback':'hold','outside':True}}
+                        status['nodes'][0]['cluster']='fixture'
+                        status['nodes'].append({'ip':'192.0.2.21','name':'Second PVE','pinned':True,'local':False,'receiver':'live','cluster':'fixture'})
+                        page.reload()
+                        page.locator('nav a[data-nav=testing]').click()
+                        panel.locator('select[name=shutdown_target]').select_option('cluster:fixture')
+                        panel.locator('#shutdown-open').click()
+                        expect(confirm).to_contain_text('Fixture PVE')
+                        expect(confirm).to_contain_text('Second PVE')
+                        confirm.get_by_role('button',name='Cancel').click()
+                        assert calls.count('manual_shutdown')==1
+                        panel.locator('#shutdown-open').click()
+                        confirm.get_by_role('button',name='Confirm shutdown').click()
+                        expect(page.locator('[data-result-route=testing]')).to_contain_text('SYNTHETIC')
+                        assert calls.count('manual_shutdown')==2
                         page.set_viewport_size({'width':1440,'height':900})
                     if low_battery:
                         section=page.locator('#low-battery-test')

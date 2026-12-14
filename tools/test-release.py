@@ -298,6 +298,57 @@ class Release(unittest.TestCase):
         self.d["clusters"]["lab"]["outside"]=False
         self.assertFalse(c.cluster_preflight(self.d,"lab",self.d["nodes"]))
 
+    def test_overlapping_target_lock(self):
+        other = dict(node, ip="192.0.2.31")
+        locks = c.acquire_targets([node])
+        self.assertIsNotNone(locks)
+        try:
+            self.assertIsNone(c.acquire_targets([node, other]))
+            independent = c.acquire_targets([other])
+            self.assertIsNotNone(independent)
+            c.release_targets(independent)
+        finally:
+            c.release_targets(locks)
+
+    def test_native_emergency_independent_delivery(self):
+        other=dict(node,ip="192.0.2.31",cluster="lab")
+        self.d.update(clusters={"lab":"independent"},nodes=[dict(node,cluster="lab"),other])
+        self.stub(c,"verify_node",return_value="unverified")
+        self.stub(c,"live_dispatch",return_value=[(node["ip"],"NOT SENT"),(other["ip"],"accepted")])
+        result=c.manual_cluster(self.d,"lab",native=True)
+        self.assertIn("accepted",str(result))
+        c.verify_node.assert_not_called()
+        self.assertEqual(len(c.live_dispatch.call_args.args[0]["nodes"]),2)
+
+    def test_automatic_worker_keeps_independent_targets_available(self):
+        other=dict(node,ip="192.0.2.31",ups_ips=["192.0.2.11"])
+        self.d.update(protection=True,authorization="test",nodes=[dict(node,ups_ips=[ups["ip"]]),other],
+                      ups=[ups,dict(ups,ip="192.0.2.11")])
+        entered, finish, independent = threading.Event(), threading.Event(), threading.Event()
+        def fake_dispatch(cfg):
+            if cfg["nodes"][0]["ip"] == node["ip"]:
+                entered.set()
+                self.assertTrue(finish.wait(5))
+            else:
+                independent.set()
+            return []
+        self.stub(c,"live_dispatch",side_effect=fake_dispatch)
+        worker=c.AutomaticDispatchWorker()
+        state=c.read_state()
+        low=dict(battery,battery_status=3)
+        try:
+            c.automatic_step(self.d,state,[(ups["ip"],low),("192.0.2.11",utility)],1,worker)
+            self.assertTrue(entered.wait(2))
+            self.assertIsNotNone(c.read_state()["sent"])
+            c.automatic_step(self.d,state,[(ups["ip"],low),("192.0.2.11",low)],2,worker)
+            self.assertTrue(independent.wait(2))
+        finally:
+            finish.set()
+            worker.executor.shutdown(wait=True)
+        worker.collect(state)
+        self.assertEqual(len(c.read_state()["incidents"]),2)
+        self.assertEqual(c.live_dispatch.call_count,2)
+
     def test_invalid_scope(self):
         self.d["nodes"][0]["ups_ips"] = ["192.0.2.99"]
         with self.assertRaises(RuntimeError):

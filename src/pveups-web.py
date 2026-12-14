@@ -489,7 +489,7 @@ def verify_receiver(d, n):
     )
 
 
-def manual_cluster_shutdown(d, f, name):
+def manual_cluster_shutdown(d, f, name, native=False):
     if name not in d.get("clusters", {}) or not any(n.get("cluster") == name for n in d["nodes"]):
         fail("Select an existing nonempty cluster.")
     if f.get("confirm") != "yes" or not d.get("revision") or f.get("revision") != d["revision"]:
@@ -497,20 +497,24 @@ def manual_cluster_shutdown(d, f, name):
     if not firewall_ok():
         fail("Restore the managed firewall first.")
     members = [n for n in d["nodes"] if n.get("cluster") == name]
-    if any(not n.get("hostkey") or n.get("receiver") != "live" for n in members):
+    if not native and any(not n.get("hostkey") or n.get("receiver") != "live" for n in members):
         fail("Verify every cluster receiver in Testing before requesting shutdown.")
+    if native and not any(n.get("hostkey") and n.get("receiver") == "live" for n in members):
+        fail("No previously verified pinned receiver in this cluster.")
     d["revision"] = secrets.token_hex(16)
     write_config(d)
     try:
-        result = json.loads(monitor_command("manual-cluster-internal", name, timeout=330))
+        result = json.loads(monitor_command("manual-cluster-native-internal" if native else "manual-cluster-internal", name, timeout=330))
         events = [str(a) + " — " + str(status) for a, status in result]
     except (ValueError, OSError, sp.SubprocessError):
         events = ["DELIVERY UNCONFIRMED — inspect every cluster member; no automatic retry."]
-    return testing_save([dict(scenario="Actual cluster shutdown: " + name, status="Review per-node delivery", events=events)])
+    return testing_save([dict(scenario=("Native emergency cluster shutdown: " if native else "Actual cluster shutdown: ") + name, status="Review per-node delivery", events=events)])
 
 
 def manual_shutdown(d, f):
     raw = f.get("ip", "")
+    if raw.startswith("cluster-native:"):
+        return manual_cluster_shutdown(d, f, raw[15:], native=True)
     if raw.startswith("cluster:"):
         return manual_cluster_shutdown(d, f, raw[8:])
     a = addr(raw)
@@ -830,13 +834,14 @@ def testing_panel(csrf, s):
             members = [n["name"] + " · " + n["ip"] for n in s["nodes"] if n.get("cluster") == name]
             if members:
                 nodes.append(("cluster:" + name, "Cluster " + name + " — " + ", ".join(members)))
+                nodes.append(("cluster-native:" + name, "NATIVE EMERGENCY " + name + " (quorum/guest risk) — " + ", ".join(members)))
         p += select("shutdown_target", "Target Proxmox node or cluster", nodes, nodes[0][0])
         p += '<p class="muted">Unverified receivers will be checked before poweroff. A missing host key must be pinned first.</p>'
         p += '<button type="button" class="danger" id="shutdown-open"' + ("" if s["firewall"] else " disabled") + '>Shut down selected target</button>'
         p += (
             '<dialog id="shutdown-dialog" aria-labelledby="shutdown-title"><h2 id="shutdown-title">Confirm actual shutdown?</h2>'
             '<p>Power off <strong id="shutdown-target-name"></strong> and its guests now?</p>'
-            '<p class="critical">This is a real shutdown, not a simulation. Cluster requests follow the configured cluster mode and deadline policy.</p>'
+            '<p class="critical">This is a real shutdown, not a simulation. Normal cluster requests follow the configured mode and deadline. Native emergency requests bypass the guest-first barrier; guests may be forcibly stopped and quorum may be lost.</p>'
             + form(csrf, "manual_shutdown", hidden("ip", "") + hidden("revision", s.get("revision", "")) + hidden("confirm", "")
                    + '<button type="button" class="secondary" id="shutdown-cancel" autofocus>Cancel</button>',
                    "Confirm shutdown", "danger") + "</dialog>"
@@ -1130,13 +1135,13 @@ def broker():
                         fail("Another operation is running; retry when it finishes.")
                     lock.seek(0)
                     marker = lock.read()
-                    manual = marker.startswith("cluster:") or marker == addr(req["fields"]["ip"])
+                    manual = marker.startswith(("cluster:", "cluster-native:")) or marker == addr(req["fields"]["ip"])
                     fcntl.flock(lock, fcntl.LOCK_EX)
                 c.finish_removal()
                 lock.truncate(0)
                 if req["action"] == "manual_shutdown":
                     target = req["fields"]["ip"]
-                    lock.write(target if target.startswith("cluster:") else addr(target))
+                    lock.write(target if target.startswith(("cluster:", "cluster-native:")) else addr(target))
                     lock.flush()
                 try:
                     result = perform(req["action"], req["fields"])
@@ -2414,7 +2419,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         out += (
             "<tr><td>"
             + esc(n["name"])
-            + "<br><small>" + esc(n.get("cluster") or "Standalone") + " · " + esc(n.get("policy_mode", "global")) + "</small></td><td>"
+            + "<br><small>" + esc(n.get("cluster") or "Standalone") + " · " + esc(n.get("policy_mode", "global")) + "</small><br><small>" + esc(", ".join(n.get("ups_ips", [])) or "ANY UPS") + " · " + esc(str(n.get("charge", s["policy"]["charge"]))) + "% / " + esc(str(n.get("runtime", s["policy"]["runtime"]))) + " min</small></td><td>"
             + esc(a)
             + "</td><td>"
             + ("VM host · last" if n["local"] else "Parallel")

@@ -1158,15 +1158,7 @@ def guests_stopped(n):
     return bool(data is not None and all(isinstance(x, dict) and x.get("status") == "stopped" for rows in data for x in rows))
 
 
-def coordinated_dispatch(c, name, nodes, readings=()):
-    spec = cluster_settings(c, name)
-    auth = c.get("authorization")
-    def outcome(msg):
-        return [(n["ip"], msg) for n in nodes]
-    if not cluster_preflight(c, name, nodes):
-        return outcome("NOT SENT — coordinated preflight failed: receiver, membership, HA, quorum or controller placement")
-    limit = spec.get("deadline", 180)
-    reserve = spec.get("reserve", 60)
+def runtime_budget(c, nodes, readings, reserve):
     assigned = [node_policy(c, n)[1] for n in nodes]
     known = []
     for a, r in readings:
@@ -1177,9 +1169,38 @@ def coordinated_dispatch(c, name, nodes, readings=()):
                 known.append(r["runtime"] * 60)
         except RuntimeError:
             continue
-    if known:
-        limit = min(limit, max(0, min(known) - reserve))
-    end = time.monotonic() + limit
+    return max(0, min(known) - reserve) if known else None
+
+
+def latest_readings(c):
+    try:
+        data = json.loads((STATE / "telemetry.json").read_text())
+        age = time.time() - data["at"]
+        if data.get("generation") == c.get("generation") and 0 <= age <= max(25, c["poll"] * 3 + 10):
+            return list(data["readings"].items())
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return []
+
+
+def coordinated_dispatch(c, name, nodes, readings=()):
+    spec = cluster_settings(c, name)
+    auth = c.get("authorization")
+    def outcome(msg):
+        return [(n["ip"], msg) for n in nodes]
+    start = time.monotonic()
+    reserve = spec.get("reserve", 60)
+    limit = spec.get("deadline", 180)
+    budget = runtime_budget(c, nodes, readings or latest_readings(c), reserve)
+    end = start + (min(limit, budget) if budget is not None else limit)
+    if not cluster_preflight(c, name, nodes):
+        return outcome("NOT SENT — coordinated preflight failed: receiver, membership, HA, quorum or controller placement")
+    def refresh_deadline():
+        nonlocal end
+        budget = runtime_budget(c, nodes, latest_readings(c), reserve)
+        if budget is not None:
+            end = min(end, time.monotonic() + budget)
+    refresh_deadline()
     def request(n):
         try:
             result = guarded_request(n, auth, "guest-stop-v1")
@@ -1192,6 +1213,7 @@ def coordinated_dispatch(c, name, nodes, readings=()):
         group = [n for n in nodes if n.get("late_guests", False) == late]
         if not group:
             continue
+        refresh_deadline()
         if time.monotonic() >= end:
             complete = False
             break
@@ -1199,6 +1221,7 @@ def coordinated_dispatch(c, name, nodes, readings=()):
         while True:
             if all(parallel(group, guests_stopped)):
                 break
+            refresh_deadline()
             if time.monotonic() >= end:
                 complete = False
                 break
@@ -1244,7 +1267,100 @@ def dispatch_scopes(c, nodes, readings):
     return results
 
 
-def operation_dispatch(fn, automatic=False):
+def acquire_targets(nodes):
+    import fcntl
+    locks = []
+    try:
+        for a in sorted({ip(n["ip"]) for n in nodes}):
+            lock = open(STATE / ("shutdown-" + a + ".lock"), "a")
+            locks.append(lock)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return locks
+    except BlockingIOError:
+        release_targets(locks)
+        return None
+    except BaseException:
+        release_targets(locks)
+        raise
+
+
+def release_targets(locks):
+    for lock in locks:
+        lock.close()
+
+
+def operation_dispatch(fn, nodes):
+    locks = acquire_targets(nodes)
+    if locks is None:
+        fail("An overlapping shutdown operation is in progress; verify independently.")
+    try:
+        return fn()
+    finally:
+        release_targets(locks)
+
+
+class AutomaticDispatchWorker:
+    # Only the monitor thread mutates incident.json; workers return outcomes.
+    def __init__(self):
+        self.executor = cf.ThreadPoolExecutor(max_workers=32)
+        self.pending = []
+
+    def can_start(self, nodes):
+        local = any(n.get("local") for n in nodes)
+        return not (self.pending and (local or any(p[2] for p in self.pending)))
+
+    def start(self, record, fn, locks, nodes):
+        def run_job():
+            try:
+                return fn()
+            finally:
+                release_targets(locks)
+        future = self.executor.submit(run_job)
+        self.pending.append((future, record, any(n.get("local") for n in nodes)))
+
+    def collect(self, state):
+        active = []
+        changed = False
+        for future, record, local in self.pending:
+            if not future.done():
+                active.append((future, record, local))
+                continue
+            try:
+                record["results"] = future.result()
+            except Exception:
+                record["results"] = "DELIVERY UNCONFIRMED — worker interrupted; no automatic retry"
+                LOG.warning("Shutdown worker interrupted; verify independently")
+            changed = True
+        self.pending = active
+        if changed:
+            save_state(state)
+
+
+def launch_automatic(state, record, targets, mark, dispatch, worker=None):
+    if worker is not None and not worker.can_start(targets):
+        save_state(state)
+        return
+    locks = acquire_targets(targets)
+    if locks is None:
+        LOG.warning("Overlapping shutdown in progress; automatic target deferred before dispatch")
+        save_state(state)
+        return
+    try:
+        mark()
+        state["sent"] = record
+        state["incidents"] = (state.get("incidents", []) + [record])[-20:]
+        save_state(state)  # Durable intent before submitting a single operation.
+        LOG.warning("Automatic graceful shutdown: %s", record["reasons"])
+        if worker is not None:
+            worker.start(record, dispatch, locks, targets)
+            locks = None
+        else:
+            record["results"] = dispatch()
+            save_state(state)
+    finally:
+        if locks is not None:
+            release_targets(locks)
+
     import fcntl
     with open(STATE / "shutdown-operation.lock", "a") as lock:
         try:
@@ -1257,13 +1373,17 @@ def operation_dispatch(fn, automatic=False):
         return fn()
 
 
-def manual_cluster(c, name):
+def manual_cluster(c, name, native=False):
     if name not in c.get("clusters", {}):
         fail("Unknown cluster.")
     nodes = [n for n in c["nodes"] if n.get("cluster") == name]
     if not nodes:
         fail("No cluster members.")
     # Entire group is explicitly preflighted; no arbitrary client-supplied IPs.
+    if native:
+        # Explicit emergency selection: deliver() checks each enrolled pinned
+        # receiver independently; one offline node does not suppress others.
+        return live_dispatch(dict(c, nodes=nodes, authorization=None))
     if any(n.get("receiver") != "live" for n in nodes) or parallel(nodes, verify_node) != ["live"] * len(nodes):
         return [(n["ip"], "NOT SENT — cluster receiver preflight failed") for n in nodes]
     manual = dict(c, nodes=nodes, authorization=None)
@@ -1449,7 +1569,7 @@ def simulation_report(policy, scenario, charge=25, runtime=8):
     return {"scenario": scenario, "status": "PASS" if ok else "FAIL", "events": events}
 
 
-def scoped_automatic_step(c, state, readings, now):
+def scoped_automatic_step(c, state, readings, now, worker=None):
     # Independent durable intent per address; prior global intent is inherited
     # conservatively. Reconfiguration/restart never clears an unrecovered latch.
     scopes = state.setdefault("node_scopes", {})
@@ -1457,6 +1577,7 @@ def scoped_automatic_step(c, state, readings, now):
     authorization = c["authorization"]
     targets, reasons = [], []
     triggered_groups = set()
+    selected_groups = []
     for n in c["nodes"]:
         address = n["ip"]
         ns = scopes.setdefault(address, dict(history={}, sent=previous, recovery=0))
@@ -1490,7 +1611,7 @@ def scoped_automatic_step(c, state, readings, now):
             group_state["sent"] = None
         if name in triggered_groups and group_state["sent"] is None:
             targets.extend(members)
-            group_state["sent"] = True
+            selected_groups.append(name)
         elif group_state["sent"]:
             for n in members:
                 if scopes[n["ip"]]["sent"] is None:
@@ -1501,25 +1622,21 @@ def scoped_automatic_step(c, state, readings, now):
         save_state(state)
         return
     record = dict(at=now, reasons=reasons, results="Dispatch started — delivery unconfirmed")
-    for n in targets:
-        scopes[n["ip"]]["sent"] = dict(record)
-    state["sent"] = record
-    state["incidents"] = (state.get("incidents", []) + [record])[-20:]
-    save_state(state)
-    LOG.warning("Automatic scoped graceful shutdown: %s", reasons)
-    record["results"] = dispatch_scopes(c, targets, readings)
-    save_state(state)
+    def mark():
+        for n in targets:
+            scopes[n["ip"]]["sent"] = dict(record)
+        for name in selected_groups:
+            cluster_scopes[name]["sent"] = True
+    snapshot = dict(c, nodes=list(c["nodes"]))
+    return launch_automatic(state, record, targets, mark,
+                            lambda: dispatch_scopes(snapshot, targets, readings), worker)
 
 
-def automatic_step(c, state, readings, now):
+def automatic_step(c, state, readings, now, worker=None):
     if c.get("protection") is not True or not c.get("authorization"):
         return
-    return operation_dispatch(lambda: automatic_step_locked(c, state, readings, now), automatic=True)
-
-
-def automatic_step_locked(c, state, readings, now):
     if scoped_config(c) or "node_scopes" in state:
-        return scoped_automatic_step(c, state, readings, now)
+        return scoped_automatic_step(c, state, readings, now, worker)
     if state.get("authorization") != c["authorization"]:
         state.update(history={}, recovery=0, authorization=c["authorization"])
     reasons = incident_step(c, state, readings, now, "cluster")
@@ -1528,12 +1645,9 @@ def automatic_step_locked(c, state, readings, now):
         return
     # Durable intent before any I/O. A crash may lose delivery, never replay it.
     record = {"at": now, "reasons": reasons, "results": "Dispatch started — delivery unconfirmed"}
-    state["sent"] = record
-    state["incidents"] = (state.get("incidents", []) + [record])[-20:]
-    save_state(state)
-    LOG.warning("Automatic graceful shutdown: %s", reasons)
-    record["results"] = live_dispatch(c)
-    save_state(state)
+    snapshot = dict(c, nodes=list(c["nodes"]))
+    return launch_automatic(state, record, snapshot["nodes"], lambda: None,
+                            lambda: live_dispatch(snapshot), worker)
 
 
 def monitor():
@@ -1555,6 +1669,7 @@ def monitor():
 
 def monitor_loop(c, armed):
     state = read_state() if armed else None
+    worker = AutomaticDispatchWorker() if armed else None
     LOG.info("PVEUPS %s started. Automatic protection enabled: %s", VERSION, armed)
     import threading
 
@@ -1569,6 +1684,8 @@ def monitor_loop(c, armed):
 
     while True:
         start = time.monotonic()
+        if worker is not None:
+            worker.collect(state)
         readings = parallel(c["ups"], poll)
         now = time.time()
         save_state(
@@ -1585,7 +1702,7 @@ def monitor_loop(c, armed):
             if not armed:
                 c["nodes"] = []
         if armed:
-            automatic_step(c, state, readings, now)
+            automatic_step(c, state, readings, now, worker)
         time.sleep(max(0, c["poll"] - (time.monotonic() - start)))
 
 
@@ -2287,10 +2404,11 @@ def main():
     elif cmd == "manual-internal":
         d = json.loads((CFG / "config.json").read_text())
         n = next(n for n in d["nodes"] if n["ip"] == ip(args[0]))
-        say(operation_dispatch(lambda: deliver(n)))
-    elif cmd == "manual-cluster-internal":
+        say(operation_dispatch(lambda: deliver(n), [n]))
+    elif cmd in ("manual-cluster-internal", "manual-cluster-native-internal"):
         d = json.loads((CFG / "config.json").read_text())
-        say(json.dumps(operation_dispatch(lambda: manual_cluster(d, args[0]))))
+        members = [n for n in d["nodes"] if n.get("cluster") == args[0]]
+        say(json.dumps(operation_dispatch(lambda: manual_cluster(d, args[0], native=cmd == "manual-cluster-native-internal"), members)))
     elif cmd == "verify-clusters":
         d = json.loads((CFG / "config.json").read_text())
         say(json.dumps({name: cluster_preflight(d, name, [n for n in d["nodes"] if n.get("cluster") == name])
