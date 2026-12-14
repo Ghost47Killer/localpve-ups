@@ -26,6 +26,11 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
         def rpc(action,fields=None):
             calls.append(action)
             if action=='status': return status
+            if production and action=='save_assignments':
+                assert fields['revision']=='revision',fields
+                assert json.loads(fields['assignments'])==[['192.0.2.20','','selected',[address]]],fields
+                status['nodes'][0]['ups_ips']=[address]
+                return 'SYNTHETIC — assignments saved'
             if production and action=='remove_node':
                 assert fields==dict(ip='192.0.2.20',enrollment_id='',confirm='yes'),fields
                 status['nodes']=[]
@@ -158,6 +163,13 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         modal.locator('input[name=name]').fill('Home Lab')
                         page.locator('#ui-dialog-close').click()
                         expect(page.locator('#protection')).not_to_contain_text('Simulation')
+                        row=page.locator('#assignment-table [data-assignment-node]')
+                        row.locator('details.inline-ups summary').click()
+                        row.locator('[name=all_ups]').uncheck()
+                        expect(row.locator('input[name="assigned_ups_'+address+'"]')).to_be_checked()
+                        page.locator('#assignment-form button[type=submit]').click()
+                        expect(page.locator('#ui-action-result')).to_contain_text('assignments saved')
+                        assert 'save_assignments' in calls
                         page.locator('[data-subnav=nodes]').click()
                         original=status['nodes']
                         status['nodes']=[]
