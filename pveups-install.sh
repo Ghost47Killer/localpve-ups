@@ -29,7 +29,7 @@ fi
 cat > "$work/pins" <<'PINS'
 bea8a6dc2ee698969854ad3fb6fd2188aab8776d2e3cfc1d0d76eb7376eceb30  pveups-update.sh
 58303188b4705b6f0194e8c17e209b59677823b47aba0315040fb98c08084851  src/pveups-web.py
-f21c8672acd48e2861600ef6295ca4781637d629bbbf8fa9467d7091d1a012bf  src/pveups.py
+bf1946e68fbb1636b8abea84bc7018bf78467b5afe97253ccf19b9287bf57bcb  src/pveups.py
 PINS
 if [[ -n ${PVEUPS_COMMIT:-} ]]; then
     [[ $PVEUPS_COMMIT =~ ^[a-f0-9]{40}$ ]]

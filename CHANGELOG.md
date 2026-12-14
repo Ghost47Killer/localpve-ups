@@ -2,6 +2,8 @@
 
 ## 1.0.0 — live shutdown, physical acceptance pending
 
+- Default the generated host enrollment confirmation to Yes; retain explicit confirmation for actual shutdown and protection activation.
+
 - Added opt-in development synchronization against the exact passing main commit, same-version file comparisons, repair, revision tracking, check-only mode and atomic launcher refresh. Production channel remains unchanged.
 
 - Added confirmed controller removal with dispatch synchronization, recovery on interruption and key deletion. UPS monitoring continues. Protection turns off.

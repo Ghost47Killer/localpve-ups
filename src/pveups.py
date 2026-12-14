@@ -758,7 +758,7 @@ if __name__=='__main__':
             host_remove()
         elif not sys.argv[1:]:
             say('PVEUPS graceful shutdown enrollment: '+TARGET+' from '+SOURCE)
-            if not yes('Authorize this controller key to request real poweroff?',False): fail('Cancelled.')
+            if not yes('Authorize this controller key to request real poweroff?',True): fail('Cancelled.')
             host_setup(SOURCE,PUBLIC_KEY,TARGET)
         else: fail('Usage: enrollment script [--remove]')
     except (RuntimeError,ValueError,KeyError,OSError,sp.SubprocessError) as e:
@@ -1832,6 +1832,7 @@ def selftest():
             self.assertIn("10.0.0.1", payload)
             self.assertIn("10.0.0.2", payload)
             self.assertIn("ssh-ed25519 TESTKEY", payload)
+            self.assertIn("yes('Authorize this controller key to request real poweroff?',True)", payload)
             self.assertIn("sudo -v", payload)
             self.assertIn("sudo -- /usr/bin/python3 -I", payload)
             self.assertNotIn("def monitor(", payload)
