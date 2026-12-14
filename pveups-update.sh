@@ -64,6 +64,11 @@ if [[ "${1:-}" == --self-test ]]; then
     [[ $(first_migration 20 21) == 21 ]]
     [[ $(first_migration 19 21) == 20 ]]
     [[ $(first_migration 19 20) == 20 ]]
+    [[ $(first_migration 19 22) == 20 ]]
+    [[ $(first_migration 20 22) == 21 ]]
+    [[ $(first_migration 21 22) == 22 ]]
+    [[ $(first_migration 22 22) == 22 ]]
+    validate_channel <(printf '{"version":"1.0.2","commit":"%040d","run_id":1,"migrations":["0.5.4","1.0.0","1.0.1","1.0.2"]}' 0) >/dev/null
     [[ $(first_migration 18 19) == 19 ]]
     [[ $(first_migration 19 19) == 20 ]]
     echo 'PASS: migration order, same-version refresh, unknown-release refusal, old/new manifest paths and ambiguity rejection.'
@@ -186,8 +191,8 @@ runs=[r for r in d.get('workflow_runs',[]) if r.get('head_sha')==head and r.get(
 if not runs: sys.exit('No regression run for current main; no changes applied.')
 r=max(runs,key=lambda x:x['id'])
 if r.get('status')!='completed' or r.get('conclusion')!='success': sys.exit('Current main regression is not successful; no changes applied.')
-# The current complete migration supports both v1.0.0 and v1.0.1.
-print(json.dumps(dict(version='1.0.1',commit=head,run_id=r['id'],migrations=sys.argv[3:]+['1.0.0','1.0.1'])))
+# The complete migration supports previous v1 releases and same-version repair.
+print(json.dumps(dict(version='1.0.2',commit=head,run_id=r['id'],migrations=sys.argv[3:]+['1.0.0','1.0.1','1.0.2'])))
 PYDEV
 else
     "${CURL[@]}" "https://raw.githubusercontent.com/$REPO/main/release-channel.json" -o "$WORK/channel.json"

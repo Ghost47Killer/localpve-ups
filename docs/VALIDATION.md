@@ -1,6 +1,6 @@
-# Physical acceptance for v1.0.1
+# Physical acceptance for v1.0.2
 
-**Open.** The administrator performs these checks. Automated tests use inert transports. Prior operator evidence covers Eaton 5PX polling (including MD5/DES), SSH pinning, restricted checks, old receiver receipt and a previous fresh install. Those results do not establish graceful poweroff or v1.0.1 installation.
+**Open.** The administrator performs these checks. Automated tests use inert transports. Prior operator evidence covers Eaton 5PX polling (including MD5/DES), SSH pinning, restricted checks, old receiver receipt and a previous fresh install. Those results do not establish graceful poweroff or v1.0.2 installation.
 
 ## Before using real equipment
 
@@ -8,7 +8,7 @@
 - [ ] Install on a fresh Debian 13 VM. Confirm SSH remains reachable from a second authorized session, HTTPS 8443 responds and the TLS fingerprint matches. Verify unauthorized clients are blocked.
 - [ ] Check multiple networks, management interface, source routes, firewall persistence, default-deny egress and service identities. Disable and re-enable management SSH from the website with a console open.
 - [ ] Add the UPS, test its read-only profile, verify real charge, runtime, source, input/output voltage and load. Check automatic startup, reboot recovery, an unreachable device, telemetry expiry and an intentional monitoring stop across saves and reboot. Resume monitoring.
-- [ ] Upgrade a disposable v1.0.0 VM with the verified launcher bootstrap, then run the ordinary updater and check-only mode again. Check revision, launcher, service status, monitoring and preserved settings. Confirm protection remains off after migration.
+- [ ] Upgrade disposable v1.0.0 and v1.0.1 VMs to v1.0.2 with the verified launcher bootstrap, then run the ordinary updater and check-only mode again. Check revision, launcher, service status, monitoring and preserved settings. Confirm protection remains off after migration.
 - [ ] On disposable VM copies, compare the locally patched and consolidated 0.5.4 upgrades. Confirm credentials, pins, TLS, firewall, network, history and backups survive. Verify restoration after a failed update and removal of temporary egress rules.
 
 ## Actual shutdown on the disposable R620

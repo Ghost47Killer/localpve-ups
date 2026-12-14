@@ -1,4 +1,4 @@
-# UPS Control v1.0.1 (development candidate)
+# UPS Control v1.0.2 (development candidate)
 
 PVEUPS monitors network UPS devices from a dedicated Debian 13 controller and requests graceful shutdown of standalone or clustered Proxmox hosts over restricted, pinned SSH. The website is called UPS Control.
 
@@ -32,7 +32,7 @@ PVEUPS monitors network UPS devices from a dedicated Debian 13 controller and re
 - [Physical acceptance checklist](docs/VALIDATION.md) · [Changelog](CHANGELOG.md)
 - [Current developer/Codex handoff](ai/ACTIVE-HANDOFF.md) · [GitHub Actions](https://github.com/Ghost47Killer/localpve-ups/actions) · [Operator controls PR #2](https://github.com/Ghost47Killer/localpve-ups/pull/2)
 
-The older immutable v1.0.1 installer/launcher bootstrap remains documented as a known passing baseline, not the latest operator-controls payload. Development updates require a successful exact-main push regression. Never bypass this gate; keep real addresses, credentials, keys, enrollment scripts and backups private.
+The fresh-install and launcher-bootstrap guides select the exact current passing main revision. Existing v1.0.0/1.0.1 launchers hardcode an older target version: replace them once using the verified launcher bootstrap before updating to v1.0.2. Development updates require a successful exact-main push regression. Never bypass this gate; keep real addresses, credentials, keys, enrollment scripts and backups private.
 
 ## Repository layout
 

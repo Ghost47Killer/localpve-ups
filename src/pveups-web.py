@@ -1959,7 +1959,7 @@ def wrap(body, title="UPS Control", csrf=None):
         + esc(title)
         + '</title><link rel="icon" type="image/svg+xml" href="/favicon.svg"><style>'
         + CSS
-        + '</style><script src="/appearance.js"></script></head><body><header><strong>◈ UPS Control <small>v1.0.1</small></strong>'
+        + '</style><script src="/appearance.js"></script></head><body><header><strong>◈ UPS Control <small>v1.0.2</small></strong>'
         + nav
         + right
         + "</header><main>"
@@ -2712,7 +2712,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + '<p class="muted">Dashboard refresh: 5 seconds. Optional voltage and load readings: every 30 seconds. Saving settings preserves monitoring and disables automatic protection.</p></section></div>'
     )
     out += (
-        '<div data-settings-tile="backups" id="backups"><section><h2>Backup &amp; updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.1</strong></div><div class="settingsrow"><span>Update source</span><strong>GitHub main · verified console updates</strong></div><p class="muted">Updates and backup restoration require trusted VM console maintenance. Browser updates are not implemented.</p><h3>Private local backups</h3>'
+        '<div data-settings-tile="backups" id="backups"><section><h2>Backup &amp; updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.2</strong></div><div class="settingsrow"><span>Update source</span><strong>GitHub main · verified console updates</strong></div><p class="muted">Updates and backup restoration require trusted VM console maintenance. Browser updates are not implemented.</p><h3>Private local backups</h3>'
         + form(csrf, "backup", "", "Create backup", "", True)
         + form(csrf, "backups", "", "List backups", "secondary", True)
         + "</section></div></div></div>"

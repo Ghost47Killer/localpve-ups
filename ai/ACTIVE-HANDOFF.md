@@ -1,8 +1,8 @@
-# UPS Control / PVEUPS v1.0.1 — consolidated handoff
+# UPS Control / PVEUPS v1.0.2 — consolidated handoff
 
 ## Status and source of truth
 
-The main branch is the intended integration source. PR #2 consolidates the operator controls on top of the previously merged cluster implementation (main baseline 91f5a0b). Check the PR merge state and exact-main GitHub Actions result before deployment. The approved production channel is still 0.5.4. Physical acceptance and independent Codex audit are outstanding. Do not promote the channel based on CI alone.
+Main is the integration source. PR #2 merged operator controls at 35b16ae, with a passing pre-merge application regression. v1.0.2 is the version refresh of that consolidated implementation; it includes migration compatibility from v1.0.1 and a verified replacement launcher. Check the exact-main GitHub Actions result before deployment. The approved production channel is still 0.5.4. Physical acceptance and independent Codex audit are outstanding. Do not promote the channel based on CI alone.
 
 ## Operator-approved behavior
 
@@ -26,7 +26,7 @@ The main branch is the intended integration source. PR #2 consolidates the opera
 - Named UPS checkbox attachments with explicit All or Selected scope. Selected cannot be empty; nonexistent UPS rejected; attached UPS must be reassigned before deletion. All includes future UPS devices. Global/custom charge/runtime thresholds and monitor-only.
 - Friendly allowlist rows with individual IPv4/CIDR values, normalization, lockout prevention and firewall rollback. Removal/narrowing confirmation enforced at broker; client-side confirmation conservatively detects changed rows.
 - Offline cleanup available even with no nodes; controller removal independent from host; per-node key pairs, trusted Ed25519 SHA256 pin, safe receiver checks and re-enrollment.
-- Canonical fresh installer, immutable older bootstrap, verified same-version development synchronization, migration from 0.5.4 and earlier 1.0.0, preserved configuration and credentials.
+- Canonical fresh installer, immutable older bootstrap, verified same-version development synchronization, migration from 0.5.4, 1.0.0 and 1.0.1, preserved configuration and credentials.
 
 ## Shutdown invariants
 
@@ -37,7 +37,7 @@ Durable intent before sending, per-target leases, exclusive active VM-host lease
 ## Codex verification checklist
 
 - Review the complete diff from 91f5a0b through PR #2 and exact-main CI. Run installer self-test, updater self-test, core/web, release, removal, browser and checksum checks. No real SSH/poweroff in tests.
-- Verify numbered cluster create/edit/duplicate rejection and compatibility with existing named groups. Verify selected and all UPS modes, invalid/empty attachment rejection, multiple UPS independent/coordinated trigger behavior, deletion guard.
+- Verify v1.0.1 → v1.0.2 migration, launcher replacement, version display and same-version refresh. Verify numbered cluster create/edit/duplicate rejection and compatibility with existing named groups. Verify selected and all UPS modes, invalid/empty attachment rejection, multiple UPS independent/coordinated trigger behavior, deletion guard.
 - Verify direct shutdown dialogs from Protection and Testing, both confirmation steps and cancellation, stale revisions, session/CSRF denial and no password in manual requests.
 - Verify allowlist additions, normalization, removal/narrowing and both confirmations, cancellation, stale edits, current-client preservation, restricted ranges, firewall rollback and SSH policy.
 - Verify fresh protection off, password-free enable with readiness checks, wrong/missing password disable rejection, monitoring stop guard, config reset and reload, normal reboot persistence. Check every mutation path for unintended disarming/rearming or stale dispatch.

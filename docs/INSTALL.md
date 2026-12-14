@@ -1,12 +1,10 @@
-# Installing UPS Control v1.0.1 (development candidate)
+# Installing UPS Control v1.0.2 (development candidate)
 
 ## Fresh installation — copy and paste
 
-This block installs the earlier verified v1.0.1 baseline. It does not include the newest numbered-cluster/operator-control changes. After installation, use the verified development updater below to synchronize with current passing main **before enrolling live hosts**. Do not enable protection until the complete candidate is reviewed.
+Use a fresh dedicated Debian 13 VM or physical PC with a normal sudo administrator, trusted console and temporary internet access. Do not use a Proxmox host or container. Take a snapshot or backup first. A physical PC requires an additional DEDICATED confirmation in the installer.
 
-Use a fresh **dedicated Debian 13 VM** with a normal sudo administrator, console access and temporary connectivity to Debian repositories and GitHub. Take a VM snapshot first. Keep a console open through commissioning. This build can initiate real graceful shutdown. The physical acceptance checklist is still open; this is not the approved production channel.
-
-Paste the whole block in Bash. It requires a successful main-branch push run for the specified commit, checks the installer against a pinned SHA-256 digest, and runs it. The installer verifies its own pinned application files before privilege elevation for deployment.
+The following block selects the exact current main commit, requires its successful push regression, obtains its installer and SHA-256 manifest from that same immutable revision, and runs the verified installer. This trusts GitHub and repository maintainers; it is not an independent signature.
 
 ```bash
 clear
@@ -14,35 +12,57 @@ clear
     set -euo pipefail
     umask 077
     [[ $EUID != 0 && ! -e /usr/bin/pveversion && ! -d /etc/pve ]] &&
-        systemd-detect-virt --vm --quiet &&
+        ! systemd-detect-virt --container --quiet &&
         grep -qx 'VERSION_ID="13"' /etc/os-release && grep -qx 'ID=debian' /etc/os-release ||
-        { echo 'Use a normal administrator on a dedicated Debian 13 VM.' >&2; exit 1; }
+        { echo 'Use a normal administrator on dedicated Debian 13.' >&2; exit 1; }
     sudo -v
     if ! command -v curl >/dev/null || ! command -v python3 >/dev/null ||
        [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
         sudo apt-get update
         sudo apt-get install -y curl ca-certificates python3
     fi
-    export PVEUPS_COMMIT=08ad921034bf309aa6aff015b6ae9cc4be809cce
     REPO=Ghost47Killer/localpve-ups
     WORK=$(mktemp -d)
     trap 'rm -rf -- "$WORK"' EXIT
     curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 60 \
-        "https://api.github.com/repos/$REPO/actions/runs/49193697616" -o "$WORK/ci.json"
+        "https://api.github.com/repos/$REPO/git/ref/heads/main" -o "$WORK/head.json"
+    PVEUPS_COMMIT=$(python3 -I - "$WORK/head.json" <<'PY'
+import json,re,sys
+d=json.load(open(sys.argv[1]))
+s=d.get("object",{}).get("sha","")
+if d.get("ref")!="refs/heads/main" or not re.fullmatch(r"[a-f0-9]{40}",s):
+    sys.exit("Invalid main revision")
+print(s)
+PY
+)
+    export PVEUPS_COMMIT
+    curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 60 \
+        "https://api.github.com/repos/$REPO/actions/workflows/lab-regression.yml/runs?branch=main&event=push&head_sha=$PVEUPS_COMMIT&per_page=20" -o "$WORK/ci.json"
     python3 -I - "$WORK/ci.json" "$PVEUPS_COMMIT" "$REPO" <<'PY'
 import json,sys
 d=json.load(open(sys.argv[1]))
-if not (d.get("head_sha")==sys.argv[2] and d.get("repository",{}).get("full_name")==sys.argv[3]
-        and d.get("head_branch")=="main" and d.get("event")=="push"
-        and d.get("path")==".github/workflows/lab-regression.yml"
-        and d.get("status")=="completed" and d.get("conclusion")=="success"):
-    sys.exit("The pinned regression run has not passed. Installation stopped.")
+runs=[r for r in d.get("workflow_runs",[]) if r.get("head_sha")==sys.argv[2]
+      and r.get("head_branch")=="main" and r.get("event")=="push"]
+if not runs:
+    sys.exit("No exact-main regression. Installation stopped.")
+r=max(runs,key=lambda r:r["id"])
+if not (r.get("repository",{}).get("full_name")==sys.argv[3]
+        and r.get("path")==".github/workflows/lab-regression.yml"
+        and r.get("status")=="completed" and r.get("conclusion")=="success"):
+    sys.exit("Exact-main regression not successful. Installation stopped.")
 PY
-    curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 120 \
-        "https://raw.githubusercontent.com/$REPO/$PVEUPS_COMMIT/pveups-install.sh" \
-        -o "$WORK/pveups-install.sh"
-    printf '%s  %s\n' 'e500d6af8f7bb2863d3e63b1cc3a90394e0f7e8902f27791f3bf109faffad868' "$WORK/pveups-install.sh" |
-        sha256sum --strict -c -
+    for file in SHA256SUMS pveups-install.sh; do
+        curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 120 \
+            "https://raw.githubusercontent.com/$REPO/$PVEUPS_COMMIT/$file" -o "$WORK/$file"
+    done
+    (cd "$WORK"; python3 -I - <<'PY'
+import pathlib,re,hashlib
+lines=pathlib.Path("SHA256SUMS").read_text().splitlines()
+matches=[m.group(1) for line in lines if (m:=re.fullmatch(r"([a-f0-9]{64})  pveups-install\.sh",line))]
+if len(matches)!=1 or hashlib.sha256(pathlib.Path("pveups-install.sh").read_bytes()).hexdigest()!=matches[0]:
+    raise SystemExit("Installer checksum mismatch")
+PY
+    )
     bash -n "$WORK/pveups-install.sh"
     bash "$WORK/pveups-install.sh" install </dev/tty
 )
@@ -66,7 +86,7 @@ The updater refuses pending/failed exact-main CI. Check the resulting revision a
 
 ### Dedicated physical controller
 
-Current source also supports a dedicated Debian 13 physical PC with explicit local confirmation. The older pinned copy-and-paste block above is VM-only. For physical installation, use a reviewed exact passing current-main source checkout transferred privately, verify its SHA256SUMS and run `bash pveups-install.sh install` as the normal sudo administrator. Never run the controller installer on Proxmox or inside an LXC. Keep the controller, UPS management interfaces and switches powered until shutdown completes.
+The same verified installer supports a dedicated Debian 13 physical PC with explicit local confirmation. Alternatively transfer an exact passing current-main source checkout privately, verify its SHA256SUMS and run `bash pveups-install.sh install` as the normal sudo administrator. Never run the controller installer on Proxmox or inside an LXC. Keep the controller, UPS management interfaces and switches powered until shutdown completes.
 
 ### Management access
 
