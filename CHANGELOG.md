@@ -2,6 +2,7 @@
 
 ## 1.0.2 — development candidate, physical acceptance pending
 
+- Correct the legacy migration-target guard to accept v1.0.2 (index 22) and reject unsupported later targets. Fresh candidate installs select verified development updates and refuse stale or symlinked home launchers. Self-tests exercise the actual guard and installer launcher setup.
 - Version refresh of merged v1.0.1 operator controls (PR #2). Application, website, installer, development updater, migration and documentation agree on 1.0.2.
 - Accept migration from 0.5.4, 1.0.0 and 1.0.1, plus same-version repair. Existing older v1 launchers need the verified one-time replacement because their target versions are hardcoded.
 - Fresh installation and launcher-bootstrap documentation select an immutable exact-main revision only after successful CI and verify its manifest. Production channel remains 0.5.4; Codex review and physical acceptance remain open.

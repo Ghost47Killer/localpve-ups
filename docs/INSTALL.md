@@ -72,14 +72,15 @@ Select the interface bearing the VM management IPv4. Enter the **browser and SSH
 
 Open the printed HTTPS URL on port 8443 and compare the certificate SHA-256 fingerprint against the trusted console **before** entering credentials. Fresh installations use username `admin` and a unique randomly generated password printed on the VM console. Save it securely. Change it in Settings if desired. Updates retain existing credentials. If an earlier development build still requires a first-login password change, complete it or use the reset command below. SSH is enabled on TCP 22 for the management allowlist. Settings → Network → SSH settings controls firewall access without altering Linux authentication. Management address changes require console maintenance.
 
-### Synchronize the current candidate
+### Check the installed candidate
+
+The fresh installer installs v1.0.2 directly and selects the verified development update channel for the installing administrator. It does not install 0.5.4 first or silently retain an incompatible home-directory launcher. Protection starts off. The production channel remains unchanged.
 
 From the normal controller administrator account, with console access and protection off:
 
 ```bash
 clear
-bash ~/pveups-update.sh --development --check
-bash ~/pveups-update.sh --development
+bash ~/pveups-update.sh --check
 ```
 
 The updater refuses pending/failed exact-main CI. Check the resulting revision and services; never bypass the gate. Follow [monitoring setup](UPS-ONLY.md), [cluster configuration](CLUSTER-SHUTDOWN.md) and [acceptance](VALIDATION.md). Use the [migration guide](LOCAL-APPLIANCE.md) for an existing appliance.

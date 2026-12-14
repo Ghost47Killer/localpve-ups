@@ -15,7 +15,7 @@ The launcher validates ordered version history, a 40-character commit, successfu
 
 ## One-time v1.0.0 / v1.0.1 launcher bootstrap
 
-The launcher below is fetched from the exact current passing main commit and checked against its manifest. It supports v1.0.2 and same-version synchronization. Existing v1.0.0/1.0.1 launchers must be replaced first; do not run their older version-selection logic against the new main payload.
+The launcher below is fetched from the exact current passing main commit and checked against its manifest. It supports v1.0.2 and same-version synchronization. Existing v1.0.0/1.0.1 launchers and the initial v1.0.2 launcher (commit 0c7768a, which rejected target index 22) must be replaced first; do not run their older version-selection logic against the new main payload. Fresh installs from the corrected candidate already select the development channel.
 
 Use a maintenance window, take a private VM snapshot, disable automatic protection, and keep independent console access. From a trusted Windows workstation with authorized SSH access and OpenSSH client installed, paste the following into PowerShell. Verify the VM's SSH host key independently before accepting it. The launcher is fetched from an immutable passing application commit resolved from main. Its SHA-256 is checked against that commit's manifest before transfer and again on the controller. This trusts GitHub and repository maintainers, not an independent signature. The managed firewall is not relaxed for this transfer.
 
