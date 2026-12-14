@@ -1751,6 +1751,16 @@ def form(csrf, action, inside, button, style="", inline=False):
     )
 
 
+FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+    '<rect width="32" height="32" rx="7" fill="#101827"/>'
+    '<rect x="5" y="8" width="21" height="16" rx="3" fill="none" stroke="#36c5ad" stroke-width="2.5"/>'
+    '<rect x="27" y="12" width="3" height="8" rx="1" fill="#36c5ad"/>'
+    '<path d="M17 9 10 17h6l-1 6 8-9h-7z" fill="#f5d16a"/>'
+    '</svg>'
+)
+
+
 def wrap(body, title="UPS Control", csrf=None):
     nav = ""
     if csrf:
@@ -1777,7 +1787,7 @@ def wrap(body, title="UPS Control", csrf=None):
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'
         + esc(title)
-        + "</title><style>"
+        + '</title><link rel="icon" type="image/svg+xml" href="/favicon.svg"><style>'
         + CSS
         + '</style><script src="/appearance.js"></script></head><body><header><strong>◈ UPS Control <small>v1.0.0</small></strong>'
         + nav
@@ -2842,7 +2852,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "same-origin")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
         )
         self.send_header("Content-Length", str(len(data)))
         if cookie:
@@ -2902,6 +2912,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
             )
 
     def do_GET(self):
+        if self.path == "/favicon.svg":
+            if not self.valid_host():
+                return self.send("Invalid Host", 400)
+            payload = FAVICON_SVG.encode("utf-8")
+            self.send_response(200)
+            self.close_connection = True
+            self.send_header("Content-Type", "image/svg+xml")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "same-origin")
+            self.send_header("Content-Security-Policy", "default-src 'none'")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if self.path in ("/appearance.js", "/layout.js", "/events.js"):
             if not self.valid_host():
                 return self.send("Invalid Host", 400)
@@ -3326,6 +3352,10 @@ def selftest():
                             self.assertEqual(request("GET", "/pveups-local-telemetry")[0], 401)
                             self.assertEqual(request("GET", "/layout.js")[0], 401)
                             self.assertEqual(request("GET", "/appearance.js")[0], 200)
+                            icon = request("GET", "/favicon.svg")
+                            self.assertEqual(icon[0], 200)
+                            self.assertEqual(icon[1], FAVICON_SVG)
+                            self.assertIn('href="/favicon.svg"', request("GET", "/login")[1])
                             self.assertEqual(
                                 request("POST", "/action", {"action": "start", "csrf": "bad"})[0], 303
                             )

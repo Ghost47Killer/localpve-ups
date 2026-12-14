@@ -63,6 +63,10 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                     if production:
                         expect(page).to_have_title('UPS Control')
                         expect(page.locator('header')).to_contain_text('UPS Control')
+                        expect(page.locator('link[rel=icon]')).to_have_attribute('href','/favicon.svg')
+                        icon=page.request.get(origin+'/favicon.svg')
+                        assert icon.status==200 and icon.headers['content-type']=='image/svg+xml'
+                        assert '<svg' in icon.text()
                     assert page.request.get(origin+'/pveups-local-telemetry').status==401
                     page.locator('input[name=username]').fill('admin')
                     page.locator('input[name=password]').fill('test password 12345')
