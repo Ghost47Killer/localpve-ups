@@ -1,8 +1,8 @@
-# Installing PVEUPS v1.0.0
+# Installing UPS Control v1.0.1 (development candidate)
 
 ## Fresh installation — copy and paste
 
-Use a fresh **dedicated Debian 13 VM** with a normal sudo administrator, console access and temporary connectivity to Debian repositories and GitHub. Take a VM snapshot first. Keep a console open through commissioning. This build can initiate real graceful shutdown. The physical acceptance checklist is still open.
+Use a fresh **dedicated Debian 13 VM** with a normal sudo administrator, console access and temporary connectivity to Debian repositories and GitHub. Take a VM snapshot first. Keep a console open through commissioning. This build can initiate real graceful shutdown. The physical acceptance checklist is still open; this is not the approved production channel.
 
 Paste the whole block in Bash. It requires a successful main-branch push run for the specified commit, checks the installer against a pinned SHA-256 digest, and runs it. The installer verifies its own pinned application files before privilege elevation for deployment.
 
@@ -21,12 +21,12 @@ clear
         sudo apt-get update
         sudo apt-get install -y curl ca-certificates python3
     fi
-    export PVEUPS_COMMIT=0b90eb0243866dbc9c7563addd4c3a35cbde6f06
+    export PVEUPS_COMMIT=08ad921034bf309aa6aff015b6ae9cc4be809cce
     REPO=Ghost47Killer/localpve-ups
     WORK=$(mktemp -d)
     trap 'rm -rf -- "$WORK"' EXIT
     curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 60 \
-        "https://api.github.com/repos/$REPO/actions/runs/49184706305" -o "$WORK/ci.json"
+        "https://api.github.com/repos/$REPO/actions/runs/49193697616" -o "$WORK/ci.json"
     python3 -I - "$WORK/ci.json" "$PVEUPS_COMMIT" "$REPO" <<'PY'
 import json,sys
 d=json.load(open(sys.argv[1]))
@@ -39,7 +39,7 @@ PY
     curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 120 \
         "https://raw.githubusercontent.com/$REPO/$PVEUPS_COMMIT/pveups-install.sh" \
         -o "$WORK/pveups-install.sh"
-    printf '%s  %s\n' 'fe0991c11587d87a5f83956e8cee71acda430cca4c9886f914d64257f3c9d411' "$WORK/pveups-install.sh" |
+    printf '%s  %s\n' 'e500d6af8f7bb2863d3e63b1cc3a90394e0f7e8902f27791f3bf109faffad868' "$WORK/pveups-install.sh" |
         sha256sum --strict -c -
     bash -n "$WORK/pveups-install.sh"
     bash "$WORK/pveups-install.sh" install </dev/tty

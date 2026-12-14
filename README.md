@@ -10,13 +10,13 @@ The UPS Control website is the management interface for PVEUPS. PVEUPS monitors 
 - [Configure monitoring and shutdown policy](docs/UPS-ONLY.md)
 - [Perform the R620 shutdown and physical acceptance checks](docs/VALIDATION.md)
 - [Security boundaries](docs/SECURITY.md) · [Engineering audit](docs/AUDIT.md) · [Changelog](CHANGELOG.md)
-- [Verified application run](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49184706305) · [Developer handoff](ai/ACTIVE-HANDOFF.md)
+- [Verified application run](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49193697616) · [Developer handoff](ai/ACTIVE-HANDOFF.md)
 
-Use the development updater for v1.0.1 after its exact main regression passes. The existing v1.0.0 launcher needs a one-time verified replacement; the approved production channel remains unchanged. Keep deployment keys, enrollment scripts, configuration, backups and operator evidence private.
+The pinned v1.0.1 application regression passed. Use the [one-time verified launcher bootstrap](docs/LOCAL-APPLIANCE.md#one-time-v100-launcher-bootstrap) for an existing v1.0.0 VM; the approved production channel remains unchanged. Keep deployment keys, enrollment scripts, configuration, backups and operator evidence private.
 
 ## Repository layout
 
 - [Current application](src/) contains the controller and HTTPS website.
 - [Tools](tools/) includes offline host cleanup, diagnostics and regression tests.
-- [Updates](updates/) contains the v1.0.0 migration and the ordered upgrade scripts for older appliances.
+- [Updates](updates/) contains the v1.0.1-compatible migration and the ordered upgrade scripts for older appliances.
 - [Archive](archive/) preserves historical installers and test fixtures.
