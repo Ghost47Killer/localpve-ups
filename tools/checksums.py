@@ -8,6 +8,21 @@ def hashes(files):
     return "".join(f"{sha256(f.read_bytes()).hexdigest()}  {f.as_posix()}\n" for f in sorted(files))
 
 
+import base64, zlib
+
+web = Path("src/pveups-web.py")
+encoded = base64.b64encode(zlib.compress(Path("tools/pveups-host-cleanup.sh").read_bytes(), 9))
+source = web.read_text()
+start = source.index("CLEANUP = ")
+end = source.index("  # generated cleanup payload", start)
+web.write_text(
+    source[:start]
+    + "CLEANUP = zlib.decompress(base64.b64decode("
+    + repr(encoded)
+    + ")).decode()"
+    + source[end:]
+)
+
 installer = Path("pveups-install.sh")
 head, tail = installer.read_text().split("<<'PINS'\n", 1)
 payload = [Path(s) for s in ("src/pveups.py", "src/pveups-web.py", "pveups-update.sh")]

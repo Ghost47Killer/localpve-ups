@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """PVEUPS controller: local HTTPS UI and bounded Unix-socket maintenance broker."""
 
+import base64, zlib
 import contextlib
 import copy
 import fcntl
@@ -284,7 +285,7 @@ def sanitized(d):
             for u in d["ups"]
         ],
         "nodes": [
-            {k: n[k] for k in ("ip", "name", "local", "receiver") if k in n}
+            {k: n[k] for k in ("ip", "name", "local", "receiver", "enrollment_id") if k in n}
             | {"pinned": bool(n.get("hostkey"))}
             for n in d["nodes"]
         ],
@@ -320,9 +321,10 @@ def enroll(n):
     c = core()
     a = addr(n["ip"])
     p = c.keypath(a)
-    if p.is_symlink():
+    if p.parent.is_symlink() or p.is_symlink():
         fail("Unsafe key path.")
     if not p.exists():
+        p.with_name(a + ".pub").unlink(missing_ok=True)
         cmd(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "pveups-" + a, "-f", str(p)])
         os.chown(p, 0, c.group())
         p.chmod(0o440)
@@ -456,7 +458,7 @@ def verify_receiver(d, n):
     capability = (
         "verified"
         if status == "live"
-        else "unavailable — legacy receiver. Use the original rollback script, then re-enroll."
+        else "unavailable — legacy receiver. Use Host cleanup, then re-enroll."
     )
     return (
         "Host key pinned\nSSH authentication verified\nReceiver verified\nShutdown capability "
@@ -895,26 +897,25 @@ def perform(action, f):
             "name": label(f["name"]),
             "local": f.get("local") == "yes",
             "hostkey": old.get("hostkey", ""),
+            "enrollment_id": old.get("enrollment_id", secrets.token_hex(16)),
         }
         d["nodes"] = replace(d["nodes"], n)
         if old.get("receiver"):
             n["receiver"] = old["receiver"]
         save_config(d)
+        if not old:
+            # Older versions could leave an orphaned pair after removing a record.
+            path = c.keypath(a)
+            if path.parent.is_symlink():
+                fail("Unsafe key directory.")
+            path.unlink(missing_ok=True)
+            path.with_name(a + ".pub").unlink(missing_ok=True)
         if not old or not n.get("hostkey"):
             try:
                 return {"script": enroll(n), "ip": a}
             except (RuntimeError, ValueError, OSError, sp.SubprocessError):
                 return {"enrollment_error": True, "ip": a}
         return "Node saved. Existing enrollment retained."
-    if action == "rollback_script":
-        n = find(d["nodes"], addr(f["ip"]))
-        if not c.keypath(n["ip"]).is_file():
-            fail(
-                "No controller enrollment key exists. Use the original saved script if this node was enrolled previously."
-            )
-        if d.get("protection"):
-            fail("Disable protection before disconnecting a node.")
-        return {"script": enroll(n), "ip": n["ip"], "rollback_only": True}
     if action == "enroll":
         n = find(d["nodes"], addr(f["ip"]))
         payload = enroll(n)
@@ -922,10 +923,12 @@ def perform(action, f):
     if action == "pin":
         n = find(d["nodes"], addr(f["ip"]))
         k = c.keyline(f["hostkey"])
-        if n.get("hostkey") and n["hostkey"] != k and f.get("confirm") != "yes":
-            fail(
-                "Host key changed. Verify it on the trusted console and explicitly confirm replacement."
-            )
+        if not n.get("hostkey") or n["hostkey"] != k:
+            fingerprint = "SHA256:" + base64.b64encode(
+                hashlib.sha256(base64.b64decode(k.split()[1])).digest()
+            ).decode().rstrip("=")
+            if f.get("confirm") != "yes" or f.get("fingerprint", "").strip() != fingerprint:
+                fail("Verify the exact SHA256 fingerprint on the trusted Proxmox console.")
         if not c.keypath(n["ip"]).is_file():
             fail("Generate enrollment first.")
         n["hostkey"] = k
@@ -940,12 +943,18 @@ def perform(action, f):
         a = addr(f["ip"])
         find(d["nodes"], a)
         if f.get("confirm") != "yes":
-            fail("Revoke the host enrollment first and confirm.")
-        d["nodes"] = [n for n in d["nodes"] if n["ip"] != a]
-        save_config(d)
-        # Never silently delete the key: retain it for controlled recovery/revocation.
-        return (
-            "Node removed from configuration. Its private key remains protected on the VM for recovery."
+            fail("Confirm removal from this controller.")
+        if f.get("enrollment_id", "") != find(d["nodes"], a).get("enrollment_id", ""):
+            fail("Inventory changed. Review the node again.")
+        c.put(c.CFG / ".removal", a, 0o600)
+        try:
+            busy = c.finish_removal()
+        except (OSError, RuntimeError, sp.SubprocessError):
+            fail(
+                "Removal pending. Dispatch blocked. Check the firewall and controller storage, then refresh to resume. Verify any previous shutdown independently."
+            )
+        return "Node removed. Automatic protection disabled. Run cleanup locally on Proxmox. " + (
+            "A shutdown was already in flight. Verify power state independently." if busy else ""
         )
     if action == "policy":
         d.update(validate_policy(f))
@@ -1015,12 +1024,27 @@ def broker():
                 for k, v in req["fields"].items()
             ):
                 fail("Invalid field.")
-            with open("/run/pveups-web-broker.lock", "a") as lock:
+            manual = False
+            with open("/run/pveups-web-broker.lock", "a+") as lock:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    fail("Another operation is running; retry when it finishes.")
-                result = perform(req["action"], req["fields"])
+                    if req["action"] != "remove_node":
+                        fail("Another operation is running; retry when it finishes.")
+                    lock.seek(0)
+                    manual = lock.read() == addr(req["fields"]["ip"])
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                c.finish_removal()
+                lock.truncate(0)
+                if req["action"] == "manual_shutdown":
+                    lock.write(addr(req["fields"]["ip"]))
+                    lock.flush()
+                try:
+                    result = perform(req["action"], req["fields"])
+                    if manual:
+                        result += " A manual shutdown was in progress. Check Testing history and verify power independently."
+                finally:
+                    lock.truncate(0)
             reply = {"ok": True, "result": result}
         except DiagnosticError as e:
             reply = {"ok": False, "error": str(e)}
@@ -1521,7 +1545,7 @@ main{padding:12px}
 
 .script-copy-toolbar button[data-copy-enrollment]{background:#187d72;color:#fff;border-color:#187d72;font-weight:600}
 
-.script-copy-toolbar button[data-copy-rollback]{font-weight:600}
+
 
 
 /* Test center only: existing theme variables, no global navigation changes. */
@@ -1906,7 +1930,7 @@ def ui_action_route(action, requested=""):
         ("testing", ("testing_run", "testing_history", "manual_shutdown")),
         ("events", ("logs",)),
         ("ups", ("save_ups", "remove_ups")),
-        ("nodes", ("save_node", "remove_node", "enroll", "rollback_script", "download_rollback", "pin")),
+        ("nodes", ("save_node", "remove_node", "enroll", "download_cleanup", "pin")),
         ("policy", ("enable_protection", "disable_protection")),
         ("settings", ("save_management", "save_ssh", "backup", "backups", "password")),
     ]:
@@ -1929,34 +1953,31 @@ def ui_place_feedback(out, feedback, route):
     )
 
 
+# fmt: off
+CLEANUP = zlib.decompress(base64.b64decode(b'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')).decode()  # generated cleanup payload
+# fmt: on
+
+
+def cleanup_panel(csrf):
+    command = "bash <<'PVEUPS_OFFLINE'\n" + CLEANUP + "PVEUPS_OFFLINE"
+    return (
+        "<section><h2>Host cleanup</h2><p>Run as root on the intended Proxmox console. Review detected files before confirming. Works offline, independently of controller removal.</p>"
+        + '<button type="button" id="copy-cleanup">Copy cleanup command</button>'
+        + form(csrf, "download_cleanup", "", "Download cleanup script", "secondary", True)
+        + '<pre id="cleanup-code" class="enrollment-code" hidden>'
+        + esc(command)
+        + '</pre><p role="status" id="cleanup-status"></p></section>'
+    )
+
+
 def ui_enrollment_panel(csrf, n, result):
     a = n["ip"]
-    if result.get("rollback_only"):
-        script = "bash <<'PVEUPS_HOST_SCRIPT'\n" + result["script"] + "PVEUPS_HOST_SCRIPT"
-        rollback = (
-            "bash -s -- --remove <<'PVEUPS_HOST_SCRIPT'\n" + result["script"] + "PVEUPS_HOST_SCRIPT"
-        )
-        return (
-            '<div class="enrollment-step"><h3>Rollback / disconnect '
-            + esc(n["name"])
-            + '</h3><p class="warn">Run only on the physical Proxmox console at '
-            + esc(a)
-            + '. Confirmation is required. This removes the restricted account and managed permissions, not shared packages or other SSH settings.</p><pre id="enroll-command" hidden>'
-            + esc(script)
-            + '</pre><div class="actions script-copy-toolbar"><button type="button" class="danger" data-copy-rollback>Copy entire rollback script</button>'
-            + form(
-                csrf, "download_rollback", hidden("ip", a), "Download rollback .sh", "secondary", True
-            )
-            + '</div><pre id="rollback-command" class="enrollment-code" tabindex="0">'
-            + esc(rollback)
-            + '</pre><p id="rollback-copy-status" role="status" class="muted small"></p><p>After successful removal on the host, return to Manage and remove the node from PVEUPS.</p></div>'
-        )
     out = (
         '<div class="enrollment-step"><h3>1. Run the connecting script</h3><p>Open the physical Proxmox root console for '
         + esc(n["name"])
         + " (<strong>"
         + esc(a)
-        + '</strong>). Copy and run the complete block once. Keep the downloaded script or use Copy rollback script to undo enrollment.</p><p class="muted small">Detect environment → Install dependencies → Create restricted account → Verify permissions</p>'
+        + '</strong>). Copy and run the complete block once. For incomplete installations use Host cleanup under Nodes, then retry.</p><p class="muted small">Detect environment → Install dependencies → Create restricted account → Verify permissions</p>'
     )
     if result.get("script"):
         script = "bash <<'PVEUPS_HOST_SCRIPT'\n" + result["script"] + "PVEUPS_HOST_SCRIPT"
@@ -1965,7 +1986,7 @@ def ui_enrollment_panel(csrf, n, result):
             + form(csrf, "download", hidden("ip", a), "Download .sh", "secondary", True)
             + '</div><pre class="enrollment-code" id="enroll-command" tabindex="0" aria-label="Connecting script">'
             + esc(script)
-            + '</pre><p id="enroll-copy-status" role="status" class="muted small"></p><details class="enrollment-rollback"><summary>Rollback / disconnect this host</summary><p>Stop controller protection first. Copy and execute the rollback script in the same physical Proxmox root console. It checks the target and matching enrollment, asks for confirmation, and removes the restricted account and permissions. Shared packages such as sudo remain installed.</p><div class="actions"><button type="button" class="secondary" data-copy-rollback>Copy entire rollback script</button></div><pre id="rollback-command" class="enrollment-code" hidden tabindex="0"></pre><p id="rollback-copy-status" role="status" class="muted small"></p><p class="muted small">After successful host removal, remove the node from PVEUPS. Do not remove the node first.</p></details>'
+            + '</pre><p id="enroll-copy-status" role="status" class="muted small"></p>'
         )
     else:
         out += (
@@ -1974,7 +1995,7 @@ def ui_enrollment_panel(csrf, n, result):
         )
     return (
         out
-        + '</div><div class="enrollment-step"><h3>2. Pin and verify</h3><p>Copy the HOST Ed25519 public key printed by the trusted console. PVEUPS will test restricted SSH without powering off the host.</p></div>'
+        + '</div><div class="enrollment-step"><h3>2. Pin and verify</h3><p>Copy the HOST Ed25519 public key and SHA256 fingerprint printed by the trusted console. PVEUPS will test restricted SSH without powering off the host.</p></div>'
     )
 
 
@@ -2217,7 +2238,8 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             "pin",
             hidden("ip", a)
             + field("hostkey", "HOST Ed25519 public key from trusted console")
-            + (check("confirm", "I independently verified a changed host key") if n["pinned"] else ""),
+            + field("fingerprint", "HOST SHA256 fingerprint from trusted console")
+            + check("confirm", "I independently verified this fingerprint"),
             "Pin & verify",
         )
         other_actions = local_control(
@@ -2226,14 +2248,15 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             csrf,
             "remove_node",
             hidden("ip", a)
-            + check("confirm", "I revoked this host enrollment using its saved script --remove"),
+            + hidden("enrollment_id", n.get("enrollment_id", ""))
+            + '<p class="warn">Removal disables automatic protection and deletes controller keys. Host files remain, even when unreachable. Run host cleanup separately. UPS polling continues.</p>'
+            + check("confirm", "Remove " + a + " from this controller"),
             "Remove node",
             "danger",
         )
         edit = (
             node_form(csrf, n)
             + form(csrf, "enroll", hidden("ip", a), "Install / connecting script", "secondary", True)
-            + form(csrf, "rollback_script", hidden("ip", a), "Rollback / disconnect", "danger", True)
             + other_actions
         )
         inside = (
@@ -2245,13 +2268,9 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             if active_enrollment
             else edit + pin_form
         )
-        rollback_only = bool(active_enrollment and enrollment.get("rollback_only"))
-        if rollback_only:
-            inside = ui_enrollment_panel(csrf, n, enrollment)
         dialogs += ui_details(
             "node-" + a,
-            ("Rollback " if rollback_only else "Enroll " if active_enrollment else "Manage ")
-            + n["name"],
+            ("Enroll " if active_enrollment else "Manage ") + n["name"],
             inside,
         )
     out += (
@@ -2260,6 +2279,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + "</section>"
         + dialogs
         + ui_details("add-node", "Add Proxmox node", node_form(csrf))
+        + cleanup_panel(csrf)
         + "<section><h2>Shutdown order</h2><p>All nodes receive requests concurrently unless an optional VM host is marked last. If this controller stops early, remaining delivery cannot be guaranteed.</p></section></div>"
     )
     out += (
@@ -2663,18 +2683,13 @@ async function copyCompleteScript(raw,preview,status){
  const sel=window.getSelection();sel.removeAllRanges();sel.addRange(range);
  status.textContent='Entire script selected. Press Ctrl+C, or download the .sh file.';
 }
+document.getElementById('copy-cleanup')?.addEventListener('click',()=>{
+ const preview=document.getElementById('cleanup-code');
+ copyCompleteScript(preview.textContent,preview,document.getElementById('cleanup-status'));
+});
 const code=document.getElementById('enroll-command'),copy=document.querySelector('[data-copy-enrollment]');
 if(code){
  const raw=code.textContent;
- const rb=document.querySelector('[data-copy-rollback]'),rbCode=document.getElementById('rollback-command'),rbStatus=document.getElementById('rollback-copy-status');
- const prefix="bash <<'PVEUPS_HOST_SCRIPT'\n";
- if(rb&&rbCode&&rbStatus&&raw.startsWith(prefix)){
-  const rollback="bash -s -- --remove <<'PVEUPS_HOST_SCRIPT'\n"+raw.slice(prefix.length);
-  rbCode.textContent=rollback;
-  rb.addEventListener('click',async()=>{
-   await copyCompleteScript(rollback,rbCode,rbStatus);
-  });
- }else if(rb)rb.disabled=true;
  const token=/(#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(?:\d{1,3}\.){3}\d{1,3}\b|\b\d+\b|\b(?:bash|sudo|apt-get|systemctl|sshd|ssh-keygen|useradd|passwd|visudo|python3|import|from|def|if|else|elif|return|try|except|for|in|raise|run|capture|print|set|export|trap|cat|fi|then)\b)/g;
  const frag=document.createDocumentFragment();let pos=0;
  for(const m of raw.matchAll(token)){
@@ -2958,15 +2973,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.server.sessions.remove(token)
             return self.send(login_page(), cookie=self.cookie(""))
         try:
-            if action == "download_rollback":
-                result = ui_rpc("rollback_script", f)
-                name = "pveups-rollback-" + str(ipaddress.IPv4Address(result["ip"])) + ".sh"
-                return self.send(
-                    "#!/bin/bash\nbash -s -- --remove <<'PVEUPS_HOST_SCRIPT'\n"
-                    + result["script"]
-                    + "PVEUPS_HOST_SCRIPT\n",
-                    attachment=name,
-                )
+            if action == "download_cleanup":
+                return self.send(CLEANUP, attachment="pveups-host-cleanup.sh")
             if action == "download":
                 result = rpc("enroll", f)
                 name = "pveups-enroll-" + str(ipaddress.IPv4Address(result["ip"])) + ".sh"

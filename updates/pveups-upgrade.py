@@ -78,7 +78,12 @@ def upgrade(previous, target):
     c.root()
     c.vm_only()
     c.administrator()
-    if previous != PREVIOUS or target != c.VERSION or c.RUN.exists():
+    if (
+        previous not in (PREVIOUS, "1.0.0")
+        or target != c.VERSION
+        or c.RUN.exists()
+        or (c.CFG / ".removal").exists()
+    ):
         raise RuntimeError("Unsupported migration or unexpected legacy marker.")
     if not w.firewall_ok():
         raise RuntimeError("Firewall unavailable.")
@@ -110,9 +115,9 @@ def upgrade(previous, target):
             if (
                 not stat.S_ISREG(st.st_mode)
                 or st.st_nlink != 1
-                or st.st_uid != pwd.getpwnam(c.MON).pw_uid
                 or st.st_gid != c.group()
-                or stat.S_IMODE(st.st_mode) != 0o400
+                or (st.st_uid, stat.S_IMODE(st.st_mode))
+                not in ((pwd.getpwnam(c.MON).pw_uid, 0o400), (0, 0o440))
             ):
                 raise RuntimeError("Inspect SSH private key ownership and permissions.")
             pins += n["ip"] + " " + c.keyline(n["hostkey"]) + "\n"

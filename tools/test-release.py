@@ -202,6 +202,7 @@ class Release(unittest.TestCase):
         w.cmd.assert_called_with(["systemctl", "enable", "--now", "pveups.service"])
 
     def test_incident_restart(self):
+        self.stub(c, "guarded_power", side_effect=lambda n, a: c.ssh(n, c.POWER))
         self.d.update(protection=True, authorization="test", ups=[ups, dict(ups, ip="192.0.2.11")])
 
         def answer(n, command):
@@ -217,6 +218,7 @@ class Release(unittest.TestCase):
         self.assertEqual(sum(x.args[1] == c.POWER for x in c.ssh.call_args_list), 2)
 
     def test_parallel_partial(self):
+        self.stub(c, "guarded_power", side_effect=lambda n, a: c.ssh(n, c.POWER))
         self.d["nodes"] = [dict(node, ip="192.0.2." + str(i), local=i == 3) for i in (3, 4, 5)]
         barrier = threading.Barrier(2)
         done = []
@@ -297,13 +299,14 @@ class Release(unittest.TestCase):
         ]
         for name in files:
             (self.tmp / name).write_text("original")
-        for lineage in ("local-patched", "fresh"):
-            (self.tmp / ".managed").write_text(m.PREVIOUS)
+        for lineage in ("local-patched", "fresh", "earlier-v1"):
+            previous = c.VERSION if lineage == "earlier-v1" else m.PREVIOUS
+            (self.tmp / ".managed").write_text(previous)
             (self.tmp / "config.json").write_text(json.dumps(old))
             (self.tmp / "known_hosts").write_text("")
             c.APP.write_text(lineage)
             (self.tmp / "pveups-web.py").write_text(lineage)
-            m.upgrade(m.PREVIOUS, c.VERSION)
+            m.upgrade(previous, c.VERSION)
             self.assertEqual((self.tmp / "backup/pveups.py").read_text(), lineage)
             self.assertEqual(c.APP.read_text(), Path("src/pveups.py").read_text())
             self.assertEqual((self.tmp / ".managed").read_text().strip(), "1.0.0")
@@ -337,6 +340,7 @@ class Release(unittest.TestCase):
         self.assertIn("unconfirmed", c.read_state()["sent"]["results"])
 
     def test_no_ambiguous_replay(self):
+        self.stub(c, "guarded_power", side_effect=lambda n, a: c.ssh(n, c.POWER))
         c.ssh.side_effect = [(0, c.CAPABILITY), TimeoutError()]
         self.assertIn("UNCONFIRMED", c.deliver(node))
         self.assertEqual([call.args[1] for call in c.ssh.call_args_list], ["capabilities-v1", c.POWER])

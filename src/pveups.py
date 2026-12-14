@@ -558,17 +558,16 @@ def host_setup(src=None, key=None, target=None):
             or RULE.read_text() != "pveups ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff\n"
         ):
             fail(
-                "Existing enrollment differs; remove using the original saved script before reenrolling."
+                "Existing enrollment differs. Run Host cleanup from Protection → Nodes before enrolling again."
             )
         host_verify(src)
         say("Existing matching enrollment verified. HOST public key:")
         say(hostkey)
+        say(capture(["ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub"]))
         return
     for p in (HB, SHELL, RULE, MATCH):
         if p.exists() or p.is_symlink():
-            fail(
-                f"Existing {p}; refusing to overwrite. If installed with v0.2.0, remove with that version first."
-            )
+            fail(f"Existing {p}; refusing to overwrite. Use Host cleanup under Protection → Nodes.")
     try:
         pwd.getpwnam(HOST)
         fail("Existing account; refusing to modify it.")
@@ -634,6 +633,7 @@ def host_setup(src=None, key=None, target=None):
         "LIVE RECEIVER: authorized requests initiate graceful shutdown. SSH daemon configuration unchanged.\nCopy this HOST public key from the trusted console:"
     )
     say(hostkey)
+    say(capture(["ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub"]))
 
 
 def managed_receiver():
@@ -652,7 +652,7 @@ def host_remove():
     import shutil
 
     if MATCH.exists() or MATCH.is_symlink() or (HB / "authorized_keys").exists():
-        fail("Old host installation detected; use its original installer to remove it.")
+        fail("Old host installation detected. Use Host cleanup under Protection → Nodes.")
     expected = {HB, KEYDIR, AUTHKEY, SHELL, RULE, HB / ".managed"}
     for p in expected:
         if p.is_symlink() or not p.exists() or p.lstat().st_uid != 0 or p.lstat().st_mode & 0o022:
@@ -788,7 +788,7 @@ def vm_enroll(addr):
     dest = save_enrollment(admin, addr, payload)
     say("Enrollment script saved: " + dest)
     say(
-        "Copy the entire block below to the intended Proxmox console (root or sudo administrator). Save the enrollment file for removal."
+        "Copy the entire block below to the intended Proxmox console (root or sudo administrator). Host cleanup is available under Protection → Nodes."
     )
     say("bash <<'PVEUPS_HOST_SCRIPT'\n" + payload + "PVEUPS_HOST_SCRIPT")
 
@@ -969,7 +969,29 @@ def verify_node(n):
     return "legacy" if result == denied else "live"
 
 
-def deliver(n):
+def guarded_power(n, authorization):
+    import fcntl
+
+    # Hold the enrollment inode through the single bounded POWER call.
+    if not keypath(n["ip"]).exists():
+        return None
+    with keypath(n["ip"]).open("rb") as key:
+        fcntl.flock(key, fcntl.LOCK_SH)
+        current = json.loads((CFG / "config.json").read_text())
+        if (
+            (CFG / ".removal").exists()
+            or n not in current["nodes"]
+            or not os.path.samestat(os.fstat(key.fileno()), keypath(n["ip"]).stat())
+            or (
+                authorization is not None
+                and (not current.get("protection") or current.get("authorization") != authorization)
+            )
+        ):
+            return None
+        return ssh(n, POWER)
+
+
+def deliver(n, authorization=None):
     # First recheck capability over pinned SSH, even after successful enrollment.
     # The last step is deliberately outside every retry loop.
     try:
@@ -982,7 +1004,10 @@ def deliver(n):
     except Exception:
         return "NOT SENT — preflight failed"
     try:
-        if ssh(n, POWER) == (0, "PVEUPS_ACCEPTED_V1"):
+        result = guarded_power(n, authorization)
+        if result is None:
+            return "NOT SENT — inventory changed"
+        if result == (0, "PVEUPS_ACCEPTED_V1"):
             return "SENT — ACCEPTED — physical poweroff unverified"
     except Exception:
         pass
@@ -991,7 +1016,7 @@ def deliver(n):
 
 def live_dispatch(c, deliver_one=deliver):
     def target(n):
-        outcome = deliver_one(n)
+        outcome = deliver(n, c.get("authorization")) if deliver_one is deliver else deliver_one(n)
         if deliver_one is deliver:
             LOG.warning("Shutdown %s %s", n["ip"], outcome)
         return n["ip"], outcome
@@ -1240,6 +1265,13 @@ def monitor_loop(c, armed):
             if r is not None:
                 LOG.info("UPS %s %s", address, r)
         if armed:
+            latest = json.loads((CFG / "config.json").read_text())
+            armed = (
+                latest.get("authorization") == c["authorization"] and latest.get("protection") is True
+            )
+            if not armed:
+                c["nodes"] = []
+        if armed:
             automatic_step(c, state, readings, now)
         time.sleep(max(0, c["poll"] - (time.monotonic() - start)))
 
@@ -1316,9 +1348,71 @@ def firewall_apply_config(c):
     run(["nft", "-f", "-"], input=text)
 
 
+def sync_directory(path):
+    fd = os.open(path, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def finish_removal():
+    """Roll forward durable intent before accepting further management operations."""
+    import fcntl, secrets
+
+    marker = CFG / ".removal"
+    if not marker.exists():
+        return False
+    a = ip(marker.read_text().strip())
+    path = keypath(a)
+    busy = False
+    if path.parent.is_symlink():
+        fail("Unsafe key directory.")
+    if path.is_file() and not path.is_symlink():
+        with path.open("rb") as key:
+            try:
+                fcntl.flock(key, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                busy = True
+                LOG.warning("Shutdown already in flight for %s. Verify independently.", a)
+                fcntl.flock(key, fcntl.LOCK_EX)
+    # The durable marker blocks new sends even after releasing the inode.
+    d = json.loads((CFG / "config.json").read_text())
+    d.update(
+        nodes=[n for n in d["nodes"] if n["ip"] != a], protection=False, revision=secrets.token_hex(16)
+    )
+    d.pop("authorization", None)
+    firewall_apply_config(d)
+    put(
+        CFG / "known_hosts",
+        "".join(n["ip"] + " " + n["hostkey"] + "\n" for n in d["nodes"] if n.get("hostkey")),
+        0o640,
+        group(),
+    )
+    put(CFG / "config.json", json.dumps(d, indent=2) + "\n", 0o640, group())
+    for item in (path, path.with_name(a + ".pub")):
+        item.unlink(missing_ok=True)
+    if path.parent.exists():
+        sync_directory(path.parent)
+    # Remove orphaned atomic-write files left by an interrupted configuration publish.
+    for tmp in CFG.iterdir():
+        if (
+            re.fullmatch(r"\.(config\.json|known_hosts)\.[a-z0-9_]{8}", tmp.name)
+            and not tmp.is_symlink()
+            and tmp.is_file()
+            and tmp.stat().st_uid == 0
+        ):
+            tmp.unlink()
+    marker.unlink()
+    sync_directory(CFG)
+    LOG.warning("Removed Proxmox endpoint %s from controller", a)
+    return busy
+
+
 def firewall_apply():
     root()
     vm_only()
+    finish_removal()
     c = json.loads((CFG / "config.json").read_text())
     firewall_apply_config(c)
 
@@ -1605,7 +1699,9 @@ def selftest():
                 send.assert_not_called()
 
         def test_no_retry_no_ack(self):
-            with patch("__main__.ssh", side_effect=[(0, CAPABILITY), (255, "")]) as send:
+            with patch("__main__.guarded_power", side_effect=lambda n, a: ssh(n, POWER)), patch(
+                "__main__.ssh", side_effect=[(0, CAPABILITY), (255, "")]
+            ) as send:
                 self.assertIn("UNCONFIRMED", deliver(dict(receiver="live", hostkey="key")))
                 self.assertEqual(send.call_count, 2)
 
@@ -1678,7 +1774,9 @@ def selftest():
             self.assertIn("net.ipv6.conf.all.forwarding = 0", FORWARD_TEXT)
 
         def test_wrong_ack(self):
-            with patch("__main__.ssh", side_effect=[(0, CAPABILITY), (0, "PVEUPS_ACK_QUEUED")]):
+            with patch("__main__.guarded_power", side_effect=lambda n, a: ssh(n, POWER)), patch(
+                "__main__.ssh", side_effect=[(0, CAPABILITY), (0, "PVEUPS_ACK_QUEUED")]
+            ):
                 self.assertIn("UNCONFIRMED", deliver(dict(receiver="live", hostkey="key")))
 
         def test_receiver(self):
@@ -1842,7 +1940,14 @@ def main():
         administrator()
         run(["/usr/bin/python3", "-I", "/usr/local/libexec/pveups-web.py", "reset-password"])
     elif cmd == "vm-enroll":
-        vm_enroll(args[0])
+        import fcntl
+
+        root()
+        vm_only()
+        with open("/run/pveups-web-broker.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            finish_removal()
+            vm_enroll(args[0])
     elif cmd == "incident-status-internal":
         state = read_state()
         say(json.dumps({"current": state["sent"], "history": state.get("incidents", [])}, indent=2))

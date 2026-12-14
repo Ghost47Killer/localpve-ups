@@ -100,6 +100,27 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         page.locator('#ui-dialog-close').click()
                         page.locator('nav a[data-nav=protection]').click()
                         expect(page.locator('#protection')).not_to_contain_text('Simulation')
+                        page.locator('[data-subnav=nodes]').click()
+                        original=status['nodes']
+                        status['nodes']=[]
+                        page.reload()
+                        page.locator('nav a[data-nav=protection]').click()
+                        page.locator('[data-subnav=nodes]').click()
+                        expect(page.locator('#nodes')).to_contain_text('No nodes configured')
+                        with page.expect_download(timeout=5000) as event:
+                            page.get_by_role('button',name='Download cleanup script').click()
+                        assert event.value.path().read_text()==ns['CLEANUP']
+                        page.evaluate("Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>window.testCopy=text}})")
+                        page.locator('#copy-cleanup').click()
+                        assert ns['CLEANUP'] in page.evaluate('window.testCopy')
+                        status['nodes']=original
+                        page.reload()
+                        page.locator('nav a[data-nav=protection]').click()
+                        page.locator('[data-subnav=nodes]').click()
+                        page.locator('#nodes [data-dialog^="node-"]').click()
+                        expect(modal.get_by_role('button',name='Remove node')).to_be_visible()
+                        expect(modal).to_contain_text('Host files remain')
+                        page.locator('#ui-dialog-close').click()
                         page.locator('[data-subnav=policy]').click()
                         expect(page.get_by_role('button',name='Enable protection')).to_be_visible()
                     page.locator('nav a[data-nav=testing]').click()
