@@ -1886,7 +1886,8 @@ def workflow(source):
         UNIT.parent / x
         for x in ("pveups-web.service", "pveups-web-broker.socket", "pveups-web-broker@.service")
     ]
-    files = [APP, APP.with_name("pveups-web.py"), FORWARD_CONF, *units]
+    update_launcher = APP.with_name("pveups-update.sh")
+    files = [APP, APP.with_name("pveups-web.py"), update_launcher, FORWARD_CONF, *units]
     for p in [web, CFG, STATE, *files]:
         if p.exists() or p.is_symlink():
             fail("Existing files. Inspect before installation.")
@@ -1904,6 +1905,7 @@ def workflow(source):
     }
     try:
         vm_init(source)
+        put(update_launcher, (Path(source).parent.parent / "pveups-update.sh").read_text(), 0o700)
         run(
             ["/usr/bin/python3", "-I", Path(source).with_name("pveups-web.py"), "install", *sys.argv[2:]]
         )
