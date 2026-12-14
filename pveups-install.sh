@@ -22,7 +22,7 @@ if [[ $mode == install ]]; then
         [[ $confirmation == DEDICATED ]] || exit 1
     fi
     sudo -v
-    for path in /etc/pveups /etc/pveups-web /var/lib/pveups /usr/local/libexec/pveups{,-web}.py /etc/systemd/system/pveups* /etc/sysctl.d/90-pveups-forwarding.conf; do
+    for path in /etc/pveups /etc/pveups-web /var/lib/pveups /usr/local/libexec/pveups{,-web}.py /usr/local/libexec/pveups-update.sh /etc/systemd/system/pveups* /etc/sysctl.d/90-pveups-forwarding.conf; do
         if sudo test -e "$path" || sudo test -L "$path"; then echo "Inspect existing installation at $path. Use the updater."; exit 1; fi
     done
     echo 'Checking installer dependencies'
@@ -104,7 +104,6 @@ if ! sudo test -x /usr/sbin/sshd || ! command -v ip; then
     sudo apt-get install -y --no-install-recommends openssh-server iproute2
 fi
 sudo -- /usr/bin/python3 -I "$src/src/pveups.py" install "${SSH_CONNECTION:-}"
-sudo install -o root -g root -m 700 "$src/pveups-update.sh" /usr/local/libexec/pveups-update.sh
 configure_update_home "$HOME" "$src/pveups-update.sh"
 echo 'Installation complete. Verified development channel selected.'
-echo 'Future updates use bash ~/pveups-update.sh'
+echo 'Future updates: Settings → Backup & updates, or bash ~/pveups-update.sh'
