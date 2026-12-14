@@ -225,6 +225,29 @@ class Release(unittest.TestCase):
         w.perform("save_node", dict(node, cluster="7"))
         self.assertEqual(self.d["nodes"][0]["cluster"], "7")
 
+    def test_node_ups_assignment_and_protection_reset(self):
+        self.d["ups"].append(dict(ups, ip="192.0.2.11"))
+        self.d.update(protection=True, authorization="test")
+        before = copy.deepcopy(self.d)
+        for changes in (dict(ups_assignment="selected"), dict(ups_assignment="invalid"),
+                        {"ups_assignment": "selected", "assigned_ups_192.0.2.99": "yes"}):
+            with self.assertRaises(ValueError):
+                w.perform("save_node", dict(node, **changes))
+            self.assertEqual(self.d, before)
+        w.perform("save_node", dict(node, ups_assignment="selected",
+                                   **{"assigned_ups_192.0.2.10": "yes",
+                                      "assigned_ups_192.0.2.11": "yes"}))
+        self.assertEqual(self.d["nodes"][0]["ups_ips"], ["192.0.2.10", "192.0.2.11"])
+        self.assertFalse(self.d["protection"])
+        self.assertNotIn("authorization", self.d)
+        self.assertNotEqual(self.d["revision"], before["revision"])
+        self.assertTrue(self.d["monitor_enabled"])
+        with self.assertRaisesRegex(ValueError, "Reassign this UPS"):
+            w.perform("remove_ups", dict(ip="192.0.2.11", confirm="yes"))
+        self.assertEqual(len(self.d["ups"]), 2)
+        w.perform("save_node", dict(node, ups_assignment="all"))
+        self.assertEqual(self.d["nodes"][0]["ups_ips"], [])
+
     def test_protection(self):
         self.assertFalse(self.d["protection"])
         f = dict(revision=self.d["revision"], confirm="yes")
