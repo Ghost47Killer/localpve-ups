@@ -9,6 +9,8 @@ from pathlib import Path
 
 ROOT = Path("/")
 RECEIVERS = {
+    "b25b68dbeefa1a2bab3bdef39f32dc67f41d761c2edd288f717be7ef9e7db198",
+    "9d0b1098014c5d9ce19b8d1c79b49ae127d6c8e6359230c422e1f35abe3b365c",
     "8066f8559ad0a2d4526c79ae69d941c1ab5f80a34b356e7686e454c0fbcce262",
     "b2129674a12b155ce4cd6c89bd60f3bddd686afe448cd7100aa41a5256e102c4",
     "9d0b1098014c5d9ce19b8d1c79b49ae127d6c8e6359230c422e1f35abe3b365c",
@@ -98,7 +100,7 @@ def inventory():
         rule = "/etc/sudoers.d/" + user
         ssh = home + "/.ssh"
         files = {
-            rule: lambda b: b == f"{user} ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff\n".encode(),
+            rule: lambda b: b == f"{user} ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff\n".encode() or (not lab and b == "pveups ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff, /usr/bin/systemd-run --unit=pveups-guest-stop.service --collect --no-block /usr/bin/pvenode stopall --force-stop 0 --timeout 120, /usr/bin/pvesh get /nodes/localhost/qemu --output-format json, /usr/bin/pvesh get /nodes/localhost/lxc --output-format json, /usr/bin/pvesh get /cluster/status --output-format json, /usr/bin/pvesh get /cluster/ha/resources --output-format json\n".encode()),
             shell: lambda b: hashlib.sha256(b).hexdigest() in ({LAB} if lab else RECEIVERS),
             ssh + "/authorized_keys": lambda b: valid_key(b, user),
         }

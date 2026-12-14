@@ -62,7 +62,7 @@ class Host(unittest.TestCase):
         home = "/var/lib/pveups-lab-ssh" if lab else "/var/lib/pveups-host"
         shell = "/usr/local/libexec/" + ("pveups-lab-shell" if lab else "pveups-receiver")
         self.rule = self.write(
-            "/etc/sudoers.d/" + user, user + " ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff\n"
+            "/etc/sudoers.d/" + user, user + " ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff\n" if legacy or lab else c.SUDO_RULE
         )
         receiver = c.RECEIVER
         if legacy:

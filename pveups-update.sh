@@ -94,8 +94,9 @@ save_preference(){
         mv -fT -- "$tmp" "$preference"
     fi
 }
-[[ $EUID != 0 && ! -e /usr/bin/pveversion && ! -d /etc/pve ]] && systemd-detect-virt --vm --quiet ||
-    die 'Use a normal administrator on the dedicated Debian VM, never Proxmox.'
+[[ $EUID != 0 && ! -e /usr/bin/pveversion && ! -d /etc/pve ]] && ! systemd-detect-virt --container --quiet &&
+    grep -qx 'VERSION_ID="13"' /etc/os-release && grep -qx 'ID=debian' /etc/os-release ||
+    die 'Use a normal administrator on the dedicated Debian 13 VM or PC, never Proxmox or a container.'
 for tool in curl python3 sha256sum nft sudo flock timeout getent; do
     command -v "$tool" >/dev/null || die "Missing required tool: $tool"
 done

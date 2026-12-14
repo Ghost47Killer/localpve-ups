@@ -169,7 +169,20 @@ def validate_draft(d):
             fail("Invalid hosting-node value.")
         if n.get("hostkey"):
             core().keyline(n["hostkey"])
+    try:
+        core().validate_scopes(d)
+    except (RuntimeError, KeyError, ValueError, TypeError) as e:
+        fail(str(e))
     return d
+
+
+def ui_protection_targets(s):
+    groups = {name for name, spec in s.get("clusters", {}).items()
+              if isinstance(spec, dict) and spec.get("mode") == "coordinated"}
+    active_groups = {n.get("cluster") for n in s["nodes"]
+                     if n.get("cluster") in groups and n.get("policy_mode", "global") != "disabled"}
+    return [n for n in s["nodes"] if n.get("policy_mode", "global") != "disabled"
+            or n.get("cluster") in active_groups]
 
 
 def missing(s):
@@ -178,7 +191,10 @@ def missing(s):
         issues.append("Add a UPS.")
     if not s["nodes"]:
         issues.append("Add a Proxmox node.")
-    for n in s["nodes"]:
+    targets = ui_protection_targets(s)
+    if s["nodes"] and not targets:
+        issues.append("No automatic shutdown targets enabled.")
+    for n in targets:
         if not n["pinned"]:
             issues.append(n["name"] + " — pin the host key.")
         elif n.get("receiver") == "legacy":
@@ -285,10 +301,11 @@ def sanitized(d):
             for u in d["ups"]
         ],
         "nodes": [
-            {k: n[k] for k in ("ip", "name", "local", "receiver", "enrollment_id") if k in n}
+            {k: n[k] for k in ("ip", "name", "local", "receiver", "enrollment_id", "cluster", "policy_mode", "ups_ips", "charge", "runtime", "late_guests") if k in n}
             | {"pinned": bool(n.get("hostkey"))}
             for n in d["nodes"]
         ],
+        "clusters": d.get("clusters", {}),
         "policy": {k: d[k] for k in POLICY},
         "protection": d.get("protection") is True,
         "monitor_enabled": d.get("monitor_enabled", True),
@@ -484,8 +501,35 @@ def verify_receiver(d, n):
     )
 
 
+def manual_cluster_shutdown(d, f, name, native=False):
+    if name not in d.get("clusters", {}) or not any(n.get("cluster") == name for n in d["nodes"]):
+        fail("Select an existing nonempty cluster.")
+    if f.get("confirm") != "yes" or not d.get("revision") or f.get("revision") != d["revision"]:
+        fail("Confirm cluster shutdown on the current configuration.")
+    if not firewall_ok():
+        fail("Restore the managed firewall first.")
+    members = [n for n in d["nodes"] if n.get("cluster") == name]
+    if not native and any(not n.get("hostkey") or n.get("receiver") != "live" for n in members):
+        fail("Verify every cluster receiver in Testing before requesting shutdown.")
+    if native and not any(n.get("hostkey") and n.get("receiver") == "live" for n in members):
+        fail("No previously verified pinned receiver in this cluster.")
+    d["revision"] = secrets.token_hex(16)
+    write_config(d)
+    try:
+        result = json.loads(monitor_command("manual-cluster-native-internal" if native else "manual-cluster-internal", name, timeout=330))
+        events = [str(a) + " — " + str(status) for a, status in result]
+    except (ValueError, OSError, sp.SubprocessError):
+        events = ["DELIVERY UNCONFIRMED — inspect every cluster member; no automatic retry."]
+    return testing_save([dict(scenario=("Native emergency cluster shutdown: " if native else "Actual cluster shutdown: ") + name, status="Review per-node delivery", events=events)])
+
+
 def manual_shutdown(d, f):
-    a = addr(f.get("ip", ""))
+    raw = f.get("ip", "")
+    if raw.startswith("cluster-native:"):
+        return manual_cluster_shutdown(d, f, raw[15:], native=True)
+    if raw.startswith("cluster:"):
+        return manual_cluster_shutdown(d, f, raw[8:])
+    a = addr(raw)
     n = find(d["nodes"], a)
     if f.get("confirm") != "yes":
         fail("Confirm actual shutdown.")
@@ -792,19 +836,24 @@ def testing_panel(csrf, s):
             True,
             not n["pinned"],
         )
-    p += '</section></div><section class="test-card" id="actual-shutdown"><h2>Actual shutdown</h2><p class="critical">This requests immediate graceful poweroff of one real host and its guests. Schedule downtime first.</p>'
+    p += '</section></div><section class="test-card" id="actual-shutdown"><h2>Actual shutdown</h2><p class="critical">This requests real graceful poweroff of a selected host or cluster. Schedule downtime first.</p>'
     nodes = [
         (n["ip"], n["name"] + " · " + n["ip"])
         for n in s["nodes"]
     ]
     if nodes:
-        p += select("shutdown_target", "Target Proxmox node", nodes, nodes[0][0])
+        for name in sorted(s.get("clusters", {})):
+            members = [n["name"] + " · " + n["ip"] for n in s["nodes"] if n.get("cluster") == name]
+            if members:
+                nodes.append(("cluster:" + name, "Cluster " + name + " — " + ", ".join(members)))
+                nodes.append(("cluster-native:" + name, "NATIVE EMERGENCY " + name + " (quorum/guest risk) — " + ", ".join(members)))
+        p += select("shutdown_target", "Target Proxmox node or cluster", nodes, nodes[0][0])
         p += '<p class="muted">Unverified receivers will be checked before poweroff. A missing host key must be pinned first.</p>'
-        p += '<button type="button" class="danger" id="shutdown-open"' + ("" if s["firewall"] else " disabled") + '>Shut down selected node</button>'
+        p += '<button type="button" class="danger" id="shutdown-open"' + ("" if s["firewall"] else " disabled") + '>Shut down selected target</button>'
         p += (
             '<dialog id="shutdown-dialog" aria-labelledby="shutdown-title"><h2 id="shutdown-title">Confirm actual shutdown?</h2>'
             '<p>Power off <strong id="shutdown-target-name"></strong> and its guests now?</p>'
-            '<p class="critical">This is a real graceful shutdown, not a simulation.</p>'
+            '<p class="critical">This is a real shutdown, not a simulation. Normal cluster requests follow the configured mode and deadline. Native emergency requests bypass the guest-first barrier; guests may be forcibly stopped and quorum may be lost.</p>'
             + form(csrf, "manual_shutdown", hidden("ip", "") + hidden("revision", s.get("revision", "")) + hidden("confirm", "")
                    + '<button type="button" class="secondary" id="shutdown-cancel" autofocus>Cancel</button>',
                    "Confirm shutdown", "danger") + "</dialog>"
@@ -856,9 +905,14 @@ def perform(action, f):
         issues = missing(dict(sanitized(d), firewall=True))
         if issues:
             fail(" ".join(issues)[:330])
+        targets = c.protection_targets(d)
         statuses = json.loads(monitor_command("verify-all", timeout=45))
-        if statuses != ["live"] * len(d["nodes"]):
+        if not targets or statuses != ["live"] * len(targets):
             fail("Receiver verification failed. Recheck nodes in Testing.")
+        if any(c.cluster_mode(d, n.get("cluster", "")) == "coordinated" for n in targets):
+            checks = json.loads(monitor_command("verify-clusters", timeout=45))
+            if not checks or not all(checks.values()):
+                fail("Coordinated cluster preflight failed. Verify full membership, quorum, receiver upgrade, no HA and controller placement.")
         d.update(protection=True, authorization=secrets.token_hex(16))
         save_config(d, arming=True)
         if not active("pveups.service"):
@@ -914,6 +968,27 @@ def perform(action, f):
         d["ups"] = [u for u in d["ups"] if u["ip"] != a]
         save_config(d)
         return "UPS removed."
+    if action == "verify_cluster":
+        name = f.get("name", "")
+        if name not in d.get("clusters", {}) or c.cluster_mode(d, name) != "coordinated":
+            fail("Select a coordinated cluster.")
+        return monitor_command("verify-cluster", name, timeout=45)
+    if action == "save_cluster":
+        name = f.get("name", "").strip()
+        d.setdefault("clusters", {})[name] = dict(mode=f.get("mode", ""),
+            deadline=c.number(f.get("deadline", 180), 30, 240), reserve=c.number(f.get("reserve", 60), 30, 300),
+            fallback=f.get("fallback", "hold"), outside=f.get("outside") == "yes")
+        save_config(d)
+        return "Cluster saved. Automatic protection is off."
+    if action == "remove_cluster":
+        name = f.get("name", "")
+        if f.get("confirm") != "yes" or name not in d.get("clusters", {}):
+            fail("Confirm removal of an existing cluster.")
+        if any(n.get("cluster") == name for n in d["nodes"]):
+            fail("Move members to standalone or another cluster before removing.")
+        del d["clusters"][name]
+        save_config(d)
+        return "Empty cluster removed."
     if action == "save_node":
         a = addr(f["ip"])
         old = next((n for n in d["nodes"] if n["ip"] == a), {})
@@ -924,6 +999,13 @@ def perform(action, f):
             "hostkey": old.get("hostkey", ""),
             "enrollment_id": old.get("enrollment_id", secrets.token_hex(16)),
         }
+        n["cluster"] = f.get("cluster", old.get("cluster", ""))
+        n["late_guests"] = f.get("late_guests") == "yes" if "policy_mode" in f else old.get("late_guests", False)
+        n["policy_mode"] = f.get("policy_mode", old.get("policy_mode", "global"))
+        n["ups_ips"] = [addr(a.strip()) for a in f["ups_ips"].split(",") if a.strip()] if "ups_ips" in f else old.get("ups_ips", [])
+        if n["policy_mode"] == "custom":
+            n["charge"] = c.number(f.get("charge", old.get("charge", d["charge"])), 1, 100)
+            n["runtime"] = c.number(f.get("runtime", old.get("runtime", d["runtime"])), 1, 120)
         d["nodes"] = replace(d["nodes"], n)
         if old.get("receiver"):
             n["receiver"] = old["receiver"]
@@ -1070,12 +1152,14 @@ def broker():
                     if req["action"] != "remove_node":
                         fail("Another operation is running; retry when it finishes.")
                     lock.seek(0)
-                    manual = lock.read() == addr(req["fields"]["ip"])
+                    marker = lock.read()
+                    manual = marker.startswith(("cluster:", "cluster-native:")) or marker == addr(req["fields"]["ip"])
                     fcntl.flock(lock, fcntl.LOCK_EX)
                 c.finish_removal()
                 lock.truncate(0)
                 if req["action"] == "manual_shutdown":
-                    lock.write(addr(req["fields"]["ip"]))
+                    target = req["fields"]["ip"]
+                    lock.write(target if target.startswith(("cluster:", "cluster-native:")) else addr(target))
                     lock.flush()
                 try:
                     result = perform(req["action"], req["fields"])
@@ -1927,16 +2011,26 @@ def ups_form(csrf, u=None, version="3"):
     return out.replace("</form>", '<pre class="local-probe-result" hidden></pre></form>', 1)
 
 
-def node_form(csrf, n=None):
+def node_form(csrf, n=None, s=None):
     n = n or {}
+    s = s or {}
+    groups = [("", "Standalone")] + [(k, k) for k in sorted(s.get("clusters", {}))]
+    p = s.get("policy", POLICY)
+    choices = ", ".join(u["name"] + " (" + u["ip"] + ")" for u in s.get("ups", []))
     return form(
         csrf,
         "save_node",
         '<div class="grid">'
         + field("name", "Node name", n.get("name", ""))
         + field("ip", "Proxmox IPv4", n.get("ip", ""))
-        + "</div>"
-        + check("local", "This physical host runs the PVEUPS VM", n.get("local", False)),
+        + select("cluster", "Cluster membership", groups, n.get("cluster", ""))
+        + select("policy_mode", "Automatic policy", [("global", "Global thresholds"), ("custom", "Node thresholds"), ("disabled", "Monitor only")], n.get("policy_mode", "global"))
+        + field("ups_ips", "Assigned UPS IPs (comma separated; blank = ANY UPS)", ", ".join(n.get("ups_ips", [])), required=False)
+        + field("charge", "Node battery threshold (%)", n.get("charge", p["charge"]), "number")
+        + field("runtime", "Node runtime threshold (minutes)", n.get("runtime", p["runtime"]), "number")
+        + "</div><p class=\"muted\">Configured UPS units: " + esc(choices or "None") + ". Custom thresholds apply only in Node thresholds mode; poll, confirmation and loss timeout are global.</p>"
+        + check("late_guests", "Guest shutdown last (storage/dependency host)", n.get("late_guests", False))
+        + check("local", "This physical host runs the active UPS Control VM", n.get("local", False)),
         "Save node" if n else "Save & generate script",
     )
 
@@ -2007,7 +2101,7 @@ def ui_action_route(action, requested=""):
         ("testing", ("testing_run", "testing_history", "manual_shutdown")),
         ("events", ("logs",)),
         ("ups", ("save_ups", "remove_ups")),
-        ("nodes", ("save_node", "remove_node", "enroll", "download_cleanup", "pin")),
+        ("nodes", ("save_node", "remove_node", "enroll", "download_cleanup", "pin", "save_cluster", "remove_cluster", "verify_cluster")),
         ("policy", ("enable_protection", "disable_protection")),
         ("settings", ("save_management", "save_ssh", "backup", "backups", "password")),
     ]:
@@ -2031,7 +2125,7 @@ def ui_place_feedback(out, feedback, route):
 
 
 # fmt: off
-CLEANUP = zlib.decompress(base64.b64decode(b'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')).decode()  # generated cleanup payload
+CLEANUP = zlib.decompress(base64.b64decode('eAEBFSPq3CMhL2Jpbi9iYXNoCnNldCAtZXUKZXhwb3J0IFBBVEg9L3Vzci9zYmluOi91c3IvYmluOi9zYmluOi9iaW4KZXhlYyAvdXNyL2Jpbi9weXRob24zIC1JIC0gPDwnUFlfQ0xFQU5VUCcKIiIiT2ZmbGluZSBQcm94bW94IGNsZWFudXAuIE9ubHkgcmVtb3ZlIGV4YWN0LCBsb2NhbGx5IHZlcmlmaWVkIGFydGlmYWN0cy4iIiIKCmltcG9ydCBiYXNlNjQsIGhhc2hsaWIsIGlwYWRkcmVzcywgb3MsIHJlLCBzdGF0LCBzdWJwcm9jZXNzCmZyb20gcGF0aGxpYiBpbXBvcnQgUGF0aAoKUk9PVCA9IFBhdGgoIi8iKQpSRUNFSVZFUlMgPSB7CiAgICAiYjI1YjY4ZGJlZWZhMWEyYmFiM2JkZWYzOWYzMmRjNjdmNDFkNzYxYzJlZGQyODhmNzE3YmU3ZWY5ZTdkYjE5OCIsCiAgICAiOWQwYjEwOTgwMTRjNWQ5Y2UxOWI4ZDFjNzliNDlhZTEyN2Q2YzhlNjM1OTIzMGM0MjJlMWYzNWFiZTNiMzY1YyIsCiAgICAiODA2NmY4NTU5YWQwYTJkNDUyNmM3OWFlNjlkOTQxYzFhYjVmODBhMzRiMzU2ZTc2ODZlNDU0YzBmYmNjZTI2MiIsCiAgICAiYjIxMjk2NzRhMTJiMTU1Y2U0Y2Q2Yzg5YmQ2MGYzYmRkZDY4NmFmZTQ0OGNkNzEwMGFhNDFhNTI1NmUxMDJjNCIsCiAgICAiOWQwYjEwOTgwMTRjNWQ5Y2UxOWI4ZDFjNzliNDlhZTEyN2Q2YzhlNjM1OTIzMGM0MjJlMWYzNWFiZTNiMzY1YyIsCn0KTEFCID0gIjNjYmUzNzUyNDViYTA5ZmVmYTVmN2NhYTlhMjA4Y2I3MzJkZjIxNTVkMTMwM2FmYjY1YjE1NjVhZDMxZjU4ZDgiCk1BVENIID0gImEwZjhiNDgxNjU1MjMxM2ZmODZhYjE1ODlmNDU1NTVhOGI4MjkzZjhlNDlkZDQwNzMzOTQ2NmQyOTIyNTE3NTIiCgoKZGVmIGluc3BlY3QocGF0aCwgZGlyZWN0b3J5PUZhbHNlKToKICAgIHAgPSBST09UCiAgICBmb3IgcGFydCBpbiBQYXRoKHBhdGgpLnBhcnRzWzE6XToKICAgICAgICBwIC89IHBhcnQKICAgICAgICBzdCA9IHAubHN0YXQoKQogICAgICAgIGlmIHN0LnN0X3VpZCBvciBzdC5zdF9tb2RlICYgMG8wMjIgb3Igc3RhdC5TX0lTTE5LKHN0LnN0X21vZGUpOgogICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yCiAgICAgICAgaWYgcCAhPSBST09UIC8gcGF0aFsxOl0gb3IgZGlyZWN0b3J5OgogICAgICAgICAgICBpZiBub3Qgc3RhdC5TX0lTRElSKHN0LnN0X21vZGUpOgogICAgICAgICAgICAgICAgcmFpc2UgVmFsdWVFcnJvcgogICAgICAgICAgICBjb250aW51ZQogICAgICAgIGlmIG5vdCBzdGF0LlNfSVNSRUcoc3Quc3RfbW9kZSkgb3Igc3Quc3RfbmxpbmsgIT0gMSBvciBzdC5zdF9zaXplID4gNjU1MzY6CiAgICAgICAgICAgIHJhaXNlIFZhbHVlRXJyb3IKICAgICAgICB3aXRoIG9zLmZkb3Blbihvcy5vcGVuKHAsIG9zLk9fUkRPTkxZIHwgb3MuT19OT0ZPTExPVyksICJyYiIpIGFzIGY6CiAgICAgICAgICAgIGlmIG5vdCBvcy5wYXRoLnNhbWVzdGF0KHN0LCBvcy5mc3RhdChmLmZpbGVubygpKSk6CiAgICAgICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yCiAgICAgICAgICAgIHJldHVybiBmLnJlYWQoNjU1MzcpCiAgICByZXR1cm4gTm9uZQoKCmRlZiB2YWxpZF9rZXkoZGF0YSwgdXNlcik6CiAgICBtID0gcmUuZnVsbG1hdGNoKAogICAgICAgIHJiJ2Zyb209IihbMC05Ll0rKSIscmVzdHJpY3QsY29tbWFuZD0iJwogICAgICAgICsgdXNlci5lbmNvZGUoKQogICAgICAgICsgcmInLXJlY2VpdmVyIiBzc2gtZWQyNTUxOSAoW0EtWmEtejAtOSsvXSspXG4nLAogICAgICAgIGRhdGEsCiAgICApCiAgICBpZiBub3QgbToKICAgICAgICByZXR1cm4gRmFsc2UKICAgIGlwYWRkcmVzcy5JUHY0QWRkcmVzcyhtWzFdLmRlY29kZSgpKQogICAgYmxvYiA9IGJhc2U2NC5iNjRkZWNvZGUobVsyXSwgdmFsaWRhdGU9VHJ1ZSkKICAgIHJldHVybiBsZW4oYmxvYikgPT0gNTEgYW5kIGJsb2Iuc3RhcnRzd2l0aChiIlwwXDBcMFx4MGJzc2gtZWQyNTUxOVwwXDBcMCAiKQoKCmRlZiBhY2NvdW50cyh1c2VyLCBob21lLCBzaGVsbCk6CiAgICBkZWYgcm93cyhuYW1lKToKICAgICAgICByZXR1cm4gW2xpbmUuc3BsaXQoIjoiKSBmb3IgbGluZSBpbiBpbnNwZWN0KCIvZXRjLyIgKyBuYW1lKS5kZWNvZGUoKS5zcGxpdGxpbmVzKCldCgogICAgdXNlcnMsIGdyb3VwcyA9IHJvd3MoInBhc3N3ZCIpLCByb3dzKCJncm91cCIpCiAgICB1ID0gW3IgZm9yIHIgaW4gdXNlcnMgaWYgclswXSA9PSB1c2VyXQogICAgZyA9IFtyIGZvciByIGluIGdyb3VwcyBpZiByWzBdID09IHVzZXJdCiAgICBpZiBnOgogICAgICAgIGdpZCA9IGdbMF1bMl0KICAgICAgICBpZiAoCiAgICAgICAgICAgIGxlbihnKSAhPSAxCiAgICAgICAgICAgIG9yIGdbMF1bMV0gIT0gIngiCiAgICAgICAgICAgIG9yIGdbMF1bM10KICAgICAgICAgICAgb3Igbm90IDAgPCBpbnQoZ2lkKSA8IDEwMDAKICAgICAgICAgICAgb3IgYW55KHJbMF0gIT0gdXNlciBhbmQgclsyXSA9PSBnaWQgZm9yIHIgaW4gZ3JvdXBzKQogICAgICAgICAgICBvciBhbnkoclswXSAhPSB1c2VyIGFuZCByWzNdID09IGdpZCBmb3IgciBpbiB1c2VycykKICAgICAgICApOgogICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yCiAgICBpZiB1OgogICAgICAgIHJvdyA9IHVbMF0KICAgICAgICBoYXNoZXMgPSBbclsxXSBmb3IgciBpbiByb3dzKCJzaGFkb3ciKSBpZiByWzBdID09IHVzZXJdCiAgICAgICAgaWYgKAogICAgICAgICAgICBsZW4odSkgIT0gMQogICAgICAgICAgICBvciBub3QgZwogICAgICAgICAgICBvciByb3dbM10gIT0gZ2lkCiAgICAgICAgICAgIG9yIHJvd1s0Ol0gIT0gWyIiLCBob21lLCBzaGVsbF0KICAgICAgICAgICAgb3Igcm93WzFdICE9ICJ4IgogICAgICAgICAgICBvciBub3QgMCA8IGludChyb3dbMl0pIDwgMTAwMAogICAgICAgICAgICBvciBzdW0oclsyXSA9PSByb3dbMl0gZm9yIHIgaW4gdXNlcnMpICE9IDEKICAgICAgICAgICAgb3IgYW55KHVzZXIgaW4gclszXS5zcGxpdCgiLCIpIGZvciByIGluIGdyb3VwcykKICAgICAgICAgICAgb3IgbGVuKGhhc2hlcykgIT0gMQogICAgICAgICAgICBvciBub3QgcmUuZnVsbG1hdGNoKCIhKyIsIGhhc2hlc1swXSkKICAgICAgICApOgogICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yCiAgICByZXR1cm4gYm9vbCh1KSwgYm9vbChnKQoKCmRlZiBpbnZlbnRvcnkoKToKICAgIHBsYW4sIG1pc3NpbmcsIGNvbmZsaWN0cyA9IHt9LCBbXSwgW10KICAgIGZvciB1c2VyLCBob21lLCBzaGVsbCBpbiAoCiAgICAgICAgKCJwdmV1cHMiLCAiL3Zhci9saWIvcHZldXBzLWhvc3QiLCAiL3Vzci9sb2NhbC9saWJleGVjL3B2ZXVwcy1yZWNlaXZlciIpLAogICAgICAgICgicHZldXBzLWxhYiIsICIvdmFyL2xpYi9wdmV1cHMtbGFiLXNzaCIsICIvdXNyL2xvY2FsL2xpYmV4ZWMvcHZldXBzLWxhYi1zaGVsbCIpLAogICAgKToKICAgICAgICBsYWIgPSB1c2VyLmVuZHN3aXRoKCItbGFiIikKICAgICAgICBydWxlID0gIi9ldGMvc3Vkb2Vycy5kLyIgKyB1c2VyCiAgICAgICAgc3NoID0gaG9tZSArICIvLnNzaCIKICAgICAgICBmaWxlcyA9IHsKICAgICAgICAgICAgcnVsZTogbGFtYmRhIGI6IGIgPT0gZiJ7dXNlcn0gQUxMPShyb290KSBOT1BBU1NXRDogL3Vzci9iaW4vc3lzdGVtY3RsIHBvd2Vyb2ZmXG4iLmVuY29kZSgpIG9yIChub3QgbGFiIGFuZCBiID09ICJwdmV1cHMgQUxMPShyb290KSBOT1BBU1NXRDogL3Vzci9iaW4vc3lzdGVtY3RsIHBvd2Vyb2ZmLCAvdXNyL2Jpbi9zeXN0ZW1kLXJ1biAtLXVuaXQ9cHZldXBzLWd1ZXN0LXN0b3Auc2VydmljZSAtLWNvbGxlY3QgLS1uby1ibG9jayAvdXNyL2Jpbi9wdmVub2RlIHN0b3BhbGwgLS1mb3JjZS1zdG9wIDAgLS10aW1lb3V0IDEyMCwgL3Vzci9iaW4vcHZlc2ggZ2V0IC9ub2Rlcy9sb2NhbGhvc3QvcWVtdSAtLW91dHB1dC1mb3JtYXQganNvbiwgL3Vzci9iaW4vcHZlc2ggZ2V0IC9ub2Rlcy9sb2NhbGhvc3QvbHhjIC0tb3V0cHV0LWZvcm1hdCBqc29uLCAvdXNyL2Jpbi9wdmVzaCBnZXQgL2NsdXN0ZXIvc3RhdHVzIC0tb3V0cHV0LWZvcm1hdCBqc29uLCAvdXNyL2Jpbi9wdmVzaCBnZXQgL2NsdXN0ZXIvaGEvcmVzb3VyY2VzIC0tb3V0cHV0LWZvcm1hdCBqc29uXG4iLmVuY29kZSgpKSwKICAgICAgICAgICAgc2hlbGw6IGxhbWJkYSBiOiBoYXNobGliLnNoYTI1NihiKS5oZXhkaWdlc3QoKSBpbiAoe0xBQn0gaWYgbGFiIGVsc2UgUkVDRUlWRVJTKSwKICAgICAgICAgICAgc3NoICsgIi9hdXRob3JpemVkX2tleXMiOiBsYW1iZGEgYjogdmFsaWRfa2V5KGIsIHVzZXIpLAogICAgICAgIH0KICAgICAgICBpZiBub3QgbGFiOgogICAgICAgICAgICBmaWxlcy51cGRhdGUoCiAgICAgICAgICAgICAgICB7CiAgICAgICAgICAgICAgICAgICAgIi9ydW4vcHZldXBzLWhvc3QtYXJtZWQiOiBsYW1iZGEgYjogYiA9PSBiImFybWVkXG4iLAogICAgICAgICAgICAgICAgICAgICIvZXRjL3NzaC9zc2hkX2NvbmZpZy5kLzAwLXB2ZXVwcy5jb25mIjogbGFtYmRhIGI6IGhhc2hsaWIuc2hhMjU2KGIpLmhleGRpZ2VzdCgpCiAgICAgICAgICAgICAgICAgICAgPT0gTUFUQ0gsCiAgICAgICAgICAgICAgICAgICAgaG9tZSArICIvYXV0aG9yaXplZF9rZXlzIjogbGFtYmRhIGI6IHZhbGlkX2tleShiLCB1c2VyKSwKICAgICAgICAgICAgICAgICAgICBob21lICsgIi8ubWFuYWdlZCI6IGxhbWJkYSBiOiBiCiAgICAgICAgICAgICAgICAgICAgPT0gKHN0cihpcGFkZHJlc3MuSVB2NEFkZHJlc3MoYi5kZWNvZGUoKS5zdHJpcCgpKSkgKyAiXG4iKS5lbmNvZGUoKSwKICAgICAgICAgICAgICAgIH0KICAgICAgICAgICAgKQogICAgICAgIHN0YXJ0ID0gbGVuKGNvbmZsaWN0cykKICAgICAgICBmb3IgcGF0aCwgY2hlY2sgaW4gZmlsZXMuaXRlbXMoKToKICAgICAgICAgICAgdHJ5OgogICAgICAgICAgICAgICAgZGF0YSA9IGluc3BlY3QocGF0aCkKICAgICAgICAgICAgICAgIGlmIG5vdCBjaGVjayhkYXRhKToKICAgICAgICAgICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yCiAgICAgICAgICAgICAgICBwbGFuW3BhdGhdID0gZGF0YQogICAgICAgICAgICBleGNlcHQgRmlsZU5vdEZvdW5kRXJyb3I6CiAgICAgICAgICAgICAgICBtaXNzaW5nLmFwcGVuZChwYXRoKQogICAgICAgICAgICBleGNlcHQgKE9TRXJyb3IsIFZhbHVlRXJyb3IpOgogICAgICAgICAgICAgICAgY29uZmxpY3RzLmFwcGVuZChwYXRoKQogICAgICAgIGZvciBwYXRoIGluIChzc2gsIGhvbWUpOgogICAgICAgICAgICB0cnk6CiAgICAgICAgICAgICAgICBpbnNwZWN0KHBhdGgsIFRydWUpCiAgICAgICAgICAgICAgICBmb3IgY2hpbGQgaW4gKFJPT1QgLyBwYXRoWzE6XSkuaXRlcmRpcigpOgogICAgICAgICAgICAgICAgICAgIG5hbWUgPSBwYXRoICsgIi8iICsgY2hpbGQubmFtZQogICAgICAgICAgICAgICAgICAgIGlmIG5hbWUgbm90IGluIGZpbGVzIGFuZCBuYW1lICE9IHNzaDoKICAgICAgICAgICAgICAgICAgICAgICAgY29uZmxpY3RzLmFwcGVuZChuYW1lKQogICAgICAgICAgICAgICAgcGxhbltwYXRoXSA9IE5vbmUKICAgICAgICAgICAgZXhjZXB0IEZpbGVOb3RGb3VuZEVycm9yOgogICAgICAgICAgICAgICAgbWlzc2luZy5hcHBlbmQocGF0aCkKICAgICAgICAgICAgZXhjZXB0IChPU0Vycm9yLCBWYWx1ZUVycm9yKToKICAgICAgICAgICAgICAgIGNvbmZsaWN0cy5hcHBlbmQocGF0aCkKICAgICAgICB0cnk6CiAgICAgICAgICAgIHUsIGcgPSBhY2NvdW50cyh1c2VyLCBob21lLCBzaGVsbCkKICAgICAgICAgICAgaWYgKHUgb3IgZykgYW5kICgKICAgICAgICAgICAgICAgIGxlbihjb25mbGljdHMpICE9IHN0YXJ0IG9yIChub3QgdSBhbmQgaG9tZSBub3QgaW4gcGxhbiBhbmQgc2hlbGwgbm90IGluIHBsYW4pCiAgICAgICAgICAgICk6CiAgICAgICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yCiAgICAgICAgICAgIGZvciBraW5kLCBmb3VuZCBpbiAoKCJ1c2VyIiwgdSksICgiZ3JvdXAiLCBnKSk6CiAgICAgICAgICAgICAgICBsYWJlbCA9IGtpbmQgKyAiICIgKyB1c2VyCiAgICAgICAgICAgICAgICBpZiBmb3VuZDoKICAgICAgICAgICAgICAgICAgICBwbGFuW2xhYmVsXSA9IChob21lLCBzaGVsbCkKICAgICAgICAgICAgICAgIGVsc2U6CiAgICAgICAgICAgICAgICAgICAgbWlzc2luZy5hcHBlbmQobGFiZWwpCiAgICAgICAgZXhjZXB0IChPU0Vycm9yLCBWYWx1ZUVycm9yLCBJbmRleEVycm9yKToKICAgICAgICAgICAgY29uZmxpY3RzLmFwcGVuZCgiYWNjb3VudC9ncm91cCAiICsgdXNlcikKICAgIHJldHVybiBwbGFuLCBtaXNzaW5nLCBjb25mbGljdHMKCgpkZWYgcnVuKCphcmdzKToKICAgIHRyeToKICAgICAgICByZXR1cm4gc3VicHJvY2Vzcy5ydW4oYXJncywgdGltZW91dD0zMCwgc3RkaW49c3VicHJvY2Vzcy5ERVZOVUxMKS5yZXR1cm5jb2RlID09IDAKICAgIGV4Y2VwdCAoT1NFcnJvciwgc3VicHJvY2Vzcy5UaW1lb3V0RXhwaXJlZCk6CiAgICAgICAgcmV0dXJuIEZhbHNlCgoKZGVmIHJlcG9ydChsYWJlbCwgaXRlbXMpOgogICAgcHJpbnQobGFiZWwsICIsICIuam9pbihyZXByKHgpIGZvciB4IGluIGl0ZW1zKSBvciAibm9uZSIsIGZsdXNoPVRydWUpCgoKZGVmIGNsZWFudXAoY29uZmlybSk6CiAgICBwbGFuLCBtaXNzaW5nLCBjb25mbGljdHMgPSBpbnZlbnRvcnkoKQogICAgcmVwb3J0KCJEZXRlY3RlZCIsIHBsYW4pCiAgICByZXBvcnQoIk1pc3NpbmciLCBtaXNzaW5nKQogICAgcmVwb3J0KCJDb25mbGljdHMiLCBjb25mbGljdHMpCiAgICBpZiBwbGFuIGFuZCBub3QgY29uZmlybSgpOgogICAgICAgIHJlcG9ydCgiUHJlc2VydmVkIiwgbGlzdChwbGFuKSArIGNvbmZsaWN0cykKICAgICAgICByZXR1cm4gMQogICAgaWYgaW52ZW50b3J5KCkgIT0gKHBsYW4sIG1pc3NpbmcsIGNvbmZsaWN0cyk6CiAgICAgICAgcHJpbnQoIkludmVudG9yeSBjaGFuZ2VkLiBOb3RoaW5nIHJlbW92ZWQuIEluc3BlY3QgYW5kIHJldHJ5LiIpCiAgICAgICAgcmV0dXJuIDEKICAgIHJlbW92ZWQgPSBbXQoKICAgIGRlZiBwcmlvcml0eShwYXRoKToKICAgICAgICBpZiBwYXRoLnN0YXJ0c3dpdGgoKCIvZXRjL3N1ZG9lcnMuZC8iLCAiL3J1bi8iKSk6CiAgICAgICAgICAgIHJldHVybiAwCiAgICAgICAgaWYgcGF0aC5zdGFydHN3aXRoKCgidXNlciAiLCAiZ3JvdXAgIikpOgogICAgICAgICAgICByZXR1cm4gMgogICAgICAgIGlmIHBsYW5bcGF0aF0gaXMgTm9uZToKICAgICAgICAgICAgcmV0dXJuIDMKICAgICAgICByZXR1cm4gMQoKICAgIGZvciBwYXRoIGluIHNvcnRlZChwbGFuLCBrZXk9cHJpb3JpdHkpOgogICAgICAgIHRyeToKICAgICAgICAgICAgaWYgcGF0aC5zdGFydHN3aXRoKCgidXNlciAiLCAiZ3JvdXAgIikpOgogICAgICAgICAgICAgICAga2luZCwgdXNlciA9IHBhdGguc3BsaXQoKQogICAgICAgICAgICAgICAgdSwgZyA9IGFjY291bnRzKHVzZXIsICpwbGFuW3BhdGhdKQogICAgICAgICAgICAgICAgaWYga2luZCA9PSAidXNlciI6CiAgICAgICAgICAgICAgICAgICAgaWYgbm90IHUgb3Igbm90IHJ1bigiL3Vzci9zYmluL3VzZXJkZWwiLCB1c2VyKToKICAgICAgICAgICAgICAgICAgICAgICAgcmFpc2UgVmFsdWVFcnJvcgogICAgICAgICAgICAgICAgZWxpZiB1IG9yIChnIGFuZCBub3QgcnVuKCIvdXNyL3NiaW4vZ3JvdXBkZWwiLCB1c2VyKSk6CiAgICAgICAgICAgICAgICAgICAgcmFpc2UgVmFsdWVFcnJvcgogICAgICAgICAgICBlbHNlOgogICAgICAgICAgICAgICAgaWYgaW5zcGVjdChwYXRoLCBwbGFuW3BhdGhdIGlzIE5vbmUpICE9IHBsYW5bcGF0aF06CiAgICAgICAgICAgICAgICAgICAgcmFpc2UgVmFsdWVFcnJvcgogICAgICAgICAgICAgICAgcCA9IFJPT1QgLyBwYXRoWzE6XQogICAgICAgICAgICAgICAgaWYgcGxhbltwYXRoXSBpcyBOb25lOgogICAgICAgICAgICAgICAgICAgIHAucm1kaXIoKQogICAgICAgICAgICAgICAgZWxzZToKICAgICAgICAgICAgICAgICAgICBwLnVubGluaygpCiAgICAgICAgICAgIHJlbW92ZWQuYXBwZW5kKHBhdGgpCiAgICAgICAgZXhjZXB0IChWYWx1ZUVycm9yLCBPU0Vycm9yLCBJbmRleEVycm9yKToKICAgICAgICAgICAgY29uZmxpY3RzLmFwcGVuZChwYXRoKQogICAgaWYgbm90IHJ1bigiL3Vzci9zYmluL3Zpc3VkbyIsICItYyIpOgogICAgICAgIGNvbmZsaWN0cy5hcHBlbmQoInN1ZG9lcnMgdmFsaWRhdGlvbiIpCiAgICBpZiBub3QgcnVuKCIvdXNyL3NiaW4vc3NoZCIsICItdCIpOgogICAgICAgIGNvbmZsaWN0cy5hcHBlbmQoIlNTSCB2YWxpZGF0aW9uIikKICAgIGVsaWYgYW55KHguc3RhcnRzd2l0aCgiL2V0Yy9zc2gvIikgZm9yIHggaW4gcmVtb3ZlZCk6CiAgICAgICAgaWYgbm90IHJ1bigiL3Vzci9iaW4vc3lzdGVtY3RsIiwgInJlbG9hZCIsICJzc2guc2VydmljZSIpOgogICAgICAgICAgICBjb25mbGljdHMuYXBwZW5kKCJTU0ggcmVsb2FkIikKICAgIHJlcG9ydCgiUmVtb3ZlZCIsIHJlbW92ZWQpCiAgICByZXBvcnQoIk1pc3NpbmciLCBtaXNzaW5nKQogICAgcmVwb3J0KCJQcmVzZXJ2ZWQiLCBjb25mbGljdHMpCiAgICByZXBvcnQoIkNvbmZsaWN0cyByZXF1aXJpbmcgbWFudWFsIHJldmlldyIsIGNvbmZsaWN0cykKICAgIHJldHVybiBpbnQoYm9vbChjb25mbGljdHMpKQoKCmRlZiBjb25maXJtKCk6CiAgICBwcmludCgiVGhpcyByZXZva2VzIFBWRVVQUyBzaHV0ZG93biBhY2Nlc3Mgb24gVEhJUyBob3N0LiBUeXBlIFJFTU9WRSB0byBwcm9jZWVkLiIsIGZsdXNoPVRydWUpCiAgICB3aXRoIG9wZW4oIi9kZXYvdHR5IikgYXMgdHR5OgogICAgICAgIHJldHVybiB0dHkucmVhZGxpbmUoKS5zdHJpcCgpID09ICJSRU1PVkUiCgoKaWYgX19uYW1lX18gPT0gIl9fbWFpbl9fIjoKICAgIGlmIG9zLmdldGV1aWQoKSAhPSAwIG9yIG5vdCBvcy5hY2Nlc3MoIi91c3IvYmluL3B2ZXZlcnNpb24iLCBvcy5YX09LKToKICAgICAgICByYWlzZSBTeXN0ZW1FeGl0KCJSdW4gYXMgcm9vdCBvbiBQcm94bW94LiIpCiAgICByYWlzZSBTeXN0ZW1FeGl0KGNsZWFudXAoY29uZmlybSkpClBZX0NMRUFOVVAKgM/k1Q==')).decode()  # generated cleanup payload
 # fmt: on
 
 
@@ -2076,6 +2170,31 @@ def ui_enrollment_panel(csrf, n, result):
     )
 
 
+def cluster_form(csrf, name="", spec=None):
+    if not isinstance(spec, dict):
+        spec = dict(mode="independent" if spec == "independent" else "coordinated", deadline=180, reserve=60, fallback="hold", outside=False)
+    fields = (hidden("name", name) if name else field("name", "Cluster name (letters, digits, hyphen or underscore)"))
+    fields += select("mode", "Shutdown policy", [("coordinated", "Coordinated (guests first, then hosts)"), ("independent", "Independent nodes; native manual cluster shutdown")], spec["mode"])
+    fields += field("deadline", "Guest verification deadline (seconds; 30–240)", spec.get("deadline", 180), "number")
+    fields += field("reserve", "UPS remaining runtime reserve (seconds; 30–300)", spec.get("reserve", 60), "number")
+    fields += select("fallback", "When deadline expires", [("hold", "Hold host poweroff; inspect guests"), ("native", "Native graceful poweroff; Proxmox may force remaining guests")], spec.get("fallback", "hold"))
+    fields += check("outside", "Active controller runs outside this protected cluster; all members enrolled; no HA", spec.get("outside", False))
+    fields += "<p class=\"muted\">Coordinated mode: any enabled member threshold initiates the entire cluster, including monitor-only members. Full online membership, quorum and the new receiver are checked. Guest shutdown on dependency hosts occurs last. If initial quorum or membership verification fails, no automatic coordinated shutdown is sent; Testing offers explicit native emergency shutdown. Never change quorum votes.</p>"
+    return form(csrf, "save_cluster", fields, "Save cluster")
+
+
+def cluster_panel(csrf, s):
+    out = '<section id="cluster-management"><h2>Proxmox clusters</h2><p>Groups are configured locally in UPS Control. No Corosync, quorum or HA settings are changed.</p>'
+    for name, mode in sorted(s.get("clusters", {}).items()):
+        members = [n["name"] for n in s["nodes"] if n.get("cluster") == name]
+        out += "<h3>" + esc(name) + "</h3><p>" + esc(", ".join(members) or "No members") + "</p>" + cluster_form(csrf, name, mode)
+        if members and isinstance(mode, dict) and mode.get("mode") == "coordinated":
+            out += form(csrf, "verify_cluster", hidden("name", name), "Verify cluster (read-only)", "secondary", True)
+        if not members:
+            out += form(csrf, "remove_cluster", hidden("name", name) + check("confirm", "Confirm removal"), "Remove empty cluster", "danger")
+    return out + "<h3>Add cluster</h3>" + cluster_form(csrf) + "</section>"
+
+
 def dashboard_nodes(s):
     out = (
         '<section class="tile" id="dashboard-nodes"><div class="panelhead"><h2>Proxmox nodes · '
@@ -2094,7 +2213,7 @@ def dashboard_nodes(s):
         out += (
             '<div class="node-mini"><div><strong>' + esc(n["name"])
             + '</strong><small>' + esc(n["ip"])
-            + ' · ' + ("VM host · last" if n["local"] else "Parallel")
+            + ' · ' + esc(n.get("cluster") or "Standalone") + ' · ' + ("VM host · last" if n["local"] else "Parallel")
             + '</small><small class="' + ("good" if n["pinned"] and n.get("receiver") == "live" else "muted")
             + '">' + esc(status) + '</small></div>'
             + ui_button("Manage", "node-" + n["ip"]) + "</div>"
@@ -2320,7 +2439,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         out += (
             "<tr><td>"
             + esc(n["name"])
-            + "</td><td>"
+            + "<br><small>" + esc(n.get("cluster") or "Standalone") + " · " + esc(n.get("policy_mode", "global")) + "</small><br><small>" + esc(", ".join(n.get("ups_ips", [])) or "ANY UPS") + " · " + esc(str(n.get("charge", s["policy"]["charge"]))) + "% / " + esc(str(n.get("runtime", s["policy"]["runtime"]))) + " min</small></td><td>"
             + esc(a)
             + "</td><td>"
             + ("VM host · last" if n["local"] else "Parallel")
@@ -2358,7 +2477,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             + '">Remove node</button>'
         )
         edit = (
-            node_form(csrf, n)
+            node_form(csrf, n, s)
             + form(csrf, "enroll", hidden("ip", a), "Install / connecting script", "secondary", True)
             + other_actions
         )
@@ -2381,12 +2500,13 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + ("" if s["nodes"] else '<p class="empty">No nodes configured.</p>')
         + "</section>"
         + dialogs
-        + ui_details("add-node", "Add Proxmox node", node_form(csrf))
+        + ui_details("add-node", "Add Proxmox node", node_form(csrf, s=s))
+        + cluster_panel(csrf, s)
         + cleanup_panel(csrf)
         + "<section><h2>Shutdown order</h2><p>All nodes receive requests concurrently unless an optional VM host is marked last. If this controller stops early, remaining delivery cannot be guaranteed.</p></section></div>"
     )
     out += (
-        '<div data-subpage="policy" id="policy"><section><h2>Shutdown policy</h2><p>ANY UPS on battery can trigger all nodes. Charge or runtime at or below threshold requires consecutive samples. Low or depleted battery alarms act immediately on battery. A nonzero loss timeout applies after two battery samples.</p><p>Saving inventory or policy changes disables protection.</p>'
+        '<div data-subpage="policy" id="policy"><section><h2>Shutdown policy</h2><p>ANY UPS on battery can trigger nodes using global defaults. Individual assignments and thresholds are configured in Nodes. Charge or runtime at or below threshold requires consecutive samples. Low or depleted battery alarms act immediately on battery. A nonzero loss timeout applies after two battery samples.</p><p>Saving inventory or policy changes disables protection.</p>'
         + ui_policy(csrf, s)
         + "</section><section><h2>Automatic shutdown</h2>"
     )
@@ -2398,7 +2518,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         out += form(
             csrf,
             "enable_protection",
-            confirmation(s, "ENABLE", "I authorize real graceful shutdown of all configured nodes."),
+            confirmation(s, "ENABLE", "I authorize real graceful shutdown according to the configured node and cluster policies."),
             "Enable protection",
             "danger",
         )

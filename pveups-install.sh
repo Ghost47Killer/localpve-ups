@@ -13,9 +13,14 @@ src=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 if [[ $mode == install ]]; then
-    [[ $EUID != 0 && ! -e /usr/bin/pveversion && ! -d /etc/pve ]] && systemd-detect-virt --vm --quiet &&
+    [[ $EUID != 0 && ! -e /usr/bin/pveversion && ! -d /etc/pve ]] && ! systemd-detect-virt --container --quiet &&
         grep -qx 'VERSION_ID="13"' /etc/os-release && grep -qx 'ID=debian' /etc/os-release ||
-        { echo 'Use a normal sudo administrator on a dedicated Debian 13 VM.' >&2; exit 1; }
+        { echo 'Use a normal sudo administrator on a dedicated Debian 13 VM or physical PC.' >&2; exit 1; }
+    if ! systemd-detect-virt --vm --quiet; then
+        echo "WARNING: Dedicated physical controller only. Installs a default-deny firewall and disables forwarding."
+        read -r -p "Type DEDICATED to confirm this PC has no other role: " confirmation </dev/tty
+        [[ $confirmation == DEDICATED ]] || exit 1
+    fi
     sudo -v
     for path in /etc/pveups /etc/pveups-web /var/lib/pveups /usr/local/libexec/pveups{,-web}.py /etc/systemd/system/pveups* /etc/sysctl.d/90-pveups-forwarding.conf; do
         if sudo test -e "$path" || sudo test -L "$path"; then echo "Inspect existing installation at $path. Use the updater."; exit 1; fi
@@ -27,9 +32,9 @@ if [[ $mode == install ]]; then
     fi
 fi
 cat > "$work/pins" <<'PINS'
-2ff69a18bbbcdf7d5e14f34814eaa40772dcf679d76f0895efac07b5069f814b  pveups-update.sh
-bfb0cf66842bcd76529ed64c1bec6c46df3bd810ea5a39af57d187c65f74abfa  src/pveups-web.py
-88b983bb99575f0795ca0fa6e65cbd7f1234293208b394fc239e9e95f8f93e79  src/pveups.py
+44833e26b636c1f5f1e63933ca49ca84d3f46cbf8a1905eb1f84fa27797b3835  pveups-update.sh
+c5863945eee9564c05984c1c6ad712803b98f5b73a0b1cd21a42e857307fe63b  src/pveups-web.py
+23934114479c92a9150e87653cb8a023fe9bf64d7c0580caa543bf3b83a8f3ef  src/pveups.py
 PINS
 if [[ -n ${PVEUPS_COMMIT:-} ]]; then
     [[ $PVEUPS_COMMIT =~ ^[a-f0-9]{40}$ ]]
