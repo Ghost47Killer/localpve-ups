@@ -2,6 +2,8 @@
 
 ## 1.0.0 — live shutdown, physical acceptance pending
 
+- Fresh installations use admin/password with a mandatory server-enforced password change, restricted setup session and credential-bound session invalidation. Preserve existing passwords and random console recovery.
+
 - Default the generated host enrollment confirmation to Yes; retain explicit confirmation for actual shutdown and protection activation.
 
 - Added opt-in development synchronization against the exact passing main commit, same-version file comparisons, repair, revision tracking, check-only mode and atomic launcher refresh. Production channel remains unchanged.

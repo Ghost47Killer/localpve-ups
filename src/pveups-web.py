@@ -345,12 +345,27 @@ def enroll(n):
     return c.enrollment_text(a, src, key)
 
 
-def password_record(password):
-    if not isinstance(password, str) or not 12 <= len(password) <= 256:
+INITIAL_PASSWORD = "password"
+
+
+def password_record(password, initial=False):
+    if initial:
+        if password != INITIAL_PASSWORD:
+            fail("Invalid initial password.")
+    elif not isinstance(password, str) or not 12 <= len(password) <= 256:
         fail("Web password must be 12–256 characters.")
     salt = secrets.token_bytes(32)
     digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 600000)
-    return {"salt": salt.hex(), "digest": digest.hex()}
+    return {"salt": salt.hex(), "digest": digest.hex(), "must_change_password": bool(initial)}
+
+
+def setup_required(record):
+    # Missing flag is the historical, already-established password format.
+    return record.get("must_change_password", False) is not False
+
+
+def credential_identity(record):
+    return (record["salt"], record["digest"], setup_required(record))
 
 
 def check_password(password, rec):
@@ -364,9 +379,9 @@ def auth_record():
     return json.loads((WCFG / "auth.json").read_text())
 
 
-def set_password(password):
+def set_password(password, initial=False):
     core().put(
-        WCFG / "auth.json", json.dumps(password_record(password)) + "\n", 0o640, grp.getgrnam(WEB).gr_gid
+        WCFG / "auth.json", json.dumps(password_record(password, initial)) + "\n", 0o640, grp.getgrnam(WEB).gr_gid
     )
 
 
@@ -799,6 +814,8 @@ def testing_panel(csrf, s):
 
 def perform(action, f):
     # Only this closed dispatch is callable by the separate web account.
+    if action != "password" and setup_required(auth_record()):
+        fail("Change the initial password before using management functions.")
     c = core()
     d = draft()
     if action == "status":
@@ -1295,8 +1312,8 @@ def install(source):
         )
         c.put(WCFG / "tls.key", key.read_text(), 0o640, gid)
         c.put(WCFG / "tls.crt", cert.read_text(), 0o640, gid)
-    password = secrets.token_urlsafe(24)
-    set_password(password)
+    password = INITIAL_PASSWORD
+    set_password(password, initial=True)
     c.put(LIB / "pveups-web.py", Path(source).read_text(), 0o755)
     for name, content in [
         ("pveups-web.service", WEB_UNIT),
@@ -1325,7 +1342,8 @@ def install(source):
         + cmd(["openssl", "x509", "-in", str(WCFG / "tls.crt"), "-noout", "-fingerprint", "-sha256"])
     )
     print("Verify the certificate fingerprint before entering credentials. Self-signed certificate.")
-    print("Save the password securely. Monitoring begins with the first UPS. Protection is off.")
+    print("Change the initial password immediately at first login. Restrict access during setup.")
+    print("Monitoring begins with the first UPS. Protection is off.")
 
 
 def reset_password():
@@ -1779,6 +1797,21 @@ def login_page(error=""):
         + field("username", "Username", "admin")
         + field("password", "Password", "", "password")
         + "<button>Sign in</button></form><p><small>Verify the TLS fingerprint shown on the VM console before signing in.</small></p></section>"
+    )
+
+
+def initial_password_page(csrf, error=""):
+    msg = '<p class="warn">' + esc(error) + "</p>" if error else ""
+    return wrap(
+        '<section class="login"><h1>Set your administrator password</h1>'
+        '<p>Change the initial password before accessing PVEUPS. Use at least 12 characters.</p>'
+        + msg
+        + form(csrf, "password",
+               field("new", "New password (12+ characters)", "", "password")
+               + field("repeat", "Confirm new password", "", "password"),
+               "Save password")
+        + form(csrf, "logout", "", "Sign out", "secondary", True)
+        + "</section>"
     )
 
 
@@ -2412,7 +2445,7 @@ class Sessions:
         self.failures = {}
         self.lock = threading.Lock()
 
-    def create(self):
+    def create(self, record=None):
         with self.lock:
             now = time.monotonic()
             self.data = {k: v for k, v in self.data.items() if now < v[1]}
@@ -2420,13 +2453,14 @@ class Sessions:
                 self.data.pop(next(iter(self.data)))
             token = secrets.token_urlsafe(32)
             csrf = secrets.token_urlsafe(32)
-            self.data[token] = (csrf, now + 1800)
+            self.data[token] = (csrf, now + 1800, credential_identity(record) if record is not None else None)
             return token, csrf
 
-    def get(self, token):
+    def get(self, token, record=None):
         with self.lock:
             v = self.data.get(token)
-            if not v or time.monotonic() >= v[1]:
+            if (not v or time.monotonic() >= v[1]
+                    or record is not None and v[2] != credential_identity(record)):
                 self.data.pop(token, None)
                 return None
             return v[0]
@@ -2796,6 +2830,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             + ("1800" if token else "0")
         )
 
+    def session_context(self):
+        # Bind sessions to the credential record so a concurrent password
+        # change cannot turn an initial-password session into full access.
+        try:
+            record = auth_record()
+            csrf = self.server.sessions.get(self.token(), record)
+            return csrf, bool(csrf and setup_required(record))
+        except (OSError, ValueError, KeyError, TypeError):
+            return None, False
+
     def render_dashboard(self, csrf, msg="", error=False, result=None, cookie=None):
         try:
             self.send(
@@ -2823,8 +2867,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path in ("/appearance.js", "/layout.js", "/events.js"):
             if not self.valid_host():
                 return self.send("Invalid Host", 400)
-            if self.path != "/appearance.js" and not self.server.sessions.get(self.token()):
-                return self.send("Unauthorized", 401)
+            if self.path != "/appearance.js":
+                csrf, initial = self.session_context()
+                if not csrf or initial:
+                    return self.send("Unauthorized", 401)
             payload = (
                 {"/appearance.js": UI_THEME_JS, "/layout.js": UI_LAYOUT_JS, "/events.js": UI_LOG_JS}[
                     self.path
@@ -2843,7 +2889,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path in ("/pveups-local.js", "/pveups-local-telemetry"):
             if not self.valid_host():
                 return self.send("Invalid Host", 400)
-            if not self.server.sessions.get(self.token()):
+            csrf, initial = self.session_context()
+            if not csrf or initial:
                 return self.send("Unauthorized", 401)
             try:
                 if self.path == "/pveups-local.js":
@@ -2867,7 +2914,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if not self.valid_host():
             return self.send("Invalid Host", 400)
-        csrf = self.server.sessions.get(self.token())
+        csrf, initial = self.session_context()
         path = urllib.parse.urlsplit(self.path).path
         if path == "/login":
             if csrf:
@@ -2877,6 +2924,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path == "/":
                 return self.send(login_page())
             return self.send("", 303, cookie=self.cookie(""), location="/login")
+        if initial:
+            if path in ("/", "/action"):
+                return self.send(initial_password_page(csrf))
+            return self.send("Password change required", 403)
         if path == "/action":
             return self.send("", 303, location="/")
         if path != "/":
@@ -2918,14 +2969,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/login":
             if not self.server.sessions.attempt(self.client_address[0]):
                 return self.send(login_page("Too many attempts. Try again in one minute."), 429)
-            valid = check_password(f.get("password", ""), auth_record())
+            record = auth_record()
+            valid = check_password(f.get("password", ""), record)
             if not valid or f.get("username") != "admin":
                 return self.send(login_page("Incorrect username or password."), 401)
             self.server.sessions.remove(self.token())
-            token, csrf = self.server.sessions.create()
+            token, csrf = self.server.sessions.create(record)
+            if setup_required(record):
+                return self.send(initial_password_page(csrf), cookie=self.cookie(token))
             return self.render_dashboard(csrf, cookie=self.cookie(token))
         token = self.token()
-        csrf = self.server.sessions.get(token)
+        csrf, initial = self.session_context()
         if not csrf:
             if self.path in ("/probe", "/logs"):
                 return self.send("Session expired", 401, plain=True)
@@ -2935,6 +2989,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not hmac.compare_digest(csrf.encode(), f.pop("csrf", "").encode()):
             return self.send("Invalid or expired session / CSRF token", 403)
         action = f.pop("action", "")
+        if initial:
+            if self.path != "/action" or action not in ("password", "logout"):
+                return self.send("Password change required", 403)
+            if action == "password":
+                # The initial session already proved knowledge of this password.
+                # The broker checks it again under its serialization lock.
+                f = {"current": INITIAL_PASSWORD, "new": f.get("new", ""), "repeat": f.get("repeat", "")}
         self.ui_result_page = ui_action_route(action, f.pop("_ui_page", ""))
         if action == "save_management":
             f["client"] = self.client_address[0]
@@ -2988,6 +3049,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             message = (
                 str(e) if isinstance(e, ValueError) else "Management operation failed or timed out."
             )
+            if initial:
+                return self.send(initial_password_page(csrf, message), 422)
             if action == "manual_shutdown":
                 message += " Check the host independently before sending another request."
             return self.render_dashboard(csrf, message, True)
@@ -3055,6 +3118,17 @@ def selftest():
             self.assertTrue(check_password("test password 12345", rec))
             self.assertFalse(check_password("wrong", rec))
             self.assertNotIn("test password", json.dumps(rec))
+            self.assertFalse(setup_required(rec))
+            self.assertFalse(setup_required({"salt": rec["salt"], "digest": rec["digest"]}))
+            initial = password_record(INITIAL_PASSWORD, initial=True)
+            self.assertTrue(setup_required(initial))
+            self.assertTrue(check_password(INITIAL_PASSWORD, initial))
+            with self.assertRaises(ValueError):
+                password_record(INITIAL_PASSWORD)
+            sessions = Sessions()
+            token, csrf = sessions.create(initial)
+            self.assertEqual(sessions.get(token, initial), csrf)
+            self.assertIsNone(sessions.get(token, rec))
 
         def test_sessions(self):
             s = Sessions()
@@ -3151,6 +3225,15 @@ def selftest():
 
                 def fake_rpc(action, fields=None):
                     calls.append(action)
+                    if action == "password":
+                        if not check_password(fields["current"], record):
+                            fail("Current password is incorrect.")
+                        if fields["new"] != fields["repeat"]:
+                            fail("New passwords do not match.")
+                        new = password_record(fields["new"])
+                        record.clear()
+                        record.update(new)
+                        return "Password updated. Sign in again."
                     return status if action == "status" else "test action accepted"
 
                 with Server(("127.0.0.1", 0), Handler, ctx, s) as server:
@@ -3275,6 +3358,37 @@ def selftest():
                             self.assertEqual(
                                 request("GET", "/pveups-local-telemetry", cookie=cookie)[0], 401
                             )
+                            record.clear()
+                            record.update(password_record(INITIAL_PASSWORD, initial=True))
+                            calls.clear()
+                            server.sessions.failures.clear()
+                            code, body, cookie = request("POST", "/login", {"username":"admin","password":INITIAL_PASSWORD})
+                            self.assertEqual(code, 200)
+                            self.assertIn("Set your administrator password", body)
+                            self.assertNotIn("Primary navigation", body)
+                            cookie = cookie.split(";")[0]
+                            token = cookie.split("=", 1)[1]
+                            csrf = server.sessions.get(token)
+                            for path in ("/pveups-local-telemetry", "/layout.js", "/events.js", "/pveups-local.js"):
+                                self.assertEqual(request("GET", path, cookie=cookie)[0], 401)
+                            self.assertIn("Set your administrator password", request("GET", "/", cookie=cookie)[1])
+                            for path, action in (("/action","manual_shutdown"),("/action","download_cleanup"),("/action","save_ssh"),("/probe","save_ups"),("/logs","logs")):
+                                self.assertEqual(request("POST", path, {"action":action,"csrf":csrf}, cookie)[0], 403)
+                            self.assertEqual(calls, [])
+                            self.assertEqual(request("POST", "/action", {"action":"password","csrf":"bad","new":"new secure password","repeat":"new secure password"}, cookie)[0], 403)
+                            code, body, _ = request("POST", "/action", {"action":"password","csrf":csrf,"new":"password","repeat":"password"}, cookie)
+                            self.assertEqual(code, 422)
+                            self.assertIn("Set your administrator password", body)
+                            self.assertTrue(setup_required(record))
+                            code, body, _ = request("POST", "/action", {"action":"password","csrf":csrf,"new":"new secure password","repeat":"new secure password"}, cookie)
+                            self.assertEqual(code, 200)
+                            self.assertIn("Sign in again", body)
+                            self.assertFalse(setup_required(record))
+                            self.assertEqual(request("GET", "/pveups-local-telemetry", cookie=cookie)[0], 401)
+                            self.assertEqual(request("POST", "/login", {"username":"admin","password":INITIAL_PASSWORD})[0], 401)
+                            code, body, _ = request("POST", "/login", {"username":"admin","password":"new secure password"})
+                            self.assertEqual(code, 200)
+                            self.assertIn("Dashboard", body)
                     finally:
                         server.shutdown()
                         t.join(5)

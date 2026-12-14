@@ -169,6 +169,7 @@ class Controller(unittest.TestCase):
             (c, "ssh", Mock(side_effect=AssertionError)),
             (os, "fchown", Mock()),
             (w, "settings", lambda: release["settings"]),
+            (w, "auth_record", lambda: {}),
             (w, "cmd", Mock()),
         ]:
             self.enterContext(patch.object(mod, name, value))

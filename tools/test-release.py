@@ -64,6 +64,16 @@ class Release(unittest.TestCase):
         self.stub(c, "ssh", side_effect=AssertionError("No SSH"))
         self.stub(c.sp, "run", side_effect=AssertionError("No subprocess"))
 
+    def test_initial_password_broker_gate(self):
+        w.auth_record.return_value = {"must_change_password": True}
+        for action in ("status", "telemetry", "manual_shutdown", "save_ups", "save_node", "backup", "enable_protection"):
+            with self.assertRaisesRegex(ValueError, "Change the initial password"):
+                w.perform(action, {})
+        w.monitor_command.assert_not_called()
+        self.stub(w, "set_password")
+        w.perform("password", {"current":"password","new":"new secure password","repeat":"new secure password"})
+        w.set_password.assert_called_once_with("new secure password")
+
     def test_prompts(self):
         w.cmd.return_value = json.dumps(
             [

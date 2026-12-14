@@ -48,7 +48,7 @@ PY
 
 Select the interface bearing the VM management IPv4. Enter the **browser and SSH client source** addresses or networks, separated by commas. A single IPv4 becomes /32. Enter accepts the displayed subnet. Include every client that must retain access. The installer checks the current SSH client when SSH_CONNECTION is present. Confirm SSH from a second session before closing the first. Keep the VM address stable across reboots.
 
-Open the printed HTTPS URL on port 8443 and compare the certificate SHA-256 fingerprint against the trusted console **before** entering the generated password. Change the admin password in Settings. SSH is enabled on TCP 22 for the management allowlist. Settings → Network → SSH settings controls firewall access without altering Linux authentication. Management address changes require console maintenance.
+Open the printed HTTPS URL on port 8443 and compare the certificate SHA-256 fingerprint against the trusted console **before** entering credentials. Fresh builds with first-login setup use `admin / password` and require a new password of at least 12 characters before management access. Restrict access to the trusted commissioning client until this is done. The older pinned installer above may still print a randomly generated password; follow its console output. Existing installations and updates retain their password. Console recovery generates a random password. SSH is enabled on TCP 22 for the management allowlist. Settings → Network → SSH settings controls firewall access without altering Linux authentication. Management address changes require console maintenance.
 
 Follow [monitoring setup](UPS-ONLY.md) and [acceptance](VALIDATION.md). Use the [migration guide](LOCAL-APPLIANCE.md) for an existing appliance.
 
