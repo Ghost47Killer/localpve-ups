@@ -380,6 +380,22 @@ class Release(unittest.TestCase):
         self.assertEqual((backup / "app").read_text(), "previous")
         recover.assert_called_once()
 
+    def test_repair_missing_managed_file(self):
+        file = self.tmp / "app"
+        backup = self.tmp / "private"
+        backup.mkdir()
+        self.stub(c, "put", side_effect=lambda p, v, *a: p.write_text(v))
+        recover = Mock()
+        with self.assertRaises(FileNotFoundError):
+            m.transaction(c, {file: "next"}, backup, Mock(), recover)
+        with self.assertRaises(RuntimeError):
+            m.transaction(c, {file: "next"}, backup, Mock(side_effect=RuntimeError()), recover,
+                          {file: (0o755, 0)})
+        self.assertFalse(file.exists())
+        recover.assert_called_once()
+        m.transaction(c, {file: "next"}, backup, Mock(), recover, {file: (0o755, 0)})
+        self.assertEqual(file.read_text(), "next")
+
     def test_install_rollback(self):
         file = self.tmp / "new"
         file.touch()

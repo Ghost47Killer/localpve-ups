@@ -41,6 +41,14 @@ print(d['version']);print(d['commit']);print(d['run_id'])
 print(*m,sep='\n')
 PY
 }
+first_migration(){
+    local current=$1 target=$2
+    if (( current == target && target == 20 )); then
+        echo 20
+    else
+        echo "$((current+1))"
+    fi
+}
 if [[ "${1:-}" == --self-test ]]; then
     validate_channel <(printf '{"version":"1.0.0","commit":"%040d","run_id":1,"migrations":["0.5.4","1.0.0"]}' 0) >/dev/null
     if validate_channel <(printf '{"version":"1.0.0","commit":"%040d","run_id":1,"migrations":["1.0.0","0.5.4"]}' 0) 2>/dev/null; then die 'Downgrade accepted'; fi
@@ -51,7 +59,11 @@ if [[ "${1:-}" == --self-test ]]; then
     [[ "$(migration_entry "$file" <(printf '%s  %s\n' "$hash" "$file"))" == "$hash $file" ]]
     [[ "$(migration_entry "$file" <(printf '%s  updates/%s\n' "$hash" "$file"))" == "$hash updates/$file" ]]
     if migration_entry "$file" <(printf '%s  %s\n%s  updates/%s\n' "$hash" "$file" "$hash" "$file"); then die 'Ambiguous migration accepted'; fi
-    echo 'PASS: migration order, unknown-release refusal, old/new manifest paths and ambiguity rejection.'
+    [[ $(first_migration 20 20) == 20 ]]
+    [[ $(first_migration 19 20) == 20 ]]
+    [[ $(first_migration 18 19) == 19 ]]
+    [[ $(first_migration 19 19) == 20 ]]
+    echo 'PASS: migration order, same-version refresh, unknown-release refusal, old/new manifest paths and ambiguity rejection.'
     exit 0
 fi
 channel=production
@@ -234,8 +246,7 @@ fi
 base="https://raw.githubusercontent.com/$REPO/$commit"
 "${CURL[@]}" "$base/SHA256SUMS" -o "$WORK/SHA256SUMS"
 echo '===== DOWNLOADING AND VERIFYING ====='
-first=$((current+1))
-if (( current == target && target == 20 )); then first=20; fi
+first=$(first_migration "$current" "$target")
 for (( i=first; i<=target; i++ )); do
     if (( i > 19 )); then
         mkdir -p "$WORK/src" "$WORK/updates"
@@ -280,7 +291,7 @@ compare_managed(){
             *.py) expected="$WORK/src/$item"; actual="/usr/local/libexec/$item" ;;
             *) expected="$WORK/$item"; actual="/etc/systemd/system/$item" ;;
         esac
-        if sudo cmp -s -- "$expected" "$actual" && ! sudo test -L "$actual"; then
+        if ! sudo test -L "$actual" && sudo cmp -s -- "$expected" "$actual"; then
             echo "[MATCH] $actual"
         else
             echo "[DIFF] $actual"
@@ -308,7 +319,7 @@ echo '===== APPLYING VERIFIED MIGRATIONS ====='
 for (( i=first; i<=target; i++ )); do
     if (( i > 19 )); then
         previous=$(sudo cat "$MARK")
-        [[ ${previous%-local-lab-web} == "${versions[$((i-1))]}" || $previous == "${release[0]}" && $previous == "$installed" ]] || die 'Concurrent version change.'
+        [[ ${previous%-local-lab-web} == "${versions[$((i-1))]}" || ( $previous == "${release[0]}" && $previous == "$installed" ) ]] || die 'Concurrent version change.'
         sudo -- /usr/bin/python3 -I "$WORK/updates/pveups-upgrade.py" "$previous" "${release[0]}"
         [[ $(sudo cat "$MARK") == "${release[0]}" ]] || die 'Upgrade version mismatch.'
         break
