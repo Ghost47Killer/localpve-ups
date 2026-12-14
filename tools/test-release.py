@@ -215,6 +215,30 @@ class Release(unittest.TestCase):
         with self.assertRaises(ValueError):
             w.perform("manual_shutdown", fields)
 
+    def test_cluster_receiver_report_read_only(self):
+        second = dict(node, ip="192.0.2.31", name="PVE2", hostkey="", cluster="lab")
+        self.d.update(clusters={"lab": dict(mode="independent")}, nodes=[dict(node, cluster="lab", receiver="unverified"), second])
+        w.monitor_command.return_value = json.dumps({node["ip"]: "live", second["ip"]: "unverified"})
+        result = w.perform("verify_cluster", dict(name="lab"))
+        self.assertFalse(result["passed"])
+        self.assertEqual([r["status"] for r in result["rows"]], ["Verified", "Host key missing"])
+        self.assertEqual(self.d["nodes"][0]["receiver"], "live")
+        w.monitor_command.assert_called_once_with("verify-cluster-receivers", "lab", timeout=45)
+        self.assertFalse(self.d["protection"])
+        with self.assertRaisesRegex(ValueError, "No shutdown sent.*PVE2"):
+            w.perform("manual_shutdown", dict(ip="cluster:lab", revision=self.d["revision"], review="yes", confirm="yes"))
+        w.monitor_command.assert_called_once_with("verify-cluster-receivers", "lab", timeout=45)
+
+    def test_cluster_verification_requires_complete_report(self):
+        self.d.update(clusters={"lab": dict(mode="independent")}, nodes=[dict(node, cluster="lab", receiver="unverified")])
+        before = copy.deepcopy(self.d)
+        for data in ({}, {node["ip"]: "unknown"}, []):
+            w.monitor_command.return_value = json.dumps(data)
+            with self.assertRaisesRegex(ValueError, "Invalid receiver verification report"):
+                w.perform("verify_cluster", dict(name="lab"))
+            self.assertEqual(self.d, before)
+        w.write_config.assert_not_called()
+
     def test_free_text_cluster_creation(self):
         fields = dict(create="yes", name="7", mode="independent")
         for name in ("7", "07", "0", "10000", "Home Lab", "Cluster-A"):
