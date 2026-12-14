@@ -23,7 +23,7 @@ The dashboard refreshes every five seconds. The monitor samples battery status, 
 
 Enroll up to 32 nodes from Dashboard → **+ Add Proxmox**. Check the return route and run each connecting script only on the displayed target. Verify the HOST public key and SHA256 fingerprint on a trusted console. See [enrollment recovery](INSTALL.md#remove-and-re-enroll-a-node). The optional VM host checkbox orders one request last. All other requests run concurrently. No cluster membership or external hosting declaration is required.
 
-In **Protection → Shutdown policy**, review the settings before enabling. The policy is global. **Any** qualifying UPS can shut down **every** configured node, including standalone systems. Do not combine unrelated failure domains unless that is intended. Review the inventory, keep monitoring enabled, enter `ENABLE` and the current password, and check the authorization box. Each receiver is reverified before activation. Monitoring alone never triggers the automatic sender.
+In **Protection → Shutdown policy**, review the settings before enabling. The policy is global. **Any** qualifying UPS can shut down **every** configured node, including standalone systems. Do not combine unrelated failure domains unless that is intended. Review the inventory, keep monitoring enabled, and check the authorization box. No password re-entry or typed phrase is required to enable automatic protection. Disabling protection requires the current administrator password. To stop monitoring while protected, first disable automatic protection. Each receiver is reverified before activation. Monitoring alone never triggers the automatic sender.
 
 | Event | Decision |
 | --- | --- |
