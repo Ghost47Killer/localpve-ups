@@ -307,6 +307,7 @@ class Release(unittest.TestCase):
             independent = c.acquire_targets([other])
             self.assertIsNotNone(independent)
             c.release_targets(independent)
+            self.assertIsNone(c.acquire_targets([dict(other,local=True)]))
         finally:
             c.release_targets(locks)
 
@@ -348,6 +349,34 @@ class Release(unittest.TestCase):
         worker.collect(state)
         self.assertEqual(len(c.read_state()["incidents"]),2)
         self.assertEqual(c.live_dispatch.call_count,2)
+
+    def test_protection_targets_monitor_only(self):
+        disabled = dict(node, ip="192.0.2.31", policy_mode="disabled", cluster="lab")
+        active = dict(node, cluster="lab")
+        self.d.update(nodes=[active,disabled], clusters={"lab":"independent"})
+        self.assertEqual(c.protection_targets(self.d),[active])
+        self.d["clusters"]["lab"]=dict(mode="coordinated",outside=True)
+        self.assertEqual(c.protection_targets(self.d),[active,disabled])
+        active["policy_mode"]="disabled"
+        self.assertEqual(c.protection_targets(self.d),[])
+
+    def test_cluster_identity_real_shape(self):
+        status=[dict(type="cluster",name="lab",quorate=1,nodes=2),
+                dict(type="node",name="pve1",local=1,online=1),
+                dict(type="node",name="pve2",online=1)]
+        def answer(n, command):
+            if command=="cluster-capabilities-v1":
+                return 0,"PVEUPS_CAP_COORDINATED_V1"
+            return 0,json.dumps(status)+"\nPVEUPS_SPLIT\n[]"
+        c.ssh.side_effect=answer
+        self.assertEqual(c.cluster_identity(node),("lab",("pve1","pve2"),"pve1"))
+        status[0]["quorate"]=0
+        self.assertIsNone(c.cluster_identity(node))
+        status[0]["quorate"]=1
+        status[2]["online"]=0
+        self.assertIsNone(c.cluster_identity(node))
+        c.ssh.side_effect=[(0,"PVEUPS_CAP_COORDINATED_V1"),(0,json.dumps(status)+"\nPVEUPS_SPLIT\n[{}]")]
+        self.assertIsNone(c.cluster_identity(node))
 
     def test_invalid_scope(self):
         self.d["nodes"][0]["ups_ips"] = ["192.0.2.99"]

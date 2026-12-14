@@ -320,6 +320,14 @@ def validate_scopes(c):
     return c
 
 
+def protection_targets(c):
+    enabled_groups = {n.get("cluster") for n in c["nodes"]
+                      if n.get("policy_mode", "global") != "disabled"
+                      and cluster_mode(c, n.get("cluster", "")) == "coordinated"}
+    return [n for n in c["nodes"] if n.get("policy_mode", "global") != "disabled"
+            or n.get("cluster") in enabled_groups]
+
+
 def scoped_config(c):
     return bool(c.get("clusters")) or any(
         n.get("policy_mode", "global") != "global" or n.get("ups_ips")
@@ -1194,6 +1202,7 @@ def coordinated_dispatch(c, name, nodes, readings=()):
     budget = runtime_budget(c, nodes, readings or latest_readings(c), reserve)
     end = start + (min(limit, budget) if budget is not None else limit)
     if not cluster_preflight(c, name, nodes):
+        LOG.warning("Cluster %s coordinated shutdown preflight failed; no shutdown sent", name)
         return outcome("NOT SENT — coordinated preflight failed: receiver, membership, HA, quorum or controller placement")
     def refresh_deadline():
         nonlocal end
@@ -1231,6 +1240,7 @@ def coordinated_dispatch(c, name, nodes, readings=()):
     if complete:
         complete = all(parallel(nodes, guests_stopped))
     if not complete and spec.get("fallback", "hold") != "native":
+        LOG.warning("Cluster %s guest shutdown incomplete at deadline; host poweroff held", name)
         return outcome("HOST POWEROFF NOT SENT — guest shutdown incomplete at deadline; inspect before retry")
     if not complete:
         LOG.warning("Cluster %s deadline reached — explicitly authorized native fallback; guests may be forced by Proxmox", name)
@@ -1271,6 +1281,12 @@ def acquire_targets(nodes):
     import fcntl
     locks = []
     try:
+        # Remote operations share the controller lease; shutting down the VM host
+        # requires exclusive access so it cannot cut off an active operation.
+        controller = open(STATE / "shutdown-controller-host.lock", "a")
+        locks.append(controller)
+        kind = fcntl.LOCK_EX if any(n.get("local") for n in nodes) else fcntl.LOCK_SH
+        fcntl.flock(controller, kind | fcntl.LOCK_NB)
         for a in sorted({ip(n["ip"]) for n in nodes}):
             lock = open(STATE / ("shutdown-" + a + ".lock"), "a")
             locks.append(lock)
@@ -1360,18 +1376,6 @@ def launch_automatic(state, record, targets, mark, dispatch, worker=None):
     finally:
         if locks is not None:
             release_targets(locks)
-
-    import fcntl
-    with open(STATE / "shutdown-operation.lock", "a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            if automatic:
-                LOG.warning("Manual shutdown in progress; defer automatic evaluation to next poll")
-                return
-            fail("Another shutdown operation is in progress; verify independently.")
-        return fn()
-
 
 def manual_cluster(c, name, native=False):
     if name not in c.get("clusters", {}):
@@ -1658,8 +1662,9 @@ def monitor():
     armed = c.get("protection") is True and bool(c.get("authorization"))
     if armed:
         validate(c)
-        if any(not n.get("hostkey") or n.get("receiver") != "live" for n in c["nodes"]):
-            fail("Unverified shutdown receiver.")
+        targets = protection_targets(c)
+        if not targets or any(not n.get("hostkey") or n.get("receiver") != "live" for n in targets):
+            fail("No automatic targets or unverified shutdown receiver.")
     import fcntl
 
     with open(STATE / "monitor.lock", "a") as lock:
@@ -2256,6 +2261,12 @@ def selftest():
                     [x for x in log.read_text().splitlines() if "-l" not in x],
                     ["-n -- /usr/bin/systemctl poweroff"],
                 )
+                self.assertEqual(req("cluster-capabilities-v1").stdout.strip(), "PVEUPS_CAP_COORDINATED_V1")
+                self.assertEqual(req("guest-stop-v1; id").returncode, 126)
+                self.assertEqual(req("guest-stop-v1 --force").returncode, 126)
+                self.assertEqual(req("guest-stop-v1").stdout.strip(), "PVEUPS_GUEST_STOP_ACCEPTED_V1")
+                self.assertEqual([x for x in log.read_text().splitlines() if "-l" not in x],
+                                 ["-n -- " + SUDO_COMMANDS[0], "-n -- " + SUDO_COMMANDS[1]])
 
         def test_host_identity_output(self):
             import base64
@@ -2409,14 +2420,24 @@ def main():
         d = json.loads((CFG / "config.json").read_text())
         members = [n for n in d["nodes"] if n.get("cluster") == args[0]]
         say(json.dumps(operation_dispatch(lambda: manual_cluster(d, args[0], native=cmd == "manual-cluster-native-internal"), members)))
+    elif cmd == "verify-cluster":
+        d = json.loads((CFG / "config.json").read_text())
+        name = args[0]
+        if name not in d.get("clusters", {}) or cluster_mode(d, name) != "coordinated":
+            fail("Select a coordinated cluster.")
+        members = [n for n in d["nodes"] if n.get("cluster") == name]
+        if cluster_preflight(d, name, members):
+            say("PASS — all members online and identified, quorum present, coordinated receiver and no HA resources. No shutdown sent.")
+        else:
+            say("FAIL — check complete membership, quorum, receiver upgrade, HA and controller placement. No shutdown sent.")
     elif cmd == "verify-clusters":
         d = json.loads((CFG / "config.json").read_text())
         say(json.dumps({name: cluster_preflight(d, name, [n for n in d["nodes"] if n.get("cluster") == name])
                         for name in d.get("clusters", {}) if cluster_mode(d, name) == "coordinated"
-                        and any(n.get("cluster") == name for n in d["nodes"])}))
+                        and any(n.get("cluster") == name for n in protection_targets(d))}))
     elif cmd == "verify-all":
         d = json.loads((CFG / "config.json").read_text())
-        say(json.dumps(parallel(d["nodes"], verify_node)))
+        say(json.dumps(parallel(protection_targets(d), verify_node)))
     elif cmd == "web-test-ups":
         web_test_ups(args[0])
     elif cmd == "web-test-all-ups":

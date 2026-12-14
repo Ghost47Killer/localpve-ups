@@ -1,6 +1,6 @@
 # UPS Control v1.0.1 (development candidate)
 
-The UPS Control website is the management interface for PVEUPS. PVEUPS monitors network UPS devices from a dedicated Debian 13 VM and requests graceful shutdown of standalone or clustered Proxmox hosts over restricted, pinned SSH.
+The UPS Control website is the management interface for PVEUPS. PVEUPS monitors network UPS devices from a dedicated Debian 13 controller and requests graceful shutdown of standalone or clustered Proxmox hosts over restricted, pinned SSH.
 
 **This build can power off real hosts.** Monitoring starts when you save the first UPS. Automatic protection requires separate authorization. Physical acceptance is pending and the [approved update channel](release-channel.json) remains at v0.5.4.
 
@@ -20,3 +20,7 @@ The pinned v1.0.1 application regression passed. Use the [one-time verified laun
 - [Tools](tools/) includes offline host cleanup, diagnostics and regression tests.
 - [Updates](updates/) contains the v1.0.1-compatible migration and the ordered upgrade scripts for older appliances.
 - [Archive](archive/) preserves historical installers and test fixtures.
+
+## Cluster development branch
+
+The [cluster shutdown guide](docs/CLUSTER-SHUTDOWN.md) describes the new coordinated shutdown candidate, independent policies and dedicated physical PC option. The pinned installer and approved channel above are unchanged until the candidate is reviewed and merged. Do not use branch artifacts on production hosts before physical acceptance.

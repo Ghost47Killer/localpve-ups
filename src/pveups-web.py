@@ -176,13 +176,25 @@ def validate_draft(d):
     return d
 
 
+def ui_protection_targets(s):
+    groups = {name for name, spec in s.get("clusters", {}).items()
+              if isinstance(spec, dict) and spec.get("mode") == "coordinated"}
+    active_groups = {n.get("cluster") for n in s["nodes"]
+                     if n.get("cluster") in groups and n.get("policy_mode", "global") != "disabled"}
+    return [n for n in s["nodes"] if n.get("policy_mode", "global") != "disabled"
+            or n.get("cluster") in active_groups]
+
+
 def missing(s):
     issues = []
     if not s["ups"]:
         issues.append("Add a UPS.")
     if not s["nodes"]:
         issues.append("Add a Proxmox node.")
-    for n in s["nodes"]:
+    targets = ui_protection_targets(s)
+    if s["nodes"] and not targets:
+        issues.append("No automatic shutdown targets enabled.")
+    for n in targets:
         if not n["pinned"]:
             issues.append(n["name"] + " — pin the host key.")
         elif n.get("receiver") == "legacy":
@@ -893,10 +905,11 @@ def perform(action, f):
         issues = missing(dict(sanitized(d), firewall=True))
         if issues:
             fail(" ".join(issues)[:330])
+        targets = c.protection_targets(d)
         statuses = json.loads(monitor_command("verify-all", timeout=45))
-        if statuses != ["live"] * len(d["nodes"]):
+        if not targets or statuses != ["live"] * len(targets):
             fail("Receiver verification failed. Recheck nodes in Testing.")
-        if any(c.cluster_mode(d, n.get("cluster", "")) == "coordinated" for n in d["nodes"]):
+        if any(c.cluster_mode(d, n.get("cluster", "")) == "coordinated" for n in targets):
             checks = json.loads(monitor_command("verify-clusters", timeout=45))
             if not checks or not all(checks.values()):
                 fail("Coordinated cluster preflight failed. Verify full membership, quorum, receiver upgrade, no HA and controller placement.")
@@ -955,6 +968,11 @@ def perform(action, f):
         d["ups"] = [u for u in d["ups"] if u["ip"] != a]
         save_config(d)
         return "UPS removed."
+    if action == "verify_cluster":
+        name = f.get("name", "")
+        if name not in d.get("clusters", {}) or c.cluster_mode(d, name) != "coordinated":
+            fail("Select a coordinated cluster.")
+        return monitor_command("verify-cluster", name, timeout=45)
     if action == "save_cluster":
         name = f.get("name", "").strip()
         d.setdefault("clusters", {})[name] = dict(mode=f.get("mode", ""),
@@ -2083,7 +2101,7 @@ def ui_action_route(action, requested=""):
         ("testing", ("testing_run", "testing_history", "manual_shutdown")),
         ("events", ("logs",)),
         ("ups", ("save_ups", "remove_ups")),
-        ("nodes", ("save_node", "remove_node", "enroll", "download_cleanup", "pin", "save_cluster", "remove_cluster")),
+        ("nodes", ("save_node", "remove_node", "enroll", "download_cleanup", "pin", "save_cluster", "remove_cluster", "verify_cluster")),
         ("policy", ("enable_protection", "disable_protection")),
         ("settings", ("save_management", "save_ssh", "backup", "backups", "password")),
     ]:
@@ -2161,7 +2179,7 @@ def cluster_form(csrf, name="", spec=None):
     fields += field("reserve", "UPS remaining runtime reserve (seconds; 30–300)", spec.get("reserve", 60), "number")
     fields += select("fallback", "When deadline expires", [("hold", "Hold host poweroff; inspect guests"), ("native", "Native graceful poweroff; Proxmox may force remaining guests")], spec.get("fallback", "hold"))
     fields += check("outside", "Active controller runs outside this protected cluster; all members enrolled; no HA", spec.get("outside", False))
-    fields += "<p class=\"muted\">Coordinated mode: any enabled member threshold initiates the entire cluster, including monitor-only members. Full online membership, quorum and the new receiver are checked. Guest shutdown on dependency hosts occurs last. Never change quorum votes.</p>"
+    fields += "<p class=\"muted\">Coordinated mode: any enabled member threshold initiates the entire cluster, including monitor-only members. Full online membership, quorum and the new receiver are checked. Guest shutdown on dependency hosts occurs last. If initial quorum or membership verification fails, no automatic coordinated shutdown is sent; Testing offers explicit native emergency shutdown. Never change quorum votes.</p>"
     return form(csrf, "save_cluster", fields, "Save cluster")
 
 
@@ -2170,6 +2188,8 @@ def cluster_panel(csrf, s):
     for name, mode in sorted(s.get("clusters", {}).items()):
         members = [n["name"] for n in s["nodes"] if n.get("cluster") == name]
         out += "<h3>" + esc(name) + "</h3><p>" + esc(", ".join(members) or "No members") + "</p>" + cluster_form(csrf, name, mode)
+        if members and isinstance(mode, dict) and mode.get("mode") == "coordinated":
+            out += form(csrf, "verify_cluster", hidden("name", name), "Verify cluster (read-only)", "secondary", True)
         if not members:
             out += form(csrf, "remove_cluster", hidden("name", name) + check("confirm", "Confirm removal"), "Remove empty cluster", "danger")
     return out + "<h3>Add cluster</h3>" + cluster_form(csrf) + "</section>"
