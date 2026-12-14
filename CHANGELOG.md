@@ -2,6 +2,8 @@
 
 ## 1.0.0 — live shutdown, physical acceptance pending
 
+- Add a compact dashboard tile listing all configured Proxmox nodes, IPs, enrollment verification and direct management actions. Do not imply live reachability.
+
 - Add a self-contained battery-and-lightning SVG favicon to the UPS Control website.
 
 - Rename the website header, browser title and user-facing prompts to UPS Control without changing internal service names or installation paths.

@@ -1557,6 +1557,13 @@ main{padding:12px}
 
 .script-legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11px}
 #nodes td:last-child .actions{justify-content:flex-end}
+#dashboard-nodes{margin:12px 0}
+#dashboard-nodes .node-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:6px}
+#dashboard-nodes .node-mini{display:flex;align-items:center;justify-content:space-between;gap:8px;border:1px solid var(--line);border-radius:6px;padding:8px 10px;min-width:0}
+#dashboard-nodes .node-mini>div{min-width:0}
+#dashboard-nodes .node-mini small{display:block}
+#dashboard-nodes .node-mini button{flex-shrink:0}
+#dashboard-nodes .panelhead{margin-bottom:8px}
 
 
 .script-copy-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:10px 0 8px}
@@ -2042,6 +2049,32 @@ def ui_enrollment_panel(csrf, n, result):
     )
 
 
+def dashboard_nodes(s):
+    out = (
+        '<section class="tile" id="dashboard-nodes"><div class="panelhead"><h2>Proxmox nodes · '
+        + str(len(s["nodes"]))
+        + '</h2><a href="#nodes">View all</a></div>'
+    )
+    if not s["nodes"]:
+        return out + '<p class="muted">No Proxmox nodes configured.</p>' + ui_button("Add Proxmox", "add-node") + "</section>"
+    out += '<div class="node-list">'
+    for n in s["nodes"]:
+        status = (
+            {"live": "Verified for shutdown", "legacy": "Legacy · re-enroll"}.get(
+                n.get("receiver"), "Pinned · verify SSH"
+            ) if n["pinned"] else "Awaiting key"
+        )
+        out += (
+            '<div class="node-mini"><div><strong>' + esc(n["name"])
+            + '</strong><small>' + esc(n["ip"])
+            + ' · ' + ("VM host · last" if n["local"] else "Parallel")
+            + '</small><small class="' + ("good" if n["pinned"] and n.get("receiver") == "live" else "muted")
+            + '">' + esc(status) + '</small></div>'
+            + ui_button("Manage", "node-" + n["ip"]) + "</div>"
+        )
+    return out + '</div><small class="muted">Enrollment status, not live host power or reachability.</small></section>'
+
+
 def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     enabled = s.get("protection", False) and s["monitor"] and s["firewall"]
     issues = missing(s)
@@ -2104,6 +2137,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         '<div class="grid ups-grid" id="local-live-telemetry" aria-live="polite"></div><p class="muted small" id="local-telemetry-note">Loading live readings…</p>'
         + ui_legend()
     )
+    out += dashboard_nodes(s)
     out += (
         '<section><div class="panelhead"><h2>Shutdown protection</h2><span id="dashboard-protection" class="badge">'
         + ("Enabled" if enabled else "Off")

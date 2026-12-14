@@ -79,6 +79,15 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                     assert 0<=data['server_time']-data['telemetry']['at']<5,data
                     if production:
                         expect(page.locator('header')).not_to_contain_text('LAB')
+                        node_tile=page.locator('#dashboard-nodes')
+                        expect(node_tile).to_contain_text('Fixture PVE')
+                        expect(node_tile).to_contain_text('192.0.2.20')
+                        expect(node_tile).to_contain_text('Verified for shutdown')
+                        node_tile.get_by_role('button',name='Manage').click()
+                        expect(page.locator('#ui-dialog')).to_be_visible()
+                        expect(page.locator('#ui-dialog-title')).to_contain_text('Fixture PVE')
+                        page.locator('#ui-dialog-close').click()
+                        expect(node_tile).to_be_visible()
                         for width in (390,1360):
                             page.set_viewport_size({'width':width,'height':844})
                             for route in ('ups','protection','policy','testing','events','settings','dashboard'):
@@ -115,6 +124,8 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         original=status['nodes']
                         status['nodes']=[]
                         page.reload()
+                        page.evaluate("location.hash='dashboard'")
+                        expect(page.locator('#dashboard-nodes')).to_contain_text('No Proxmox nodes configured')
                         page.locator('nav a[data-nav=protection]').click()
                         page.locator('[data-subnav=nodes]').click()
                         expect(page.locator('#nodes')).to_contain_text('No nodes configured')
