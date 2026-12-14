@@ -2424,6 +2424,13 @@ def main():
         d = json.loads((CFG / "config.json").read_text())
         members = [n for n in d["nodes"] if n.get("cluster") == args[0]]
         say(json.dumps(operation_dispatch(lambda: manual_cluster(d, args[0], native=cmd == "manual-cluster-native-internal"), members)))
+    elif cmd == "verify-cluster-receivers":
+        d = json.loads((CFG / "config.json").read_text())
+        name = args[0]
+        members = [n for n in d["nodes"] if n.get("cluster") == name]
+        if name not in d.get("clusters", {}) or not members:
+            fail("Select an existing nonempty cluster.")
+        say(json.dumps(dict(zip((n["ip"] for n in members), parallel(members, verify_node)))))
     elif cmd == "verify-cluster":
         d = json.loads((CFG / "config.json").read_text())
         name = args[0]
