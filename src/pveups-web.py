@@ -1931,6 +1931,51 @@ main{padding:12px}
 
 
 [hidden]{display:none!important} .test-layout>*{min-width:0} .test-card pre{white-space:pre-wrap} .tile,section,form,label{overflow-wrap:anywhere;min-width:0} .test-card form.inline{margin:.4rem} input[type=checkbox]{width:auto}
+/* Approved workspace redesign: shared theme, fixed navigation and compact panels. */
+:root{--bg:#101722;--panel:#182331;--fg:#e7edf5;--mut:#97a9be;--line:#2c3b4f;--accent:#4dd3b4;--soft:#153d38;--hover:#202e40;--warning:#efc46d;--danger:#f49b9e;--field:#101722;--primary:#187d72;--side:#121c29}
+:root[data-theme=light]{--bg:#f2f5f8;--panel:#fff;--fg:#1d3042;--mut:#586e81;--line:#d3dee8;--accent:#137c68;--soft:#d9f2eb;--hover:#edf2f6;--field:#f2f5f8;--side:#fff}
+body.workspace>header{position:fixed;inset:0 auto 0 0;width:224px;display:flex;flex-direction:column;align-items:stretch;flex-wrap:nowrap;padding:22px 14px;background:var(--side);border-right:1px solid var(--line);border-bottom:0;gap:18px}
+.workspace .brand{display:flex;align-items:center;gap:11px;padding:2px 8px 16px}
+.workspace .brand svg{width:38px;height:38px;flex:none}
+.workspace .brand small{display:block;margin-top:2px;font-size:11px;color:var(--mut)}
+.workspace nav{display:flex;flex-direction:column;align-items:stretch;gap:4px;flex:1;overflow:auto}
+.workspace nav a{display:flex;gap:11px;align-items:center;padding:11px 12px;border-radius:7px;font-size:13px;font-weight:550}
+.workspace nav a svg{width:18px;height:18px;flex:none}
+.workspace nav a[aria-current=page]{box-shadow:inset 3px 0 var(--accent)}
+.workspace .sidefoot{margin-top:auto;border-top:1px solid var(--line);padding:12px 8px;font-size:12px;color:var(--mut)}
+.workspace>main{max-width:none;margin-left:224px;padding:25px 28px 40px;min-height:calc(100vh - 66px)}
+.workspace>.topbar{position:sticky;top:0;z-index:4;margin-left:224px;height:66px;display:flex;align-items:center;justify-content:space-between;padding:0 28px;background:var(--bg);border-bottom:1px solid var(--line)}
+.workspace>.topbar .right{margin:0}
+.workspace>footer{margin-left:224px}
+.workspace section,.workspace .tile{border-radius:11px;padding:18px;margin-bottom:15px}
+.workspace .grid{gap:14px}.workspace .summary-grid{gap:14px;margin-bottom:16px}
+.workspace .summary-grid .tile{margin:0;padding:16px 18px}
+.workspace .summary-grid .metric{font-size:30px;letter-spacing:-1px;margin-top:12px}
+.workspace h1{font-size:26px;letter-spacing:-.6px;font-weight:650}
+.workspace h2{font-size:17px;font-weight:650}
+.workspace h3{font-size:14px}
+.workspace .toolbar{margin-bottom:20px;gap:12px}
+.workspace .panelhead{margin-bottom:12px}
+.workspace button{font-size:13px;padding:8px 13px;border-radius:7px}
+.workspace td,.workspace th{padding:12px 14px}
+.workspace th{font-size:11px}
+.workspace input,.workspace select,.workspace textarea{border-radius:7px;padding:8px 10px}
+.workspace input[type=checkbox]{padding:0}
+.workspace .settings-grid{gap:16px}
+.workspace .settings-grid>div>section{margin:0}
+.workspace .cluster-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:14px}
+.workspace .dashboard-group{background:var(--field);border:1px solid var(--line);border-radius:9px;padding:13px;min-width:0}
+.workspace #dashboard-nodes .node-mini{border:0;border-top:1px solid var(--line);border-radius:0;padding:11px 0}
+.workspace .dashboard-group .panelhead{margin:0 0 8px}
+.workspace .action-message{font-family:inherit}
+.workspace dialog{border-radius:13px;padding:20px}
+.workspace #shutdown-dialog{width:min(640px,calc(100vw - 24px));max-width:640px}
+.workspace #ui-action-result{border-left:3px solid var(--accent)}
+.workspace #ui-action-result.error{border-left-color:var(--danger)}
+.workspace .ups-grid .tile{margin:0}
+@media(max-width:1050px){body.workspace>header{width:180px}.workspace>main,.workspace>.topbar,.workspace>footer{margin-left:180px}.workspace>main{padding:20px}.workspace>.topbar{padding:0 20px}.workspace .summary-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:700px){body.workspace>header{position:static;width:auto;padding:10px;gap:6px;display:block}.workspace .brand{padding:4px 6px 8px}.workspace nav{flex-direction:row;overflow:auto}.workspace nav a{flex:none;padding:8px}.workspace .sidefoot{display:none}.workspace>main,.workspace>.topbar,.workspace>footer{margin-left:0}.workspace>main{padding:16px 12px}.workspace>.topbar{height:52px;padding:0 12px}.workspace .summary-grid{gap:8px}.workspace .summary-grid .tile{padding:12px}.workspace .summary-grid .metric{font-size:23px}.workspace section,.workspace .tile{padding:13px}.workspace .toolbar{margin-bottom:14px}.workspace .cluster-grid{grid-template-columns:1fr}}
+
 """
 
 
@@ -2033,16 +2078,34 @@ FAVICON_SVG = (
 )
 
 
+NAV_ICONS = {
+    "dashboard": '<rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/>',
+    "ups": '<rect x="2" y="6" width="18" height="12" rx="2"/><path d="M22 10v4M11 8l-4 5h5l-2 3"/>',
+    "nodes": '<rect x="3" y="3" width="18" height="8" rx="2"/><rect x="3" y="13" width="18" height="8" rx="2"/><path d="M7 7h1M7 17h1"/>',
+    "clusters": '<rect x="8" y="2" width="8" height="6" rx="1"/><rect x="2" y="16" width="8" height="6" rx="1"/><rect x="14" y="16" width="8" height="6" rx="1"/><path d="M12 8v4M6 16v-4h12v4"/>',
+    "protection": '<path d="M12 2l8 4v6c0 5-8 10-8 10S4 17 4 12V6zM8 12l3 3 5-6"/>',
+    "testing": '<path d="M9 3h6M10 3v7L4 20h16l-6-10V3M7 16h10"/>',
+    "events": '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/>',
+    "settings": '<circle cx="12" cy="12" r="3"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4M5 5l3 3m8 8 3 3M5 19l3-3m8-8 3-3"/>',
+}
+
+
+def nav_icon(name):
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + NAV_ICONS[name] + "</svg>"
+
+
 def wrap(body, title="UPS Control", csrf=None):
     nav = ""
     if csrf:
         nav = (
             '<nav aria-label="Primary navigation">'
             + "".join(
-                '<a href="#' + k + '" data-nav="' + k + '">' + label + "</a>"
+                '<a href="#' + k + '" data-nav="' + k + '">' + nav_icon(k) + label + "</a>"
                 for k, label in [
                     ("dashboard", "Dashboard"),
-                    ("ups", "UPS"),
+                    ("ups", "UPS devices"),
+                    ("nodes", "Proxmox"),
+                    ("clusters", "Clusters"),
                     ("protection", "Protection"),
                     ("testing", "Testing"),
                     ("events", "Events"),
@@ -2061,10 +2124,11 @@ def wrap(body, title="UPS Control", csrf=None):
         + esc(title)
         + '</title><link rel="icon" type="image/svg+xml" href="/favicon.svg"><style>'
         + CSS
-        + '</style><script src="/appearance.js"></script></head><body><header><strong>◈ UPS Control <small>v1.0.2</small></strong>'
+        + '</style><script src="/appearance.js"></script></head><body' + (' class="workspace"' if csrf else '') + '><header>'
+        + ('<div class="brand">' + FAVICON_SVG + '<strong>UPS Control<small>Infrastructure protection</small></strong></div>' if csrf else '<strong>◈ UPS Control <small>v1.0.2</small></strong>')
         + nav
-        + right
-        + "</header><main>"
+        + ('<div class="sidefoot">Single controller · v1.0.2</div></header><div class="topbar"><span class="muted">Workspace / <strong id="workspace-title">Dashboard</strong></span>' + right + '</div>' if csrf else right + '</header>')
+        + "<main>"
         + body
         + "</main><footer><span>HTTPS · Dedicated appliance</span><span>Graceful shutdown controller</span></footer></body></html>"
     )
@@ -2270,7 +2334,7 @@ def ui_action_route(action, requested=""):
         "test_ups_all": ("testing", "ups"),
         "test_ups": ("ups", "testing"),
         "test_node": ("nodes", "testing"),
-        "verify_cluster": ("nodes", "testing"),
+        "verify_cluster": ("clusters", "testing", "dashboard", "nodes"),
         "policy": ("policy", "settings"),
     }
     if action in allowed:
@@ -2279,7 +2343,8 @@ def ui_action_route(action, requested=""):
         ("testing", ("testing_run", "testing_history", "manual_shutdown")),
         ("events", ("logs",)),
         ("ups", ("save_ups", "remove_ups")),
-        ("nodes", ("save_node", "save_assignments", "remove_node", "enroll", "download_cleanup", "pin", "save_cluster", "remove_cluster", "verify_cluster")),
+        ("nodes", ("save_node", "save_assignments", "remove_node", "enroll", "download_cleanup", "pin")),
+        ("clusters", ("save_cluster", "remove_cluster", "verify_cluster")),
         ("policy", ("enable_protection", "disable_protection")),
         ("settings", ("save_management", "save_ssh", "backup", "backups", "password")),
     ]:
@@ -2291,9 +2356,9 @@ def ui_action_route(action, requested=""):
 def ui_place_feedback(out, feedback, route):
     if not feedback:
         return out
-    valid = ("dashboard", "ups", "nodes", "policy", "testing", "events", "settings")
+    valid = ("dashboard", "ups", "nodes", "clusters", "policy", "testing", "events", "settings")
     route = route if route in valid else "dashboard"
-    key = "data-subpage" if route in ("nodes", "policy") else "data-page"
+    key = "data-subpage" if route == "policy" else "data-page"
     anchor = "<div " + key + '="' + route + '" id="' + route + '">'
     if out.count(anchor) != 1:
         raise ValueError("Invalid UI result destination.")
@@ -2383,9 +2448,9 @@ def cluster_panel(csrf, s):
             for n in members:
                 good = n.get("pinned") and n.get("receiver") == "live"
                 out += '<div class="cluster-member"><span><strong>' + esc(n["name"]) + '</strong><small>' + esc(n["ip"]) + '</small></span><span class="' + ("good" if good else "warn") + '">' + esc(receiver_label(n)) + '</span>' + ui_button("Manage", "node-" + n["ip"]) + '</div>'
-            out += '</div><div class="actions">' + form(csrf, "verify_cluster", hidden("name", name), "Verify cluster", "secondary", True) + shutdown_button("cluster:" + name, "Shut down cluster", s.get("firewall", False) and count == len(members)) + '</div>'
+            out += '</div><div class="actions">' + form(csrf, "verify_cluster", hidden("name", name), "Verify cluster", "secondary", True) + shutdown_button("cluster:" + name, "Shut down cluster", s.get("firewall", False)) + '</div>'
             if count != len(members):
-                out += '<p class="muted">Verify every member before cluster shutdown is available.</p>'
+                out += '<p class="muted">Some receivers have not been verified. Use Verify cluster to diagnose their enrollment.</p>'
         else:
             out += '<p class="muted">No members</p>'
         out += '<details><summary>Cluster settings</summary>' + cluster_form(csrf, name, mode) + "</details>"
@@ -2396,29 +2461,24 @@ def cluster_panel(csrf, s):
 
 
 def dashboard_nodes(s):
-    out = (
-        '<section class="tile" id="dashboard-nodes"><div class="panelhead"><h2>Proxmox nodes · '
-        + str(len(s["nodes"]))
-        + '</h2><a href="#nodes">View all</a></div>'
-    )
+    out = '<section id="dashboard-nodes"><div class="panelhead"><div><h2>Infrastructure</h2><small>Proxmox nodes grouped by cluster · ' + str(len(s["nodes"])) + '</small></div><a href="#nodes">View all</a></div>'
     if not s["nodes"]:
         return out + '<p class="muted">No Proxmox nodes configured.</p>' + ui_button("Add Proxmox", "add-node") + "</section>"
-    out += '<div class="node-list">'
-    for n in s["nodes"]:
-        status = (
-            {"live": "Verified for shutdown", "legacy": "Legacy · re-enroll"}.get(
-                n.get("receiver"), "Pinned · verify SSH"
-            ) if n["pinned"] else "Awaiting key"
-        )
-        out += (
-            '<div class="node-mini"><div><strong>' + esc(n["name"])
-            + '</strong><small>' + esc(n["ip"])
-            + ' · ' + esc(n.get("cluster") or "Standalone") + ' · ' + ("VM host · last" if n["local"] else "Parallel")
-            + '</small><small class="' + ("good" if n["pinned"] and n.get("receiver") == "live" else "muted")
-            + '">' + esc(status) + '</small></div>'
-            + ui_button("Manage", "node-" + n["ip"]) + "</div>"
-        )
-    return out + '</div><small class="muted">Enrollment status, not live host power or reachability.</small></section>'
+    out += '<div class="cluster-grid">'
+    for name in [*cluster_order(s), ""]:
+        members = [n for n in s["nodes"] if n.get("cluster", "") == name]
+        if not members:
+            continue
+        mode = s.get("clusters", {}).get(name, {})
+        mode = mode.get("mode", "independent") if isinstance(mode, dict) else mode
+        out += '<div class="dashboard-group"><div class="panelhead"><div><h3>' + esc(name or "Standalone nodes") + '</h3><small>' + str(len(members)) + ' nodes · ' + esc(mode if name else "Individual shutdown") + '</small></div>'
+        if name:
+            out += shutdown_button("cluster:" + name, "Shut down cluster", s.get("firewall", False))
+        out += "</div>"
+        for n in members:
+            out += '<div class="node-mini"><div><strong>' + esc(n["name"]) + '</strong><small>' + esc(n["ip"]) + ' · ' + ("VM host · last" if n["local"] else "Parallel") + '</small><small class="' + ("good" if n["pinned"] and n.get("receiver") == "live" else "muted") + '">' + esc(receiver_label(n)) + '</small></div><div class="actions">' + ui_button("Manage", "node-" + n["ip"]) + shutdown_button(n["ip"], "Shut down", s.get("firewall", False) and n["pinned"]) + '</div></div>'
+        out += "</div>"
+    return out + '</div><small class="muted">Saved enrollment status, not live host power or reachability.</small></section>'
 
 
 def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
@@ -2480,6 +2540,8 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + str(len(s["ups"]))
         + '</div></a><a class="tile summary-link" href="#nodes"><small>Proxmox nodes</small><div class="metric">'
         + str(len(s["nodes"]))
+        + '</div></a><a class="tile summary-link" href="#clusters"><small>Clusters</small><div class="metric">'
+        + str(len(s.get("clusters", {})))
         + '</div></a><div class="tile"><small>Monitoring</small><div class="metric" id="monitor-mode">'
         + esc("Active" if s["monitor"] else "Stopped")
         + '</div></div><div class="tile"><small>Firewall</small><div id="dashboard-firewall" class="metric '
@@ -2617,18 +2679,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + "</div>"
     )
     out += (
-        '<div data-page="protection" id="protection"><div class="toolbar"><h1>Shutdown protection</h1><span class="badge">'
-        + ("Enabled" if enabled else "Off")
-        + "</span></div>"
-        + ui_subnav([("nodes", "Proxmox nodes"), ("policy", "Shutdown policy")])
-    )
-    out += (
-        "<section><h2>Protection readiness</h2><p>"
-        + esc(" ".join(issues) or ("Protection active." if enabled else "Ready to enable."))
-        + '</p><a href="#policy">Review policy and authorization</a></section>'
-    )
-    out += (
-        '<div data-subpage="nodes" id="nodes"><section><div class="panelhead"><h2>Proxmox management</h2>'
+        '<div data-page="nodes" id="nodes"><div class="toolbar"><h1>Proxmox</h1></div><section><div class="panelhead"><h2>Proxmox management</h2>'
         + '<div class="actions">' + ui_button("Add cluster ID", "add-cluster") + ui_button("Add node", "add-node", True) + '</div>'
         + '</div><datalist id="cluster-suggestions">' + "".join('<option value="' + esc(k) + '"></option>' for k in cluster_order(s)) + '</datalist>'
         + '<div class="tablewrap"><table id="assignment-table"><thead><tr><th>Node</th><th>IP address</th><th>Cluster ID / Name</th><th>Attached UPS</th><th>Role</th><th>Enrollment</th><th>Actions</th></tr></thead><tbody>'
@@ -2713,12 +2764,17 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + ui_details("add-cluster", "Add cluster ID / Name", cluster_form(csrf, spec=dict(mode="independent", deadline=180, reserve=60, fallback="hold", outside=False)))
         + dialogs
         + ui_details("add-node", "Add Proxmox node", node_form(csrf, s=s))
-        + cluster_panel(csrf, s)
         + cleanup_panel(csrf)
         + "<section><h2>Shutdown order</h2><p>All nodes receive requests concurrently unless an optional VM host is marked last. If this controller stops early, remaining delivery cannot be guaranteed.</p></section></div>"
     )
+    out += '<div data-page="clusters" id="clusters"><div class="toolbar"><h1>Clusters</h1></div>' + cluster_panel(csrf, s) + "</div>"
     out += (
-        '<div data-subpage="policy" id="policy"><section><h2>Shutdown policy</h2><p>ANY UPS on battery can trigger nodes using global defaults. Individual assignments and thresholds are configured in Nodes. Charge or runtime at or below threshold requires consecutive samples. Low or depleted battery alarms act immediately on battery. A nonzero loss timeout applies after two battery samples.</p><p>Saving inventory, UPS assignments or shutdown policy resets automatic protection to off. Monitoring reloads the saved configuration. Review and enable protection again.</p>'
+        '<div data-page="protection" id="protection"><div class="toolbar"><h1>Shutdown protection</h1><span class="badge">'
+        + ("Enabled" if enabled else "Off")
+        + '</span></div><section><h2>Protection readiness</h2><p>'
+        + esc(" ".join(issues) or ("Protection active." if enabled else "Ready to enable."))
+        + '</p></section>'
+        + '<div data-subpage="policy" id="policy"><section><h2>Shutdown policy</h2><p>ANY UPS on battery can trigger nodes using global defaults. Individual assignments and thresholds are configured in Nodes. Charge or runtime at or below threshold requires consecutive samples. Low or depleted battery alarms act immediately on battery. A nonzero loss timeout applies after two battery samples.</p><p>Saving inventory, UPS assignments or shutdown policy resets automatic protection to off. Monitoring reloads the saved configuration. Review and enable protection again.</p>'
         + ui_policy(csrf, s)
         + "</section><section><h2>Automatic shutdown</h2>"
     )
@@ -3105,9 +3161,9 @@ if(!document.getElementById('events').hidden)load();
 UI_LAYOUT_JS = r"""(function(){
 'use strict';
 document.documentElement.classList.add('js-ready');
-const pages=['dashboard','ups','protection','testing','events','settings'];
-const sub={nodes:'protection',policy:'protection',network:'settings',security:'settings',monitoring:'settings',backups:'settings'};
-const defaults={protection:'nodes'};
+const pages=['dashboard','ups','nodes','clusters','protection','testing','events','settings'];
+const sub={policy:'protection',network:'settings',security:'settings',monitoring:'settings',backups:'settings'};
+const defaults={protection:'policy'};
 let selection='dashboard',initial=true;
 function route(){
  let target=location.hash.slice(1);
@@ -3121,7 +3177,7 @@ function route(){
 
  for(const p of document.querySelectorAll('[data-page]'))p.hidden=p.dataset.page!==page;
  for(const p of document.querySelectorAll('[data-subpage]'))p.hidden=p.dataset.subpage!==tab;
- for(const a of document.querySelectorAll('nav a[data-nav]')){if(a.dataset.nav===page)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')}
+ for(const a of document.querySelectorAll('nav a[data-nav]')){if(a.dataset.nav===page){a.setAttribute('aria-current','page');const heading=document.getElementById('workspace-title');if(heading)heading.textContent=a.textContent;}else a.removeAttribute('aria-current')}
  for(const a of document.querySelectorAll('a[data-subnav]')){if(a.dataset.subnav===tab)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')}
  window.scrollTo(0,0);
  try{sessionStorage.setItem('pveups-page',target)}catch{}
