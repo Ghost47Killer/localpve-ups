@@ -1087,18 +1087,41 @@ def guarded_power(n, authorization):
     return guarded_request(n, authorization, POWER)
 
 
+def shutdown_connection_check(n):
+    # Read-only check. Retry only this capability request, never POWER.
+    if not n.get("hostkey"):
+        return dict(ready=False, attempts=0, status="Host key missing")
+    for attempt in range(1, 4):
+        try:
+            response = ssh(n, "capabilities-v1")
+        except (OSError, sp.SubprocessError):
+            response = (255, "")
+        if response == (0, CAPABILITY):
+            return dict(ready=True, attempts=attempt, status="Connected")
+        if attempt < 3:
+            time.sleep(2)
+    return dict(ready=False, attempts=3, status="Connection or capability check failed")
+
+
+def shutdown_check(c, target):
+    if target.startswith(("cluster:", "cluster-native:")):
+        name = target.split(":", 1)[1]
+        if name not in c.get("clusters", {}):
+            fail("Unknown cluster.")
+        nodes = [n for n in c["nodes"] if n.get("cluster") == name]
+    else:
+        nodes = [n for n in c["nodes"] if n["ip"] == ip(target)]
+    if not nodes:
+        fail("No shutdown targets.")
+    return dict(zip((n["ip"] for n in nodes), parallel(nodes, shutdown_connection_check)))
+
+
 def deliver(n, authorization=None):
-    # First recheck capability over pinned SSH, even after successful enrollment.
-    # The last step is deliberately outside every retry loop.
-    try:
-        if (
-            n.get("receiver") != "live"
-            or not n.get("hostkey")
-            or ssh(n, "capabilities-v1") != (0, CAPABILITY)
-        ):
-            return "NOT SENT — capability or SSH unavailable"
-    except Exception:
-        return "NOT SENT — preflight failed"
+    # Native poweroff has one authenticated, pinned SSH attempt. Cached
+    # readiness and a separate network probe cannot suppress native delivery.
+    # The restricted receiver, current enrollment and authorization still apply.
+    if not n.get("hostkey"):
+        return "NOT SENT — host key missing"
     try:
         result = guarded_power(n, authorization)
         if result is None:
@@ -1387,15 +1410,9 @@ def manual_cluster(c, name, native=False):
     nodes = [n for n in c["nodes"] if n.get("cluster") == name]
     if not nodes:
         fail("No cluster members.")
-    # Entire group is explicitly preflighted; no arbitrary client-supplied IPs.
-    if native:
-        # Explicit emergency selection: deliver() checks each enrolled pinned
-        # receiver independently; one offline node does not suppress others.
-        return live_dispatch(dict(c, nodes=nodes, authorization=None))
-    if any(n.get("receiver") != "live" for n in nodes) or parallel(nodes, verify_node) != ["live"] * len(nodes):
-        return [(n["ip"], "NOT SENT — cluster receiver preflight failed") for n in nodes]
     manual = dict(c, nodes=nodes, authorization=None)
-    if cluster_mode(c, name) == "coordinated":
+    if not native and cluster_mode(c, name) == "coordinated":
+        # Coordinated mode retains its live topology/quorum and guest barrier.
         return coordinated_dispatch(manual, name, nodes)
     return live_dispatch(manual)
 
@@ -2139,10 +2156,10 @@ def selftest():
 
         def test_no_retry_no_ack(self):
             with patch("__main__.guarded_power", side_effect=lambda n, a: ssh(n, POWER)), patch(
-                "__main__.ssh", side_effect=[(0, CAPABILITY), (255, "")]
+                "__main__.ssh", side_effect=[(255, "")]
             ) as send:
                 self.assertIn("UNCONFIRMED", deliver(dict(receiver="live", hostkey="key")))
-                self.assertEqual(send.call_count, 2)
+                self.assertEqual(send.call_count, 1)
 
         def test_admin_identity(self):
             from types import SimpleNamespace
@@ -2214,7 +2231,7 @@ def selftest():
 
         def test_wrong_ack(self):
             with patch("__main__.guarded_power", side_effect=lambda n, a: ssh(n, POWER)), patch(
-                "__main__.ssh", side_effect=[(0, CAPABILITY), (0, "PVEUPS_ACK_QUEUED")]
+                "__main__.ssh", side_effect=[(0, "PVEUPS_ACK_QUEUED")]
             ):
                 self.assertIn("UNCONFIRMED", deliver(dict(receiver="live", hostkey="key")))
 
@@ -2424,6 +2441,9 @@ def main():
         d = json.loads((CFG / "config.json").read_text())
         members = [n for n in d["nodes"] if n.get("cluster") == args[0]]
         say(json.dumps(operation_dispatch(lambda: manual_cluster(d, args[0], native=cmd == "manual-cluster-native-internal"), members)))
+    elif cmd == "shutdown-check":
+        d = json.loads((CFG / "config.json").read_text())
+        say(json.dumps(shutdown_check(d, args[0])))
     elif cmd == "verify-cluster-receivers":
         d = json.loads((CFG / "config.json").read_text())
         name = args[0]
