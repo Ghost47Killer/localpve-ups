@@ -1,6 +1,11 @@
 # Changelog
 
-## 1.0.1 — development candidate, physical acceptance pending
+## 1.0.1 — consolidated development candidate, physical acceptance pending
+
+- Integrate coordinated clusters, independent shutdown scopes, guest-first barrier, deadline/runtime reserve, native emergency mode, external controller support and per-target operation leases.
+- Add named per-node UPS attachment controls with explicit All or Selected scope, reject empty selected assignments and prevent removal of an attached UPS. Saving shutdown-related inventory or policies resets protection to off, reloads the configuration and requires explicit reauthorization. Management-only allowlist changes do not change shutdown settings.
+
+- Operator controls candidate: numbered cluster creation (1–9999, existing named groups preserved), direct manual node and group shutdown actions, two-step manual shutdown confirmation without password re-entry, and per-entry management IPv4/CIDR allowlist editing without password re-entry (removing allowed access requires two confirmations; authenticated session and CSRF required; SSH changes still require password). Existing broker, quorum, firewall and revision checks remain. Automatic protection defaults off; enabling requires confirmation and readiness checks but no password or typed phrase. Explicit disabling requires current administrator password; stopping monitoring while armed requires disabling protection first. Existing safety disarming on inventory/policy changes is retained. Independent audit and physical acceptance required.
 
 - Support migration from both v1.0.0 and historical v0.5.4, and same-version synchronization. Upgrade the older launcher once before using v1.0.1. Keep production channel unchanged.
 

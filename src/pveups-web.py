@@ -407,7 +407,9 @@ def active(unit):
 
 
 def fresh_save_network(action, d, f):
-    if not check_password(f.get("current", ""), auth_record()):
+    # Allowlist edits use the authenticated admin session and CSRF checks.
+    # SSH access changes retain explicit password reauthorization.
+    if action == "save_ssh" and not check_password(f.get("current", ""), auth_record()):
         fail("Current password is incorrect.")
     if not active("pveups-firewall.service"):
         fail("Managed firewall must be active.")
@@ -426,6 +428,15 @@ def fresh_save_network(action, d, f):
             fail(
                 "Keep the current browser address in the allowlist. Add the new network before switching clients."
             )
+        previous = [ipaddress.IPv4Network(net) for net in old["clients"].split(",")]
+        proposed = [ipaddress.IPv4Network(net) for net in new["clients"].split(",")]
+        # Normalized networks are collapsed: a previously allowed range is
+        # retained only if it is wholly covered by the proposed allowlist.
+        if any(not any(net.subnet_of(allowed) for allowed in proposed) for net in previous):
+            if f.get("previous_clients") != old["clients"]:
+                fail("The allowlist changed. Refresh before removing access.")
+            if f.get("remove_review") != "yes" or f.get("remove_confirm") != "yes":
+                fail("Complete both confirmations before removing allowed access.")
     elif action == "save_ssh":
         if f.get("enabled") not in ("yes", "no"):
             fail("Choose a valid SSH setting.")
@@ -462,13 +473,11 @@ def firewall_ok():
     return True
 
 
-def authorize(d, f, phrase):
-    if f.get("confirm") != "yes" or not phrase or f.get("phrase") != phrase:
-        fail("Confirm the requested operation and enter the exact text.")
+def authorize_protection_enable(d, f):
+    if f.get("confirm") != "yes":
+        fail("Confirm automatic shutdown authorization.")
     if not d.get("revision") or f.get("revision") != d["revision"]:
         fail("Configuration changed or request already consumed. Refresh and review.")
-    if not check_password(f.get("current", ""), auth_record()):
-        fail("Current administrator password required.")
     if not firewall_ok():
         fail("Restore the managed firewall first.")
 
@@ -524,6 +533,10 @@ def manual_cluster_shutdown(d, f, name, native=False):
 
 
 def manual_shutdown(d, f):
+    # Authenticated administrator session and CSRF are checked by the web handler.
+    # Both explicit confirmations are required for every manual target.
+    if f.get("review") != "yes" or f.get("confirm") != "yes":
+        fail("Complete both shutdown confirmations.")
     raw = f.get("ip", "")
     if raw.startswith("cluster-native:"):
         return manual_cluster_shutdown(d, f, raw[15:], native=True)
@@ -746,11 +759,9 @@ def testing_action(c, d, f):
     return testing_save(reports)
 
 
-def confirmation(s, phrase, message):
+def protection_confirmation(s, message):
     return (
         hidden("revision", s.get("revision", ""))
-        + field("phrase", "Type " + phrase + " to confirm")
-        + field("current", "Current administrator password", "", "password")
         + check("confirm", message).replace('type="checkbox"', 'type="checkbox" required')
     )
 
@@ -854,8 +865,10 @@ def testing_panel(csrf, s):
             '<dialog id="shutdown-dialog" aria-labelledby="shutdown-title"><h2 id="shutdown-title">Confirm actual shutdown?</h2>'
             '<p>Power off <strong id="shutdown-target-name"></strong> and its guests now?</p>'
             '<p class="critical">This is a real shutdown, not a simulation. Normal cluster requests follow the configured mode and deadline. Native emergency requests bypass the guest-first barrier; guests may be forcibly stopped and quorum may be lost.</p>'
-            + form(csrf, "manual_shutdown", hidden("ip", "") + hidden("revision", s.get("revision", "")) + hidden("confirm", "")
-                   + '<button type="button" class="secondary" id="shutdown-cancel" autofocus>Cancel</button>',
+            + form(csrf, "manual_shutdown", hidden("ip", "") + hidden("revision", s.get("revision", "")) + hidden("review", "") + hidden("confirm", "")
+                   + '<p id="shutdown-step" role="status">Step 1 of 2 — Review the target.</p>'
+                   + '<button type="button" class="secondary" id="shutdown-cancel" autofocus>Cancel</button>'
+                   + '<button type="button" class="danger" id="shutdown-next">Continue</button>',
                    "Confirm shutdown", "danger") + "</dialog>"
         )
     else:
@@ -900,7 +913,7 @@ def perform(action, f):
         except (OSError, sp.SubprocessError):
             fail("Delivery unconfirmed. Check the physical console and history before another request.")
     if action == "enable_protection":
-        authorize(d, f, "ENABLE")
+        authorize_protection_enable(d, f)
         validate_draft(d)
         issues = missing(dict(sanitized(d), firewall=True))
         if issues:
@@ -920,6 +933,10 @@ def perform(action, f):
             fail("Monitor startup failed. Check the service journal.")
         return "Automatic graceful shutdown enabled."
     if action == "disable_protection":
+        if not d.get("revision") or f.get("revision") != d["revision"]:
+            fail("Configuration changed. Refresh before disabling protection.")
+        if not check_password(f.get("current", ""), auth_record()):
+            fail("Current administrator password required to disable protection.")
         save_config(d)
         return "Automatic protection disabled. Monitoring preference preserved."
     if action == "testing_run":
@@ -946,6 +963,10 @@ def perform(action, f):
             return testing_save([dict(scenario="UPS connections", status="FAILED", events=[str(exc)])])
         return testing_save([dict(scenario="UPS connections", status="PASS", events=[result])])
     if action in ("start_ups", "stop"):
+        if d.get("protection"):
+            if action == "start_ups" and d.get("monitor_enabled"):
+                return "Monitoring already enabled. Automatic protection retained."
+            fail("Disable automatic protection with the administrator password before changing monitoring.")
         d["monitor_enabled"] = action == "start_ups"
         save_config(d)
         return (
@@ -965,9 +986,12 @@ def perform(action, f):
         find(d["ups"], a)
         if f.get("confirm") != "yes":
             fail("Confirm removal.")
+        attached = [n["name"] for n in d["nodes"] if a in n.get("ups_ips", [])]
+        if attached:
+            fail("Reassign this UPS before removing it. Attached nodes: " + ", ".join(attached)[:230])
         d["ups"] = [u for u in d["ups"] if u["ip"] != a]
         save_config(d)
-        return "UPS removed."
+        return "UPS removed. Automatic protection is off. Review and enable it again."
     if action == "verify_cluster":
         name = f.get("name", "")
         if name not in d.get("clusters", {}) or c.cluster_mode(d, name) != "coordinated":
@@ -975,7 +999,15 @@ def perform(action, f):
         return monitor_command("verify-cluster", name, timeout=45)
     if action == "save_cluster":
         name = f.get("name", "").strip()
-        d.setdefault("clusters", {})[name] = dict(mode=f.get("mode", ""),
+        groups = d.setdefault("clusters", {})
+        if f.get("create") == "yes":
+            if not re.fullmatch(r"[1-9][0-9]{0,3}", name):
+                fail("Enter a cluster number from 1 to 9999, without leading zeros.")
+            if name in groups:
+                fail("That cluster number already exists. Edit the existing group.")
+        elif name not in groups:
+            fail("Create a numbered cluster first.")
+        groups[name] = dict(mode=f.get("mode", ""),
             deadline=c.number(f.get("deadline", 180), 30, 240), reserve=c.number(f.get("reserve", 60), 30, 300),
             fallback=f.get("fallback", "hold"), outside=f.get("outside") == "yes")
         save_config(d)
@@ -1002,7 +1034,18 @@ def perform(action, f):
         n["cluster"] = f.get("cluster", old.get("cluster", ""))
         n["late_guests"] = f.get("late_guests") == "yes" if "policy_mode" in f else old.get("late_guests", False)
         n["policy_mode"] = f.get("policy_mode", old.get("policy_mode", "global"))
-        n["ups_ips"] = [addr(a.strip()) for a in f["ups_ips"].split(",") if a.strip()] if "ups_ips" in f else old.get("ups_ips", [])
+        if "ups_assignment" in f:
+            scope = f["ups_assignment"]
+            available = {u["ip"] for u in d["ups"]}
+            selected = [addr(k.removeprefix("assigned_ups_")) for k, v in f.items()
+                        if k.startswith("assigned_ups_") and v == "yes"]
+            if scope not in ("all", "selected") or not set(selected) <= available:
+                fail("Invalid UPS assignment. Refresh the node configuration.")
+            if scope == "selected" and not selected:
+                fail("Select at least one UPS, or explicitly choose All UPS devices.")
+            n["ups_ips"] = sorted(selected) if scope == "selected" else []
+        else:
+            n["ups_ips"] = [addr(a.strip()) for a in f["ups_ips"].split(",") if a.strip()] if "ups_ips" in f else old.get("ups_ips", [])
         if n["policy_mode"] == "custom":
             n["charge"] = c.number(f.get("charge", old.get("charge", d["charge"])), 1, 100)
             n["runtime"] = c.number(f.get("runtime", old.get("runtime", d["runtime"])), 1, 120)
@@ -1022,7 +1065,7 @@ def perform(action, f):
                 return {"script": enroll(n), "ip": a}
             except (RuntimeError, ValueError, OSError, sp.SubprocessError):
                 return {"enrollment_error": True, "ip": a}
-        return "Node saved. Existing enrollment retained."
+        return "Node saved. Existing enrollment retained. Automatic protection is off; review and enable it again."
     if action == "enroll":
         n = find(d["nodes"], addr(f["ip"]))
         payload = enroll(n)
@@ -1668,6 +1711,15 @@ main{padding:12px}
 
 .script-legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11px}
 #nodes td:last-child .actions{justify-content:flex-end}
+.ups-assignment{border:1px solid var(--line);border-radius:6px;padding:10px;margin:10px 0;min-width:0}
+.ups-assignment legend{font-weight:600;padding:0 5px}
+.ups-assignment label{overflow-wrap:anywhere}
+.cluster-card{margin:10px 0;padding:12px;border:1px solid var(--line);border-radius:8px}
+.allowlist-row{display:flex;align-items:end;gap:8px;margin:5px 0}
+.allowlist-row label{flex:1;min-width:0;margin:0}
+.allowlist-row button{flex-shrink:0;margin-bottom:4px}
+#shutdown-dialog [hidden],#allowlist-editor[hidden],label[data-allowlist-raw][hidden]{display:none!important}
+#shutdown-dialog .danger{margin-top:8px}
 #dashboard-nodes{margin:12px 0}
 #dashboard-nodes .node-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:6px}
 #dashboard-nodes .node-mini{display:flex;align-items:center;justify-content:space-between;gap:8px;border:1px solid var(--line);border-radius:6px;padding:8px 10px;min-width:0}
@@ -2011,24 +2063,47 @@ def ups_form(csrf, u=None, version="3"):
     return out.replace("</form>", '<pre class="local-probe-result" hidden></pre></form>', 1)
 
 
+def ups_assignment_fields(n, s):
+    selected = set(n.get("ups_ips", []))
+    out = '<fieldset class="ups-assignment"><legend>Attached UPS devices</legend>'
+    out += select("ups_assignment", "UPS trigger scope",
+                  [("all", "All UPS devices (ANY)"), ("selected", "Selected UPS devices only")],
+                  "selected" if selected else "all")
+    out += '<p class="muted">Select the UPS units supplying this node. In Selected mode, any attached UPS can trigger its policy. All mode includes future UPS devices.</p>'
+    for u in s.get("ups", []):
+        out += check("assigned_ups_" + u["ip"], u["name"] + " · " + u["ip"], u["ip"] in selected)
+    if not s.get("ups"):
+        out += '<p class="muted">No UPS devices configured. Add a UPS first.</p>'
+    return out + '<p class="muted">A coordinated cluster shuts down as a group when an enabled member reaches its assigned UPS threshold.</p></fieldset>'
+
+
+def ups_assignment_label(n, s):
+    selected = n.get("ups_ips", [])
+    if not selected:
+        return "All UPS devices (ANY)"
+    names = {u["ip"]: u["name"] for u in s.get("ups", [])}
+    return ", ".join(names.get(ip, ip) + " (" + ip + ")" for ip in selected)
+
+
 def node_form(csrf, n=None, s=None):
     n = n or {}
     s = s or {}
-    groups = [("", "Standalone")] + [(k, k) for k in sorted(s.get("clusters", {}))]
+    groups = [("", "Standalone (no cluster)")] + [(k, "Cluster " + k) for k in cluster_order(s)]
+
     p = s.get("policy", POLICY)
-    choices = ", ".join(u["name"] + " (" + u["ip"] + ")" for u in s.get("ups", []))
     return form(
         csrf,
         "save_node",
         '<div class="grid">'
         + field("name", "Node name", n.get("name", ""))
         + field("ip", "Proxmox IPv4", n.get("ip", ""))
-        + select("cluster", "Cluster membership", groups, n.get("cluster", ""))
+        + select("cluster", "Cluster number / group", groups, n.get("cluster", ""))
+        + '<p class="muted">Create a cluster below the Proxmox inventory, then assign the same number to each member.</p>'
         + select("policy_mode", "Automatic policy", [("global", "Global thresholds"), ("custom", "Node thresholds"), ("disabled", "Monitor only")], n.get("policy_mode", "global"))
-        + field("ups_ips", "Assigned UPS IPs (comma separated; blank = ANY UPS)", ", ".join(n.get("ups_ips", [])), required=False)
         + field("charge", "Node battery threshold (%)", n.get("charge", p["charge"]), "number")
         + field("runtime", "Node runtime threshold (minutes)", n.get("runtime", p["runtime"]), "number")
-        + "</div><p class=\"muted\">Configured UPS units: " + esc(choices or "None") + ". Custom thresholds apply only in Node thresholds mode; poll, confirmation and loss timeout are global.</p>"
+        + "</div>" + ups_assignment_fields(n, s)
+        + '<p class="muted">Custom thresholds apply only in Node thresholds mode; poll, confirmation and loss timeout are global. Saving node settings resets automatic protection to off.</p>'
         + check("late_guests", "Guest shutdown last (storage/dependency host)", n.get("late_guests", False))
         + check("local", "This physical host runs the active UPS Control VM", n.get("local", False)),
         "Save node" if n else "Save & generate script",
@@ -2170,10 +2245,20 @@ def ui_enrollment_panel(csrf, n, result):
     )
 
 
+def cluster_order(s):
+    return sorted(s.get("clusters", {}), key=lambda n: (0, int(n), n) if n.isascii() and n.isdigit() else (1, 0, n))
+
+
+def shutdown_button(target, label, enabled=True):
+    return ('<button type="button" class="danger" data-shutdown-target="' + esc(target)
+            + '"' + ("" if enabled else " disabled") + ">" + esc(label) + "</button>")
+
+
 def cluster_form(csrf, name="", spec=None):
     if not isinstance(spec, dict):
         spec = dict(mode="independent" if spec == "independent" else "coordinated", deadline=180, reserve=60, fallback="hold", outside=False)
-    fields = (hidden("name", name) if name else field("name", "Cluster name (letters, digits, hyphen or underscore)"))
+    fields = (hidden("name", name) if name else hidden("create", "yes")
+              + field("name", "Cluster number (1–9999)", placeholder="1"))
     fields += select("mode", "Shutdown policy", [("coordinated", "Coordinated (guests first, then hosts)"), ("independent", "Independent nodes; native manual cluster shutdown")], spec["mode"])
     fields += field("deadline", "Guest verification deadline (seconds; 30–240)", spec.get("deadline", 180), "number")
     fields += field("reserve", "UPS remaining runtime reserve (seconds; 30–300)", spec.get("reserve", 60), "number")
@@ -2185,14 +2270,19 @@ def cluster_form(csrf, name="", spec=None):
 
 def cluster_panel(csrf, s):
     out = '<section id="cluster-management"><h2>Proxmox clusters</h2><p>Groups are configured locally in UPS Control. No Corosync, quorum or HA settings are changed.</p>'
-    for name, mode in sorted(s.get("clusters", {}).items()):
-        members = [n["name"] for n in s["nodes"] if n.get("cluster") == name]
-        out += "<h3>" + esc(name) + "</h3><p>" + esc(", ".join(members) or "No members") + "</p>" + cluster_form(csrf, name, mode)
+    for name in cluster_order(s):
+        mode = s["clusters"][name]
+        members = [n["name"] + " · " + n["ip"] for n in s["nodes"] if n.get("cluster") == name]
+        out += '<section class="cluster-card"><div class="panelhead"><h3>Cluster ' + esc(name) + '</h3><span>' + str(len(members)) + ' nodes</span></div><p>' + esc(", ".join(members) or "No members") + "</p>"
+        if members:
+            out += '<div class="actions">' + shutdown_button("cluster:" + name, "Shut down cluster", s.get("firewall", False)) + '</div>'
+        out += '<details><summary>Cluster settings</summary>' + cluster_form(csrf, name, mode) + "</details>"
         if members and isinstance(mode, dict) and mode.get("mode") == "coordinated":
             out += form(csrf, "verify_cluster", hidden("name", name), "Verify cluster (read-only)", "secondary", True)
         if not members:
             out += form(csrf, "remove_cluster", hidden("name", name) + check("confirm", "Confirm removal"), "Remove empty cluster", "danger")
-    return out + "<h3>Add cluster</h3>" + cluster_form(csrf) + "</section>"
+        out += "</section>"
+    return out + "<h3>Add numbered cluster</h3>" + cluster_form(csrf) + "</section>"
 
 
 def dashboard_nodes(s):
@@ -2293,10 +2383,10 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             or (
                 "Automatic graceful shutdown active."
                 if enabled
-                else "Ready. Enable automatic protection in Shutdown policy."
+                else "Automatic protection is OFF. Monitoring continues; review the saved configuration and enable protection in Shutdown policy."
             )
         )
-        + '</p><a href="#protection">Configure protection</a>'
+        + '</p><a href="#policy">Configure protection</a>'
     )
     if s["nodes"]:
         out += (
@@ -2439,7 +2529,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         out += (
             "<tr><td>"
             + esc(n["name"])
-            + "<br><small>" + esc(n.get("cluster") or "Standalone") + " · " + esc(n.get("policy_mode", "global")) + "</small><br><small>" + esc(", ".join(n.get("ups_ips", [])) or "ANY UPS") + " · " + esc(str(n.get("charge", s["policy"]["charge"]))) + "% / " + esc(str(n.get("runtime", s["policy"]["runtime"]))) + " min</small></td><td>"
+            + "<br><small>" + esc(n.get("cluster") or "Standalone") + " · " + esc(n.get("policy_mode", "global")) + "</small><br><small>" + esc(ups_assignment_label(n, s)) + " · " + esc(str(n.get("charge", s["policy"]["charge"]))) + "% / " + esc(str(n.get("runtime", s["policy"]["runtime"]))) + " min</small></td><td>"
             + esc(a)
             + "</td><td>"
             + ("VM host · last" if n["local"] else "Parallel")
@@ -2454,6 +2544,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             + '</td><td><div class="actions">'
             + generate
             + manage
+            + shutdown_button(a, "Shut down", s.get("firewall", False))
             + "</div></td></tr>"
         )
         pin_form = form(
@@ -2506,19 +2597,23 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + "<section><h2>Shutdown order</h2><p>All nodes receive requests concurrently unless an optional VM host is marked last. If this controller stops early, remaining delivery cannot be guaranteed.</p></section></div>"
     )
     out += (
-        '<div data-subpage="policy" id="policy"><section><h2>Shutdown policy</h2><p>ANY UPS on battery can trigger nodes using global defaults. Individual assignments and thresholds are configured in Nodes. Charge or runtime at or below threshold requires consecutive samples. Low or depleted battery alarms act immediately on battery. A nonzero loss timeout applies after two battery samples.</p><p>Saving inventory or policy changes disables protection.</p>'
+        '<div data-subpage="policy" id="policy"><section><h2>Shutdown policy</h2><p>ANY UPS on battery can trigger nodes using global defaults. Individual assignments and thresholds are configured in Nodes. Charge or runtime at or below threshold requires consecutive samples. Low or depleted battery alarms act immediately on battery. A nonzero loss timeout applies after two battery samples.</p><p>Saving inventory, UPS assignments or shutdown policy resets automatic protection to off. Monitoring reloads the saved configuration. Review and enable protection again.</p>'
         + ui_policy(csrf, s)
         + "</section><section><h2>Automatic shutdown</h2>"
     )
     if s.get("protection"):
-        out += form(csrf, "disable_protection", "", "Disable protection", "secondary")
+        out += '<p class="good">Automatic shutdown authorized.</p><p class="warn">Disabling protection leaves servers without automatic UPS shutdown.</p>'
+        out += form(csrf, "disable_protection",
+                    hidden("revision", s.get("revision", ""))
+                    + field("current", "Current administrator password", "", "password"),
+                    "Disable protection", "danger")
     elif issues:
         out += '<p class="warn">' + esc(" ".join(issues)) + "</p>"
     else:
         out += form(
             csrf,
             "enable_protection",
-            confirmation(s, "ENABLE", "I authorize real graceful shutdown according to the configured node and cluster policies."),
+            protection_confirmation(s, "I authorize real graceful shutdown according to the configured node and cluster policies."),
             "Enable protection",
             "danger",
         )
@@ -2548,7 +2643,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + " · "
         + esc(st["bind"])
         + '</strong></div><div class="settingsrow"><span>HTTPS port</span><strong>8443</strong></div><div class="settingsrow"><span>Authorized browser networks</span><strong>'
-        + esc(st["clients"])
+        + "<br>".join(esc(net) for net in st["clients"].split(","))
         + '</strong></div><div class="settingsrow"><span>SSH access · TCP 22</span><strong class="'
         + ("good" if enabled else "muted")
         + '">'
@@ -2566,8 +2661,10 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             csrf,
             "save_management",
             select("management", "Current management interface", choices, selected)
-            + field("clients", "Authorized browser networks", st["clients"])
-            + field("current", "Current administrator password", "", "password")
+            + field("clients", "Authorized management IPv4 addresses / networks", st["clients"])
+            + hidden("previous_clients", st["clients"])
+            + hidden("remove_review", "") + hidden("remove_confirm", "")
+            + '<div id="allowlist-editor" hidden><p class="muted">Add an individual IPv4 address or a CIDR network. Existing access is retained until you apply changes.</p><div id="allowlist-rows"></div><button type="button" class="secondary" id="allowlist-add">+ Add IP / network</button><p id="allowlist-message" role="status"></p></div>'
             + check("confirm", "Apply with console access"),
             "Apply network settings",
         ),
@@ -2925,20 +3022,79 @@ document.addEventListener('click',e=>{
 });
 const shutdownDialog=document.getElementById('shutdown-dialog');
 if(shutdownDialog){
- const opener=document.getElementById('shutdown-open'), target=document.querySelector('[name=shutdown_target]'), cancel=document.getElementById('shutdown-cancel'), form=shutdownDialog.querySelector('form'), submit=form.querySelector('button[type=submit]');
- let sending=false;
- opener.addEventListener('click',()=>{
-  if(shutdownDialog.open||!target.value)return;
-  sending=false;submit.disabled=false;form.elements.ip.value=target.value;form.elements.confirm.value='';
-  document.getElementById('shutdown-target-name').textContent=target.options[target.selectedIndex].text;
+ const opener=document.getElementById('shutdown-open'), target=document.querySelector('[name=shutdown_target]'), cancel=document.getElementById('shutdown-cancel'), form=shutdownDialog.querySelector('form'), submit=form.querySelector('button[type=submit]'), next=document.getElementById('shutdown-next'), step=document.getElementById('shutdown-step');
+ let sending=false,trigger=null;
+ function reset(){
+  sending=false;form.reset();form.elements.review.value='';form.elements.confirm.value='';
+  submit.hidden=true;submit.disabled=true;next.hidden=false;
+  step.textContent='Step 1 of 2 — Review the target.';
+ }
+ function open(value,button){
+  if(shutdownDialog.open||!value||opener.disabled)return;
+  const option=Array.from(target.options).find(o=>o.value===value);
+  if(!option)return;
+  reset();trigger=button;form.elements.ip.value=value;
+  document.getElementById('shutdown-target-name').textContent=option.text;
+  // Keep the dialog outside hidden navigation pages for direct node/group actions.
+  if(shutdownDialog.parentElement!==document.body)document.body.appendChild(shutdownDialog);
   shutdownDialog.showModal();cancel.focus();
+ }
+ reset();
+ opener.addEventListener('click',()=>open(target.value,opener));
+ document.addEventListener('click',e=>{
+  const button=e.target.closest('[data-shutdown-target]');
+  if(button&&!button.disabled)open(button.dataset.shutdownTarget,button);
+ });
+ next.addEventListener('click',()=>{
+  form.elements.review.value='yes';next.hidden=true;
+  submit.hidden=false;submit.disabled=false;
+  step.textContent='Step 2 of 2 — Final confirmation: send actual shutdown requests now?';
+  cancel.focus();
  });
  cancel.addEventListener('click',()=>shutdownDialog.close());
- shutdownDialog.addEventListener('close',()=>{if(!sending){form.reset();opener.focus();}});
+ shutdownDialog.addEventListener('close',()=>{if(!sending){reset();if(trigger?.isConnected)trigger.focus();}trigger=null;});
  form.addEventListener('submit',e=>{
-  if(!shutdownDialog.open||sending||e.submitter!==submit){e.preventDefault();return;}
+  if(!shutdownDialog.open||sending||e.submitter!==submit||form.elements.review.value!=='yes'){e.preventDefault();return;}
   sending=true;form.elements.confirm.value='yes';submit.disabled=true;
  });
+}
+const allowEditor=document.getElementById('allowlist-editor');
+if(allowEditor){
+ const form=allowEditor.closest('form'), raw=form.elements.clients, rows=document.getElementById('allowlist-rows'), add=document.getElementById('allowlist-add'), message=document.getElementById('allowlist-message');
+ function values(){return Array.from(rows.querySelectorAll('input')).map(i=>i.value.trim());}
+ function sync(){
+  const all=values();raw.value=all.join(',');add.disabled=all.length>=16;
+  for(const button of rows.querySelectorAll('button'))button.disabled=all.length<=1;
+  message.textContent=all.length+' of 16 entries. Current browser access must remain allowed.';
+ }
+ function row(value,focus=false){
+  const line=document.createElement('div');line.className='allowlist-row';
+  const label=document.createElement('label');label.textContent='IPv4 address / CIDR';
+  const input=document.createElement('input');input.type='text';input.required=true;input.value=value;input.placeholder='192.0.2.10 or 192.0.2.0/24';input.autocomplete='off';input.addEventListener('input',sync);
+  const remove=document.createElement('button');remove.type='button';remove.className='danger';remove.textContent='Remove';remove.setAttribute('aria-label','Remove IP or network');
+  remove.addEventListener('click',()=>{if(rows.children.length>1){line.remove();sync();}});
+  label.appendChild(input);line.append(label,remove);rows.appendChild(line);sync();if(focus)input.focus();
+ }
+ const initial=raw.value.split(',').map(x=>x.trim()).filter(Boolean);
+ raw.type='hidden';raw.closest('label').dataset.allowlistRaw='';raw.closest('label').hidden=true;raw.required=false;
+ for(const value of initial)row(value);
+ if(!initial.length)row('');
+ add.addEventListener('click',()=>{if(rows.children.length<16)row('',true);});
+ form.addEventListener('submit',event=>{
+  sync();form.elements.remove_review.value='';form.elements.remove_confirm.value='';
+  const removed=initial.filter(net=>!values().includes(net));
+  if(removed.length){
+   // Conservative review of edited or removed rows; the broker independently checks actual address coverage.
+   if(!window.confirm('Review removed or changed allowlist entries:\n'+removed.join('\n')+'\nContinue?')){
+    event.preventDefault();return;
+   }
+   form.elements.remove_review.value='yes';
+   if(!window.confirm('Final confirmation: apply changes that may revoke management access?')){
+    form.elements.remove_review.value='';event.preventDefault();return;
+   }
+   form.elements.remove_confirm.value='yes';
+  }
+ });allowEditor.hidden=false;
 }
 const removeDialog=document.getElementById('remove-node-dialog');
 if(removeDialog){
@@ -3313,8 +3469,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if action in (
             "manual_shutdown",
             "enable_protection",
+            "disable_protection",
             "password",
-            "save_management",
             "save_ssh",
         ) and not self.server.sessions.attempt(self.client_address[0]):
             return self.send("Authorization rate limited. Wait one minute.", 429)

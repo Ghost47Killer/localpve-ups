@@ -15,6 +15,8 @@ The launcher validates ordered version history, a 40-character commit, successfu
 
 ## One-time v1.0.0 launcher bootstrap
 
+The pinned launcher below is a historical verified bootstrap, not a pin to the newest application. It retrieves the current passing main candidate when invoked with `--development`.
+
 Use a maintenance window, take a private VM snapshot, disable automatic protection, and keep independent console access. From a trusted Windows workstation with authorized SSH access and OpenSSH client installed, paste the following into PowerShell. Verify the VM's SSH host key independently before accepting it. The launcher is pinned to the passing application commit, not mutable main. Its SHA-256 is checked before transfer and again on the VM. The managed firewall is not relaxed for this transfer.
 
 ```powershell
@@ -76,6 +78,8 @@ If the current main workflow is pending or failed, the new launcher refuses to d
 After the first successful update, run the normal updater as the same administrator. Same-version changes, including subsequent launcher revisions, synchronize automatically from passing main. A future version beyond v1.0.1 is not supported by this launcher until an appropriate migration-aware launcher is published. The approved production channel stays unchanged.
 
 ## Direct deployment from v0.5.4 or an earlier v1.0.0 build
+
+The following pinned archive is the older verified baseline. After successful migration, use `bash ~/pveups-update.sh --development` to synchronize current main before enrolling live hosts. The exact-main CI gate remains mandatory.
 
 This is the controlled deployment path before channel promotion. Use a maintenance window, a tested private VM snapshot, a trusted VM console and independent access to each host. Keep UPS monitoring available elsewhere during service interruption. Disable automatic protection and finish any pending controller removal. Do not enroll live hosts from a legacy controller.
 

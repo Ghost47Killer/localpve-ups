@@ -1,30 +1,59 @@
-# UPS Control / PVEUPS v1.0.1 development handoff
+# UPS Control / PVEUPS v1.0.1 — consolidated handoff
 
-The repository main branch is the source of truth. v1.0.1 is a development candidate, not a production-approved release. The approved channel remains v0.5.4. The pinned v1.0.1 application commit is `08ad921034bf309aa6aff015b6ae9cc4be809cce`; [regression run 49193697616](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49193697616) passed. Installation and migration docs refer to that immutable payload. Documentation-only descendants must also pass their own exact-main workflow before the development updater accepts them.
+## Status and source of truth
 
-## Current work
-- Website branding UPS Control, local favicon, compact Dashboard Proxmox inventory with management buttons and enrollment status (not live power status).
-- Random initial and recovery passwords; reset command in installation guide. Existing credentials preserved.
-- Enrollment confirmation defaults Yes; separate copyable host Ed25519 key and SHA256 fingerprint. Node removal uses a confirmation popup, keeps offline removal and standalone host cleanup.
-- UPS table Details requests the latest monitor snapshot; Refresh requests the same read-only telemetry. Remove uses a red trash icon, actions align right; diagnostics remain in Testing. No forced extra SNMP poll.
-- Events loads on navigation and category change; UPS monitoring, shutdown/protection (filtered monitor journal), web/management, firewall and all application logs. Existing search/level filters retained.
-- Actual shutdown always lists configured nodes, including unverified nodes. Confirm dialog replaces repeated password, typed IP and checkbox. Authenticated session, CSRF, pinned key, firewall, revision consumption, broker lock and live receiver checks remain. Missing pin or failed verification prevents dispatch. Automatic activation still requires password and explicit authorization. No physical tests run by CI.
-- v1.0.1 migration accepts v0.5.4 and v1.0.0/v1.0.1. Existing v1.0.0 launcher must be replaced once by trusted transfer of the new verified launcher. Migration disables automatic protection and clears saved receiver verification; no re-enrollment needed if pin/keys remain valid. Manual testing can verify before dispatch.
-- Historical main behavior: global ANY UPS policy. Operator subsequently requested independent assignments and coordinated clusters; see development branch notes below.
+The main branch is the intended integration source. PR #2 consolidates the operator controls on top of the previously merged cluster implementation (main baseline 91f5a0b). Check the PR merge state and exact-main GitHub Actions result before deployment. The approved production channel is still 0.5.4. Physical acceptance and independent Codex audit are outstanding. Do not promote the channel based on CI alone.
 
-## Next steps
-The pinned regression passed and the one-time verified launcher bootstrap is in docs/LOCAL-APPLIANCE.md. Check the latest exact-main regression before updates; do not bypass it. Verify the actual bootstrap, same-version normal updater and physical acceptance on a disposable VM; no physical shutdown has been executed by CI. Test disposable host actual graceful shutdown once with independent BMC confirmation; test recovery and automatic controlled outage. Do not promote production until physical acceptance. See docs/VALIDATION.md and docs/SECURITY.md.
+## Operator-approved behavior
 
-## Development
-Canonical src/pveups.py, src/pveups-web.py, pveups-install.sh, pveups-update.sh, updates/pveups-upgrade.py. Keep archived installers and migrations. Run tools/checksums.py after changes, verify manifest, self-tests, tools/test-release.py, tools/test-removal.py, tools/test-telemetry-browser.py and full GitHub workflow. Never expose real host addresses, keys, credentials or raw journals in public repository. Do not modify quorum, HA or guest configuration. Use minimal host receiver and no automatic retry of ambiguous shutdown.
+| Operation | Authorization and effect |
+| --- | --- |
+| Fresh install | Protection off; monitoring starts when the first UPS is saved unless disabled |
+| Manual individual/group shutdown | Authenticated admin, CSRF, two explicit confirmations, no password; current revision consumed before dispatch |
+| Add management IP/CIDR | Authenticated admin, CSRF, save with console access; no password |
+| Remove or narrow management access | Two confirmations, previous allowlist match, current browser remains authorized; no password |
+| Enable automatic protection | Explicit checkbox, current revision, firewall and fresh receiver/cluster readiness; no password or typed phrase |
+| Explicitly disable automatic protection | Current admin password and current revision |
+| Stop monitoring while protected | Refused until explicitly disabled |
+| Save UPS/node/assignment/cluster/shutdown policy | Validate, reset protection off, reload configuration; review and enable again |
+| Management-only allowlist/SSH settings | Do not reset shutdown protection; SSH toggle still requires password |
+| Normal reboot | Preserve stored protection authorization, subject to readiness and service health |
 
-## Cluster/node policies — development branch only
-First implementation adds operator-defined cluster inventory, manual whole-group native shutdown, per-node UPS selection and threshold overrides, disabled individual automatic triggers, durable per-node incident state and tests. Coordinated guest-first receiver work and bare-metal controller support are not yet included in this commit. Do not merge or deploy until the complete development candidate passes regression and physical acceptance.
+## Features consolidated
 
-## Coordinated shutdown candidate (branch only)
-New clusters default to coordinated. Any enabled member reaching its assigned UPS thresholds triggers every group member; disabled members do not initiate an incident but participate in cluster shutdown. The controller must be outside the protected cluster, all physical members enrolled, online, quorate and no HA resources. Fixed restricted guest-stop and read-only membership/guest-status commands extend receiver enrollment. Legacy v1 receivers remain valid for native shutdown; coordinated mode requires cleanup/re-enrollment using the new script. No automatic quorum override. Late dependency hosts stop guests after ordinary hosts, then verify all guests stopped before issuing parallel host poweroff. Deadline defaults 180 seconds and a 60-second UPS reserve; hold host poweroff is default, explicitly selected native fallback can forcibly stop remaining guests through native Proxmox behavior. Dedicated Debian 13 physical controller option requires local typed confirmation. CI, live validation, and independent Codex review remain required. Do not merge/promote until reviewed; no real shutdown performed here.
+- Website branding, favicon, compact Proxmox dashboard inventory, action alignment, trash icon, telemetry refresh on Details/Refresh, categorized Events auto-load.
+- Numbered clusters 1–9999; existing named clusters retained. Standalone, independent and coordinated group behavior. Direct individual and cluster shutdown controls under Protection → Nodes and Testing.
+- Named UPS checkbox attachments with explicit All or Selected scope. Selected cannot be empty; nonexistent UPS rejected; attached UPS must be reassigned before deletion. All includes future UPS devices. Global/custom charge/runtime thresholds and monitor-only.
+- Friendly allowlist rows with individual IPv4/CIDR values, normalization, lockout prevention and firewall rollback. Removal/narrowing confirmation enforced at broker; client-side confirmation conservatively detects changed rows.
+- Offline cleanup available even with no nodes; controller removal independent from host; per-node key pairs, trusted Ed25519 SHA256 pin, safe receiver checks and re-enrollment.
+- Canonical fresh installer, immutable older bootstrap, verified same-version development synchronization, migration from 0.5.4 and earlier 1.0.0, preserved configuration and credentials.
 
-## Independent operations and emergency native override
-Automatic dispatch workers now keep UPS polling active during guest verification. Per-target operation leases prevent overlapping manual/automatic delivery and release on completion; durable intent is written before execution. Later fresh telemetry may shorten the deadline; it never extends it. Native emergency whole-cluster selection is explicit and best-effort across individually verified reachable receivers, including when quorum has already been lost. Normal coordinated preflight still holds if cluster membership/quorum/HA/controller placement cannot be verified. No forced poweroff or vote manipulation is issued by the controller. Physical validation and Codex audit are outstanding.
+## Shutdown invariants
 
-Latest hardening: overlapping native and coordinated actions use per-target leases and an exclusive lease for shutdown of the active VM host; monitor-only standalone nodes no longer block automatic arming. Read-only cluster verification is available before enabling. Corrected an unreachable obsolete lock block found by regression #49208937747. Earlier coordinated commit ed225964 passed #49208506824; rerun full suite at the current branch head.
+One active controller. Coordinated mode requires controller outside protected cluster, complete online membership, quorum, extended receiver and no HA resources. Any enabled member reaching its assigned UPS threshold triggers its entire coordinated group, including monitor-only members. Independent/standalone monitor-only nodes do not initiate automatic actions. Guest-first operations use fixed non-forced stopall and read-only guest state; ordinary hosts before late dependencies, then parallel physical poweroff after verified guest termination. Defaults: 180-second deadline, 60-second reserve, Hold on failure. Explicit native fallback may force remaining guests through native Proxmox behavior. Native emergency selection bypasses coordinated preflight and is best-effort on verified reachable receivers; quorum may be lost. No quorum manipulation, HA changes or forced systemctl poweroff.
+
+Durable intent before sending, per-target leases, exclusive active VM-host lease, independent automatic workers, continued polling, no ambiguous automatic retry. Acknowledgment is not hardware power-state evidence. Configuration changes do not recall requests already accepted. Preserve these invariants.
+
+## Codex verification checklist
+
+- Review the complete diff from 91f5a0b through PR #2 and exact-main CI. Run installer self-test, updater self-test, core/web, release, removal, browser and checksum checks. No real SSH/poweroff in tests.
+- Verify numbered cluster create/edit/duplicate rejection and compatibility with existing named groups. Verify selected and all UPS modes, invalid/empty attachment rejection, multiple UPS independent/coordinated trigger behavior, deletion guard.
+- Verify direct shutdown dialogs from Protection and Testing, both confirmation steps and cancellation, stale revisions, session/CSRF denial and no password in manual requests.
+- Verify allowlist additions, normalization, removal/narrowing and both confirmations, cancellation, stale edits, current-client preservation, restricted ranges, firewall rollback and SSH policy.
+- Verify fresh protection off, password-free enable with readiness checks, wrong/missing password disable rejection, monitoring stop guard, config reset and reload, normal reboot persistence. Check every mutation path for unintended disarming/rearming or stale dispatch.
+- Verify browser on narrow/wide layouts, real network application on disposable VM, and physical cluster tests per VALIDATION.md. The raw Add UPS probe result redesign remains a separate pending UI task.
+- Review restricted receiver sudo/SSH policy against actual supported Proxmox versions. Independently confirm all host power states via BMC during authorized maintenance testing.
+
+## Commands for repository verification
+
+```bash
+python3 tools/checksums.py
+sha256sum -c SHA256SUMS
+bash pveups-install.sh --self-test
+bash pveups-update.sh --self-test
+python3 tools/test-release.py
+python3 tools/test-removal.py
+python3 tools/test-telemetry-browser.py
+```
+
+Browser suite needs Playwright and Chromium/Chrome as in the workflow. Do not commit generated private evidence. Never disable the release gate to deploy; follow LOCAL-APPLIANCE.md. No physical shutdown performed by this development work.

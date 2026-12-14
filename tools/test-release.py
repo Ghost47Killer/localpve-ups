@@ -185,19 +185,73 @@ class Release(unittest.TestCase):
 
     def test_manual(self):
         self.d.update(ups=[])
-        f = dict(ip=node["ip"], revision=self.d["revision"], confirm="yes")
-        for change in [dict(revision="stale"), dict(confirm="")]:
+        f = dict(ip=node["ip"], revision=self.d["revision"], review="yes", confirm="yes")
+        for change in [dict(revision="stale"), dict(confirm=""), dict(review="")]:
             with self.assertRaises(ValueError):
                 w.perform("manual_shutdown", dict(f, **change))
+        w.check_password.return_value = False
         w.monitor_command.assert_not_called()
         w.monitor_command.side_effect = TimeoutError()
         self.assertIn("UNCONFIRMED", str(w.perform("manual_shutdown", f)))
         with self.assertRaises(ValueError):
             w.perform("manual_shutdown", f)
         w.monitor_command.assert_called_once_with("manual-internal", node["ip"], timeout=25)
+        w.check_password.assert_not_called()
+
+    def test_manual_numbered_cluster_authorization(self):
+        self.d["clusters"] = {"7": dict(mode="independent")}
+        self.d["nodes"][0]["cluster"] = "7"
+        fields = dict(ip="cluster:7", revision=self.d["revision"], review="yes",
+                      confirm="yes")
+        w.check_password.return_value = False
+        for changes in (dict(review=""), dict(confirm="")):
+            with self.assertRaisesRegex(ValueError, "both shutdown confirmations"):
+                w.perform("manual_shutdown", dict(fields, **changes))
+        w.monitor_command.assert_not_called()
+        w.monitor_command.return_value = '[["192.0.2.30", "ACCEPTED"]]'
+        w.perform("manual_shutdown", fields)
+        w.monitor_command.assert_called_once_with("manual-cluster-internal", "7", timeout=330)
+        w.check_password.assert_not_called()
+        with self.assertRaises(ValueError):
+            w.perform("manual_shutdown", fields)
+
+    def test_numbered_cluster_creation(self):
+        fields = dict(create="yes", name="7", mode="independent")
+        w.perform("save_cluster", fields)
+        self.assertIn("7", self.d["clusters"])
+        for name in ("7", "07", "0", "10000", "abc"):
+            with self.assertRaises(ValueError):
+                w.perform("save_cluster", dict(fields, name=name))
+        w.perform("save_node", dict(node, cluster="7"))
+        self.assertEqual(self.d["nodes"][0]["cluster"], "7")
+
+    def test_node_ups_assignment_and_protection_reset(self):
+        self.d["ups"].append(dict(ups, ip="192.0.2.11"))
+        self.d.update(protection=True, authorization="test")
+        before = copy.deepcopy(self.d)
+        for changes in (dict(ups_assignment="selected"), dict(ups_assignment="invalid"),
+                        {"ups_assignment": "selected", "assigned_ups_192.0.2.99": "yes"}):
+            with self.assertRaises(ValueError):
+                w.perform("save_node", dict(node, **changes))
+            self.assertEqual(self.d, before)
+        w.perform("save_node", dict(node, ups_assignment="selected",
+                                   **{"assigned_ups_192.0.2.10": "yes",
+                                      "assigned_ups_192.0.2.11": "yes"}))
+        self.assertEqual(self.d["nodes"][0]["ups_ips"], ["192.0.2.10", "192.0.2.11"])
+        self.assertFalse(self.d["protection"])
+        self.assertNotIn("authorization", w.write_config.call_args.args[0])
+        self.assertNotEqual(self.d["revision"], before["revision"])
+        self.assertTrue(self.d["monitor_enabled"])
+        with self.assertRaisesRegex(ValueError, "Reassign this UPS"):
+            w.perform("remove_ups", dict(ip="192.0.2.11", confirm="yes"))
+        self.assertEqual(len(self.d["ups"]), 2)
+        w.perform("save_node", dict(node, ups_assignment="all"))
+        self.assertEqual(self.d["nodes"][0]["ups_ips"], [])
 
     def test_protection(self):
-        f = dict(phrase="ENABLE", revision=self.d["revision"], confirm="yes")
+        self.assertFalse(self.d["protection"])
+        f = dict(revision=self.d["revision"], confirm="yes")
+        w.check_password.return_value = False
         with self.assertRaises(ValueError):
             w.perform("enable_protection", {})
         w.monitor_command.return_value = '["legacy"]'
@@ -206,7 +260,20 @@ class Release(unittest.TestCase):
         w.monitor_command.return_value = '["live"]'
         w.perform("enable_protection", f)
         self.assertTrue(self.d["protection"])
-        w.perform("disable_protection", {})
+        w.check_password.assert_not_called()
+        disabled = dict(revision=self.d["revision"])
+        with self.assertRaisesRegex(ValueError, "administrator password"):
+            w.perform("disable_protection", disabled)
+        with self.assertRaisesRegex(ValueError, "administrator password"):
+            w.perform("disable_protection", dict(disabled, current="wrong"))
+        with self.assertRaisesRegex(ValueError, "Disable automatic protection"):
+            w.perform("stop", {})
+        w.perform("start_ups", {})
+        self.assertTrue(self.d["protection"])
+        w.check_password.return_value = True
+        with self.assertRaises(ValueError):
+            w.perform("disable_protection", dict(disabled, revision="stale", current="test"))
+        w.perform("disable_protection", dict(disabled, current="test"))
         self.assertFalse(self.d["protection"])
         self.assertTrue(self.d["monitor_enabled"])
         w.cmd.assert_called_with(["systemctl", "enable", "--now", "pveups.service"])
@@ -498,6 +565,45 @@ class Release(unittest.TestCase):
                 json.loads((self.tmp / "config.json").read_text())["ups"][0]["authpass"], ups["authpass"]
             )
 
+    def test_allowlist_edit_uses_session_without_password(self):
+        state = settings.copy()
+        w.settings.return_value = state
+        self.stub(w, "grp")
+        self.stub(c, "put", side_effect=lambda path, text, *a: state.update(json.loads(text)))
+        w.check_password.return_value = False
+        fields = dict(client="192.0.2.8", confirm="yes",
+                      management="ens18|192.0.2.1",
+                      clients="192.0.2.0/24,198.51.100.5")
+        w.perform("save_management", fields)
+        self.assertEqual(state["clients"], "192.0.2.0/24,198.51.100.5/32")
+        w.check_password.assert_not_called()
+        c.firewall_apply_config.assert_called_once()
+        with self.assertRaisesRegex(ValueError, "Current password"):
+            w.perform("save_ssh", {"enabled": "no"})
+        for changes in (dict(confirm=""), dict(clients="0.0.0.0/0"),
+                        dict(management="ens19|192.0.2.1")):
+            with self.assertRaises(ValueError):
+                w.perform("save_management", dict(fields, **changes))
+        c.firewall_apply_config.assert_called_once()
+
+    def test_allowlist_removal_requires_both_confirmations(self):
+        state = dict(settings, clients="192.0.2.0/24,198.51.100.5/32")
+        w.settings.return_value = state
+        self.stub(w, "grp")
+        self.stub(c, "put", side_effect=lambda path, text, *a: state.update(json.loads(text)))
+        w.check_password.return_value = False
+        fields = dict(client="192.0.2.8", confirm="yes",
+                      management="ens18|192.0.2.1", clients="192.0.2.0/24",
+                      previous_clients=state["clients"], remove_review="yes", remove_confirm="yes")
+        for changes in (dict(remove_review=""), dict(remove_confirm=""), dict(previous_clients="stale")):
+            with self.assertRaises(ValueError):
+                w.perform("save_management", dict(fields, **changes))
+        c.firewall_apply_config.assert_not_called()
+        w.perform("save_management", fields)
+        self.assertEqual(state["clients"], "192.0.2.0/24")
+        c.firewall_apply_config.assert_called_once()
+        w.check_password.assert_not_called()
+
     def test_allowlist_lockout(self):
         with self.assertRaisesRegex(ValueError, "current browser"):
             w.perform(
@@ -528,7 +634,7 @@ class Release(unittest.TestCase):
         self.assertEqual([call.args[1] for call in c.ssh.call_args_list], ["capabilities-v1", c.POWER])
 
     def test_manual_denial(self):
-        fields = dict(confirm="yes", ip=node["ip"], revision=self.d["revision"])
+        fields = dict(review="yes", confirm="yes", ip=node["ip"], revision=self.d["revision"])
         self.d["nodes"][0]["hostkey"] = ""
         with self.assertRaises(ValueError):
             w.perform("manual_shutdown", fields)
