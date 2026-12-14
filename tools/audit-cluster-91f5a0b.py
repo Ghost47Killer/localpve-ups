@@ -3,6 +3,7 @@ No live SSH, SNMP, host, systemd, or firewall commands are allowed.
 Run from repository root: python3 tools/audit-cluster-91f5a0b.py
 """
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -17,6 +18,7 @@ def load(path, name):
 c = load("src/pveups.py", "audit_core")
 w = load("src/pveups-web.py", "audit_web")
 w.CORE = c
+m = load("updates/pveups-upgrade.py", "audit_upgrade")
 A, B, C = "192.0.2.10", "192.0.2.11", "192.0.2.12"
 LOW = dict(source=5, seconds=60, battery_status=3, charge=20, runtime=10)
 OK = dict(LOW, source=3, seconds=0, battery_status=2, charge=100, runtime=60)
@@ -130,6 +132,47 @@ class Audit(unittest.TestCase):
         self.assertFalse(c.evaluate(d,{},A,dict(LOW,source=3,seconds=0),5)[0])
         self.assertFalse(c.evaluate(d,{},A,None,6)[0])
         print("A07 CONTROL PASS: thresholds, immediate low battery, utility-power gating and default loss policy behave as specified.")
+
+    def test_A08_history_size_can_break_status_rpc_at_supported_capacity(self):
+        ups_ips=[f"192.0.2.{100+i}" for i in range(16)]
+        nodes=[node(i,A,ups_ips=[],cluster="independent") for i in range(1,33)]
+        d=cfg(nodes)
+        d.update(ups=[dict(ip=a) for a in ups_ips],clusters={"independent":"independent"})
+        c.live_dispatch.side_effect=None
+        c.live_dispatch.return_value=[(n["ip"],"SENT — ACCEPTED — physical poweroff unverified") for n in nodes]
+        with patch.object(c,"LOG"):
+            for tick in range(20):
+                c.automatic_step(d,c.read_state(),[(a,OK) for a in ups_ips],tick*3)
+                c.automatic_step(d,c.read_state(),[(a,OK) for a in ups_ips],tick*3+1)
+                c.automatic_step(d,c.read_state(),[(a,LOW) for a in ups_ips],tick*3+2)
+        s=c.read_state()
+        self.assertEqual(len(s["incidents"]),20)
+        self.assertEqual(len(s["incidents"][0]["reasons"]),512)
+        # Exact serialization of the incident field and JSON broker envelope.
+        # Other status fields only increase its size.
+        incident=json.dumps({"current":s["sent"],"history":s["incidents"]},indent=2)
+        payload=json.dumps({"ok":True,"result":{"incident":incident}}).encode()+b"\n"
+        self.assertGreater(len(payload),262144)
+        print(f"A08 REPRODUCED: incident-only status reply is {len(payload):,} bytes; rpc accepts 262,144 bytes. Supported 16 UPS/32 node inventory, 20 retained incidents.")
+
+    def test_A09_upgrade_rollback_restores_old_armed_configuration(self):
+        d=cfg([node(1,A)])
+        config=c.CFG/"config.json"
+        config.write_text(json.dumps(d))
+        backup=c.CFG/"backup"
+        backup.mkdir()
+        candidate=dict(d,protection=False)
+        candidate.pop("authorization")
+        from unittest.mock import Mock
+        recover=Mock()
+        with patch.object(m,"checked",side_effect=lambda p:p.stat()),patch.object(c,"put",side_effect=lambda p,v,*a:p.write_text(v)):
+            with self.assertRaisesRegex(RuntimeError,"activation failed"):
+                m.transaction(c,{config:json.dumps(candidate)},backup,
+                              lambda:(_ for _ in ()).throw(RuntimeError("activation failed")),recover)
+        self.assertTrue(json.loads(config.read_text())["protection"])
+        self.assertEqual(json.loads(config.read_text())["authorization"],"audit-fixture")
+        recover.assert_called_once()
+        print("A09 REPRODUCED: failed upgrade transaction restores previous armed authorization; production recovery callback restarts old monitor if previously running. Requires pre-update disarm as documented.")
 
 if __name__=="__main__":
     unittest.main(verbosity=2)
