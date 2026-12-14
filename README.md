@@ -1,26 +1,42 @@
 # UPS Control v1.0.1 (development candidate)
 
-The UPS Control website is the management interface for PVEUPS. PVEUPS monitors network UPS devices from a dedicated Debian 13 controller and requests graceful shutdown of standalone or clustered Proxmox hosts over restricted, pinned SSH.
+PVEUPS monitors network UPS devices from a dedicated Debian 13 controller and requests graceful shutdown of standalone or clustered Proxmox hosts over restricted, pinned SSH. The website is called UPS Control.
 
-**This build can power off real hosts.** Monitoring starts when you save the first UPS. Automatic protection requires separate authorization. Physical acceptance is pending and the [approved update channel](release-channel.json) remains at v0.5.4.
+**This candidate can power off real hosts.** Automatic protection is off on a fresh installation and after shutdown-related configuration changes or migration. Monitoring starts after saving the first UPS unless explicitly stopped. Physical acceptance and independent Codex review remain open. The [approved production channel](release-channel.json) remains v0.5.4.
 
-- [Install on a new VM](docs/INSTALL.md#fresh-installation--copy-and-paste) · [Reset web administrator password](docs/INSTALL.md#reset-the-web-administrator-password)
-- [Remove and re-enroll nodes](docs/INSTALL.md#remove-and-re-enroll-a-node) · [Offline host cleanup](tools/pveups-host-cleanup.sh)
-- [Upgrade v0.5.4 or an earlier v1.0.0 build](docs/LOCAL-APPLIANCE.md)
-- [Configure monitoring and shutdown policy](docs/UPS-ONLY.md)
-- [Perform the R620 shutdown and physical acceptance checks](docs/VALIDATION.md)
-- [Security boundaries](docs/SECURITY.md) · [Engineering audit](docs/AUDIT.md) · [Changelog](CHANGELOG.md)
-- [Verified application run](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49193697616) · [Developer handoff](ai/ACTIVE-HANDOFF.md)
+## Getting started
 
-The pinned v1.0.1 application regression passed. Use the [one-time verified launcher bootstrap](docs/LOCAL-APPLIANCE.md#one-time-v100-launcher-bootstrap) for an existing v1.0.0 VM; the approved production channel remains unchanged. Keep deployment keys, enrollment scripts, configuration, backups and operator evidence private.
+1. [Install on a dedicated controller](docs/INSTALL.md) using a normal sudo administrator. Do not install the controller on Proxmox itself.
+2. [Update an existing controller](docs/LOCAL-APPLIANCE.md) using the verified development channel for the latest passing main revision.
+3. Add and test UPS devices; create numbered clusters; add and enroll nodes, pin their host keys and attach UPS devices.
+4. Review the [operator guide](docs/UPS-ONLY.md) and [cluster shutdown guide](docs/CLUSTER-SHUTDOWN.md), verify all targets, and enable protection only after reviewing the saved configuration.
+5. Complete [physical acceptance](docs/VALIDATION.md) before production use.
+
+## Operator controls
+
+- Numbered cluster groups (1–9999), existing named groups preserved, independent or coordinated shutdown; standalone nodes supported.
+- Named UPS attachments per node, global/custom thresholds and monitor-only mode. Any assigned UPS can trigger the policy.
+- Manual individual or group shutdown from Protection or Testing; two confirmations, no password re-entry.
+- Friendly IPv4/CIDR allowlist editing without password re-entry; two confirmations to remove access; current browser must remain allowed.
+- Automatic protection starts off. Enable with explicit confirmation and readiness checks, no password. Explicit disable requires the current password. Shutdown-related saves reset protection; monitoring reloads the new configuration.
+- Dashboard node inventory, categorized Events, read-only connection testing, offline host cleanup and guarded re-enrollment.
+
+## Documentation
+
+- [Installation and password recovery](docs/INSTALL.md)
+- [Migration, updater and rollback](docs/LOCAL-APPLIANCE.md)
+- [Monitoring and protection](docs/UPS-ONLY.md)
+- [Clusters, quorum and controller placement](docs/CLUSTER-SHUTDOWN.md)
+- [Host cleanup script](tools/pveups-host-cleanup.sh)
+- [Security boundaries](docs/SECURITY.md) · [Engineering audit (historical baseline)](docs/AUDIT.md)
+- [Physical acceptance checklist](docs/VALIDATION.md) · [Changelog](CHANGELOG.md)
+- [Current developer/Codex handoff](ai/ACTIVE-HANDOFF.md) · [GitHub Actions](https://github.com/Ghost47Killer/localpve-ups/actions) · [Operator controls PR #2](https://github.com/Ghost47Killer/localpve-ups/pull/2)
+
+The older immutable v1.0.1 installer/launcher bootstrap remains documented as a known passing baseline, not the latest operator-controls payload. Development updates require a successful exact-main push regression. Never bypass this gate; keep real addresses, credentials, keys, enrollment scripts and backups private.
 
 ## Repository layout
 
-- [Current application](src/) contains the controller and HTTPS website.
-- [Tools](tools/) includes offline host cleanup, diagnostics and regression tests.
-- [Updates](updates/) contains the v1.0.1-compatible migration and the ordered upgrade scripts for older appliances.
-- [Archive](archive/) preserves historical installers and test fixtures.
-
-## Cluster development branch
-
-The [cluster shutdown guide](docs/CLUSTER-SHUTDOWN.md) describes the new coordinated shutdown candidate, independent policies and dedicated physical PC option. The pinned installer and approved channel above are unchanged until the candidate is reviewed and merged. Do not use branch artifacts on production hosts before physical acceptance.
+- [src/](src/) — canonical controller and HTTPS web source.
+- [tools/](tools/) — offline host cleanup, diagnostics and regression tests.
+- [updates/](updates/) — migration code and historical ordered updates.
+- [archive/](archive/) — retained historical installers and fixtures.
