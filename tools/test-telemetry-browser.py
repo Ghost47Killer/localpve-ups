@@ -173,14 +173,14 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         page.locator('#assignment-form button[type=submit]').click()
                         expect(page.locator('#ui-action-result')).to_contain_text('assignments saved')
                         assert 'save_assignments' in calls
-                        page.locator('[data-subnav=nodes]').click()
+                        page.locator('nav a[data-nav=nodes]').click()
                         original=status['nodes']
                         status['nodes']=[]
                         page.reload()
                         page.evaluate("location.hash='dashboard'")
                         expect(page.locator('#dashboard-nodes')).to_contain_text('No Proxmox nodes configured')
                         page.locator('nav a[data-nav=protection]').click()
-                        page.locator('[data-subnav=nodes]').click()
+                        page.locator('nav a[data-nav=nodes]').click()
                         expect(page.locator('#nodes')).to_contain_text('No nodes configured')
                         with page.expect_download(timeout=5000) as event:
                             page.get_by_role('button',name='Download cleanup script').click()
@@ -191,7 +191,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         status['nodes']=original
                         page.reload()
                         page.locator('nav a[data-nav=protection]').click()
-                        page.locator('[data-subnav=nodes]').click()
+                        page.locator('nav a[data-nav=nodes]').click()
                         page.locator('#nodes [data-dialog^="node-"]').click()
                         remove=modal.get_by_role('button',name='Remove node',exact=True)
                         expect(remove).to_be_visible()
@@ -219,7 +219,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         status['nodes']=original
                         page.reload()
                         page.locator('nav a[data-nav=protection]').click()
-                        page.locator('[data-subnav=policy]').click()
+                        page.locator('nav a[data-nav=protection]').click()
                         expect(page.get_by_role('button',name='Enable protection')).to_be_visible()
                     page.locator('nav a[data-nav=testing]').click()
                     if production:
@@ -250,16 +250,23 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         status['nodes'].append({'ip':'192.0.2.21','name':'Second PVE','pinned':True,'local':False,'receiver':'live','cluster':'fixture'})
                         page.reload()
                         page.locator('nav a[data-nav=protection]').click()
-                        page.locator('[data-subnav=nodes]').click()
-                        page.locator('[data-shutdown-target="192.0.2.20"]').click()
+                        page.locator('nav a[data-nav=nodes]').click()
+                        page.locator('#nodes [data-shutdown-target="192.0.2.20"]').click()
                         expect(confirm).to_be_visible()
                         confirm.get_by_role('button',name='Cancel').click()
+                        page.locator('nav a[data-nav=dashboard]').click()
+                        expect(page.locator('#dashboard-nodes')).to_contain_text('Second PVE')
+                        expect(page.locator('#dashboard-nodes [data-shutdown-target="cluster:fixture"]')).to_be_visible()
+                        page.locator('#dashboard-nodes [data-shutdown-target="cluster:fixture"]').click()
+                        expect(confirm).to_contain_text('Second PVE')
+                        confirm.get_by_role('button',name='Cancel').click()
+                        page.locator('nav a[data-nav=clusters]').click()
                         page.locator('#cluster-management').get_by_role('button',name='Verify cluster',exact=True).click()
                         expect(page.locator('#ui-action-result')).to_contain_text('Cluster verification passed')
                         expect(page.locator('#ui-action-result')).to_contain_text('No shutdown sent')
                         expect(page.locator('#ui-action-result')).to_contain_text('Second PVE')
                         assert calls.count('manual_shutdown')==1
-                        page.locator('[data-shutdown-target="cluster:fixture"]').click()
+                        page.locator('#cluster-management [data-shutdown-target="cluster:fixture"]').click()
                         expect(confirm).to_contain_text('Second PVE')
                         confirm.get_by_role('button',name='Continue').click()
                         confirm.get_by_role('button',name='Cancel').click()
