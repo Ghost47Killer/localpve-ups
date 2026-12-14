@@ -3168,7 +3168,9 @@ def selftest():
             self.assertIn('name="csrf"', form("test", "start", "", "Start"))
 
         def test_no_live_action(self):
-            with patch("__main__.core"), patch("__main__.draft", return_value=default_config()):
+            with patch("__main__.core"), patch("__main__.draft", return_value=default_config()), patch(
+                "__main__.auth_record", return_value={}
+            ):
                 with self.assertRaises(ValueError):
                     perform("shutdown-live", {})
 
