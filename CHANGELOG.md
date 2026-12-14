@@ -2,7 +2,10 @@
 
 ## 1.0.2 — development candidate, physical acceptance pending
 
-- Cluster verification workflow: read-only batch receiver checks, per-node readiness and remediation, clearer pre-dispatch shutdown errors and non-terminal-style results. Existing shutdown guards retained.
+- Workspace redesign: fixed responsive sidebar, dedicated Proxmox and Clusters pages, grouped dashboard with individual and group shutdown actions, unified tile-based Settings.
+- Manual shutdown preflight: one read-only capability attempt and two retries with two-second spacing, concurrent targets, actionable per-node results, session-bound confirmation and explicit native Send anyway override. Native dispatch no longer requires cached verification; no poweroff retries. Receiver-side expiration/boot ID not yet implemented.
+
+- Cluster verification workflow: read-only batch receiver checks, per-node readiness and remediation, clearer pre-dispatch shutdown errors and non-terminal-style results. Existing authentication, confirmation, enrollment and coordinated shutdown safeguards retained.
 
 - Single-controller UI refinement: dashboard-only legend removal, clickable UPS/node summary tiles, free-text cluster IDs/names, explicit UPS attachments and atomic table-wide assignments. New inline groups default to independent mode until coordinated prerequisites are explicitly reviewed. Multi-controller synchronization deferred.
 
