@@ -524,6 +524,11 @@ def manual_cluster_shutdown(d, f, name, native=False):
 
 
 def manual_shutdown(d, f):
+    # Require fresh administrator authorization for every manual target.
+    if f.get("review") != "yes" or f.get("confirm") != "yes":
+        fail("Complete both shutdown confirmations.")
+    if not check_password(f.get("current", ""), auth_record()):
+        fail("Current administrator password required.")
     raw = f.get("ip", "")
     if raw.startswith("cluster-native:"):
         return manual_cluster_shutdown(d, f, raw[15:], native=True)
@@ -854,8 +859,11 @@ def testing_panel(csrf, s):
             '<dialog id="shutdown-dialog" aria-labelledby="shutdown-title"><h2 id="shutdown-title">Confirm actual shutdown?</h2>'
             '<p>Power off <strong id="shutdown-target-name"></strong> and its guests now?</p>'
             '<p class="critical">This is a real shutdown, not a simulation. Normal cluster requests follow the configured mode and deadline. Native emergency requests bypass the guest-first barrier; guests may be forcibly stopped and quorum may be lost.</p>'
-            + form(csrf, "manual_shutdown", hidden("ip", "") + hidden("revision", s.get("revision", "")) + hidden("confirm", "")
-                   + '<button type="button" class="secondary" id="shutdown-cancel" autofocus>Cancel</button>',
+            + form(csrf, "manual_shutdown", hidden("ip", "") + hidden("revision", s.get("revision", "")) + hidden("review", "") + hidden("confirm", "")
+                   + '<p id="shutdown-step" role="status">Step 1 of 2 — Review the target.</p>'
+                   + '<div id="shutdown-password" hidden>' + field("current", "Current administrator password", "", "password") + '</div>'
+                   + '<button type="button" class="secondary" id="shutdown-cancel" autofocus>Cancel</button>'
+                   + '<button type="button" class="danger" id="shutdown-next">Continue</button>',
                    "Confirm shutdown", "danger") + "</dialog>"
         )
     else:
@@ -975,7 +983,15 @@ def perform(action, f):
         return monitor_command("verify-cluster", name, timeout=45)
     if action == "save_cluster":
         name = f.get("name", "").strip()
-        d.setdefault("clusters", {})[name] = dict(mode=f.get("mode", ""),
+        groups = d.setdefault("clusters", {})
+        if f.get("create") == "yes":
+            if not re.fullmatch(r"[1-9][0-9]{0,3}", name):
+                fail("Enter a cluster number from 1 to 9999, without leading zeros.")
+            if name in groups:
+                fail("That cluster number already exists. Edit the existing group.")
+        elif name not in groups:
+            fail("Create a numbered cluster first.")
+        groups[name] = dict(mode=f.get("mode", ""),
             deadline=c.number(f.get("deadline", 180), 30, 240), reserve=c.number(f.get("reserve", 60), 30, 300),
             fallback=f.get("fallback", "hold"), outside=f.get("outside") == "yes")
         save_config(d)
@@ -1668,6 +1684,12 @@ main{padding:12px}
 
 .script-legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11px}
 #nodes td:last-child .actions{justify-content:flex-end}
+.cluster-card{margin:10px 0;padding:12px;border:1px solid var(--line);border-radius:8px}
+.allowlist-row{display:flex;align-items:end;gap:8px;margin:5px 0}
+.allowlist-row label{flex:1;min-width:0;margin:0}
+.allowlist-row button{flex-shrink:0;margin-bottom:4px}
+#shutdown-dialog [hidden],#allowlist-editor[hidden]{display:none!important}
+#shutdown-dialog .danger{margin-top:8px}
 #dashboard-nodes{margin:12px 0}
 #dashboard-nodes .node-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:6px}
 #dashboard-nodes .node-mini{display:flex;align-items:center;justify-content:space-between;gap:8px;border:1px solid var(--line);border-radius:6px;padding:8px 10px;min-width:0}
@@ -2014,7 +2036,8 @@ def ups_form(csrf, u=None, version="3"):
 def node_form(csrf, n=None, s=None):
     n = n or {}
     s = s or {}
-    groups = [("", "Standalone")] + [(k, k) for k in sorted(s.get("clusters", {}))]
+    groups = [("", "Standalone (no cluster)")] + [(k, "Cluster " + k) for k in cluster_order(s)]
+
     p = s.get("policy", POLICY)
     choices = ", ".join(u["name"] + " (" + u["ip"] + ")" for u in s.get("ups", []))
     return form(
@@ -2023,7 +2046,8 @@ def node_form(csrf, n=None, s=None):
         '<div class="grid">'
         + field("name", "Node name", n.get("name", ""))
         + field("ip", "Proxmox IPv4", n.get("ip", ""))
-        + select("cluster", "Cluster membership", groups, n.get("cluster", ""))
+        + select("cluster", "Cluster number / group", groups, n.get("cluster", ""))
+        + '<p class="muted">Create a cluster below the Proxmox inventory, then assign the same number to each member.</p>'
         + select("policy_mode", "Automatic policy", [("global", "Global thresholds"), ("custom", "Node thresholds"), ("disabled", "Monitor only")], n.get("policy_mode", "global"))
         + field("ups_ips", "Assigned UPS IPs (comma separated; blank = ANY UPS)", ", ".join(n.get("ups_ips", [])), required=False)
         + field("charge", "Node battery threshold (%)", n.get("charge", p["charge"]), "number")
@@ -2170,10 +2194,20 @@ def ui_enrollment_panel(csrf, n, result):
     )
 
 
+def cluster_order(s):
+    return sorted(s.get("clusters", {}), key=lambda n: (0, int(n), n) if n.isascii() and n.isdigit() else (1, 0, n))
+
+
+def shutdown_button(target, label, enabled=True):
+    return ('<button type="button" class="danger" data-shutdown-target="' + esc(target)
+            + '"' + ("" if enabled else " disabled") + ">" + esc(label) + "</button>")
+
+
 def cluster_form(csrf, name="", spec=None):
     if not isinstance(spec, dict):
         spec = dict(mode="independent" if spec == "independent" else "coordinated", deadline=180, reserve=60, fallback="hold", outside=False)
-    fields = (hidden("name", name) if name else field("name", "Cluster name (letters, digits, hyphen or underscore)"))
+    fields = (hidden("name", name) if name else hidden("create", "yes")
+              + field("name", "Cluster number (1–9999)", placeholder="1"))
     fields += select("mode", "Shutdown policy", [("coordinated", "Coordinated (guests first, then hosts)"), ("independent", "Independent nodes; native manual cluster shutdown")], spec["mode"])
     fields += field("deadline", "Guest verification deadline (seconds; 30–240)", spec.get("deadline", 180), "number")
     fields += field("reserve", "UPS remaining runtime reserve (seconds; 30–300)", spec.get("reserve", 60), "number")
@@ -2185,14 +2219,19 @@ def cluster_form(csrf, name="", spec=None):
 
 def cluster_panel(csrf, s):
     out = '<section id="cluster-management"><h2>Proxmox clusters</h2><p>Groups are configured locally in UPS Control. No Corosync, quorum or HA settings are changed.</p>'
-    for name, mode in sorted(s.get("clusters", {}).items()):
-        members = [n["name"] for n in s["nodes"] if n.get("cluster") == name]
-        out += "<h3>" + esc(name) + "</h3><p>" + esc(", ".join(members) or "No members") + "</p>" + cluster_form(csrf, name, mode)
+    for name in cluster_order(s):
+        mode = s["clusters"][name]
+        members = [n["name"] + " · " + n["ip"] for n in s["nodes"] if n.get("cluster") == name]
+        out += '<section class="cluster-card"><div class="panelhead"><h3>Cluster ' + esc(name) + '</h3><span>' + str(len(members)) + ' nodes</span></div><p>' + esc(", ".join(members) or "No members") + "</p>"
+        if members:
+            out += '<div class="actions">' + shutdown_button("cluster:" + name, "Shut down cluster", s.get("firewall", False)) + '</div>'
+        out += '<details><summary>Cluster settings</summary>' + cluster_form(csrf, name, mode) + "</details>"
         if members and isinstance(mode, dict) and mode.get("mode") == "coordinated":
             out += form(csrf, "verify_cluster", hidden("name", name), "Verify cluster (read-only)", "secondary", True)
         if not members:
             out += form(csrf, "remove_cluster", hidden("name", name) + check("confirm", "Confirm removal"), "Remove empty cluster", "danger")
-    return out + "<h3>Add cluster</h3>" + cluster_form(csrf) + "</section>"
+        out += "</section>"
+    return out + "<h3>Add numbered cluster</h3>" + cluster_form(csrf) + "</section>"
 
 
 def dashboard_nodes(s):
@@ -2454,6 +2493,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             + '</td><td><div class="actions">'
             + generate
             + manage
+            + shutdown_button(a, "Shut down", s.get("firewall", False))
             + "</div></td></tr>"
         )
         pin_form = form(
@@ -2548,7 +2588,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + " · "
         + esc(st["bind"])
         + '</strong></div><div class="settingsrow"><span>HTTPS port</span><strong>8443</strong></div><div class="settingsrow"><span>Authorized browser networks</span><strong>'
-        + esc(st["clients"])
+        + "<br>".join(esc(net) for net in st["clients"].split(","))
         + '</strong></div><div class="settingsrow"><span>SSH access · TCP 22</span><strong class="'
         + ("good" if enabled else "muted")
         + '">'
@@ -2566,7 +2606,8 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             csrf,
             "save_management",
             select("management", "Current management interface", choices, selected)
-            + field("clients", "Authorized browser networks", st["clients"])
+            + field("clients", "Authorized management IPv4 addresses / networks", st["clients"])
+            + '<div id="allowlist-editor" hidden><p class="muted">Add an individual IPv4 address or a CIDR network. Existing access is retained until you apply changes.</p><div id="allowlist-rows"></div><button type="button" class="secondary" id="allowlist-add">+ Add IP / network</button><p id="allowlist-message" role="status"></p></div>'
             + field("current", "Current administrator password", "", "password")
             + check("confirm", "Apply with console access"),
             "Apply network settings",
@@ -2925,20 +2966,63 @@ document.addEventListener('click',e=>{
 });
 const shutdownDialog=document.getElementById('shutdown-dialog');
 if(shutdownDialog){
- const opener=document.getElementById('shutdown-open'), target=document.querySelector('[name=shutdown_target]'), cancel=document.getElementById('shutdown-cancel'), form=shutdownDialog.querySelector('form'), submit=form.querySelector('button[type=submit]');
- let sending=false;
- opener.addEventListener('click',()=>{
-  if(shutdownDialog.open||!target.value)return;
-  sending=false;submit.disabled=false;form.elements.ip.value=target.value;form.elements.confirm.value='';
-  document.getElementById('shutdown-target-name').textContent=target.options[target.selectedIndex].text;
+ const opener=document.getElementById('shutdown-open'), target=document.querySelector('[name=shutdown_target]'), cancel=document.getElementById('shutdown-cancel'), form=shutdownDialog.querySelector('form'), submit=form.querySelector('button[type=submit]'), next=document.getElementById('shutdown-next'), password=document.getElementById('shutdown-password'), step=document.getElementById('shutdown-step');
+ let sending=false,trigger=null;
+ function reset(){
+  sending=false;form.reset();form.elements.review.value='';form.elements.confirm.value='';
+  form.elements.current.disabled=true;password.hidden=true;submit.hidden=true;submit.disabled=true;next.hidden=false;
+  step.textContent='Step 1 of 2 — Review the target.';
+ }
+ function open(value,button){
+  if(shutdownDialog.open||!value||opener.disabled)return;
+  const option=Array.from(target.options).find(o=>o.value===value);
+  if(!option)return;
+  reset();trigger=button;form.elements.ip.value=value;
+  document.getElementById('shutdown-target-name').textContent=option.text;
   shutdownDialog.showModal();cancel.focus();
+ }
+ reset();
+ opener.addEventListener('click',()=>open(target.value,opener));
+ document.addEventListener('click',e=>{
+  const button=e.target.closest('[data-shutdown-target]');
+  if(button&&!button.disabled)open(button.dataset.shutdownTarget,button);
+ });
+ next.addEventListener('click',()=>{
+  form.elements.review.value='yes';next.hidden=true;password.hidden=false;
+  form.elements.current.disabled=false;submit.hidden=false;submit.disabled=false;
+  step.textContent='Step 2 of 2 — Enter the administrator password and confirm actual shutdown.';
+  form.elements.current.focus();
  });
  cancel.addEventListener('click',()=>shutdownDialog.close());
- shutdownDialog.addEventListener('close',()=>{if(!sending){form.reset();opener.focus();}});
+ shutdownDialog.addEventListener('close',()=>{if(!sending){reset();if(trigger?.isConnected)trigger.focus();}trigger=null;});
  form.addEventListener('submit',e=>{
-  if(!shutdownDialog.open||sending||e.submitter!==submit){e.preventDefault();return;}
+  if(!shutdownDialog.open||sending||e.submitter!==submit||form.elements.review.value!=='yes'||!form.elements.current.value){e.preventDefault();return;}
   sending=true;form.elements.confirm.value='yes';submit.disabled=true;
  });
+}
+const allowEditor=document.getElementById('allowlist-editor');
+if(allowEditor){
+ const form=allowEditor.closest('form'), raw=form.elements.clients, rows=document.getElementById('allowlist-rows'), add=document.getElementById('allowlist-add'), message=document.getElementById('allowlist-message');
+ function values(){return Array.from(rows.querySelectorAll('input')).map(i=>i.value.trim());}
+ function sync(){
+  const all=values();raw.value=all.join(',');add.disabled=all.length>=16;
+  for(const button of rows.querySelectorAll('button'))button.disabled=all.length<=1;
+  message.textContent=all.length+' of 16 entries. Current browser access must remain allowed.';
+ }
+ function row(value,focus=false){
+  const line=document.createElement('div');line.className='allowlist-row';
+  const label=document.createElement('label');label.textContent='IPv4 address / CIDR';
+  const input=document.createElement('input');input.type='text';input.required=true;input.value=value;input.placeholder='192.0.2.10 or 192.0.2.0/24';input.autocomplete='off';input.addEventListener('input',sync);
+  const remove=document.createElement('button');remove.type='button';remove.className='danger';remove.textContent='Remove';remove.setAttribute('aria-label','Remove IP or network');
+  remove.addEventListener('click',()=>{if(rows.children.length>1){line.remove();sync();}});
+  label.appendChild(input);line.append(label,remove);rows.appendChild(line);sync();if(focus)input.focus();
+ }
+ const initial=raw.value.split(',').map(x=>x.trim()).filter(Boolean);
+ raw.type='hidden';raw.closest('label').hidden=true;raw.required=false;
+ for(const value of initial)row(value);
+ if(!initial.length)row('');
+ add.addEventListener('click',()=>{if(rows.children.length<16)row('',true);});
+ form.addEventListener('submit',sync);allowEditor.hidden=false;
 }
 const removeDialog=document.getElementById('remove-node-dialog');
 if(removeDialog){
