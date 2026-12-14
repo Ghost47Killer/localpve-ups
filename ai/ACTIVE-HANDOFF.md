@@ -22,7 +22,7 @@ Main is the integration source. PR #2 merged operator controls at 35b16ae, with 
 ## Features consolidated
 
 - Website branding, favicon, compact Proxmox dashboard inventory, action alignment, trash icon, telemetry refresh on Details/Refresh, categorized Events auto-load.
-- Numbered clusters 1–9999; existing named clusters retained. Standalone, independent and coordinated group behavior. Direct individual and cluster shutdown controls under Protection → Nodes and Testing.
+- Free-text cluster IDs/names (safe 1–40 character names); existing clusters retained. Node settings can create a group, table dropdown selects an existing group; new groups default to independent mode. Batch assignment validates complete inventory, current revision and UPS choices before one save. Dashboard summary tiles navigate to UPS and Nodes; legend removed only from Dashboard. Standalone, independent and coordinated group behavior. Direct individual and cluster shutdown controls under Protection → Nodes and Testing.
 - Named UPS checkbox attachments with explicit All or Selected scope. Selected cannot be empty; nonexistent UPS rejected; attached UPS must be reassigned before deletion. All includes future UPS devices. Global/custom charge/runtime thresholds and monitor-only.
 - Friendly allowlist rows with individual IPv4/CIDR values, normalization, lockout prevention and firewall rollback. Removal/narrowing confirmation enforced at broker; client-side confirmation conservatively detects changed rows.
 - Offline cleanup available even with no nodes; controller removal independent from host; per-node key pairs, trusted Ed25519 SHA256 pin, safe receiver checks and re-enrollment.
@@ -37,7 +37,7 @@ Durable intent before sending, per-target leases, exclusive active VM-host lease
 ## Codex verification checklist
 
 - Review the complete diff from 91f5a0b through PR #2 and exact-main CI. Run installer self-test, updater self-test, core/web, release, removal, browser and checksum checks. No real SSH/poweroff in tests.
-- Verify v1.0.1 → v1.0.2 migration, launcher replacement, version display and same-version refresh. Verify numbered cluster create/edit/duplicate rejection and compatibility with existing named groups. Verify selected and all UPS modes, invalid/empty attachment rejection, multiple UPS independent/coordinated trigger behavior, deletion guard.
+- Verify v1.0.1 → v1.0.2 migration, launcher replacement, version display and same-version refresh. Verify free-text cluster creation, existing groups and duplicate/invalid name rejection. Verify batch assignment submission, stale revisions and unchanged credentials/settings. Verify dashboard navigation and dashboard-only legend removal. Verify selected and all UPS modes, invalid/empty attachment rejection, multiple UPS independent/coordinated trigger behavior, deletion guard.
 - Verify direct shutdown dialogs from Protection and Testing, both confirmation steps and cancellation, stale revisions, session/CSRF denial and no password in manual requests.
 - Verify allowlist additions, normalization, removal/narrowing and both confirmations, cancellation, stale edits, current-client preservation, restricted ranges, firewall rollback and SSH policy.
 - Verify fresh protection off, password-free enable with readiness checks, wrong/missing password disable rejection, monitoring stop guard, config reset and reload, normal reboot persistence. Check every mutation path for unintended disarming/rearming or stale dispatch.
@@ -57,3 +57,7 @@ python3 tools/test-telemetry-browser.py
 ```
 
 Browser suite needs Playwright and Chromium/Chrome as in the workflow. Do not commit generated private evidence. Never disable the release gate to deploy; follow LOCAL-APPLIANCE.md. No physical shutdown performed by this development work.
+
+## Deferred architecture
+
+One active controller remains the supported deployment model (dedicated Debian 13 PC or VM). Multi-controller pairing, synchronization, shared incident state and multi-receiver authorization are deferred until the single-controller candidate is stable and physically accepted. Do not configure multiple active controllers or change receiver/quorum behavior in this UI iteration.
