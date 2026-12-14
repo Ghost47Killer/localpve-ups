@@ -1003,6 +1003,79 @@ def save_node_assignments(d, f):
     return "Node assignments saved together. Automatic protection is off; review and enable it again."
 
 
+UPDATE_UNIT = "pveups-browser-update.service"
+UPDATE_LAUNCHER = Path("/usr/local/libexec/pveups-update.sh")
+
+
+def update_launcher_ready():
+    try:
+        for p in (UPDATE_LAUNCHER, *UPDATE_LAUNCHER.parents):
+            st = p.lstat()
+            if st.st_uid or st.st_mode & 0o022 or stat.S_ISLNK(st.st_mode):
+                return False
+            if p == UPDATE_LAUNCHER and (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_mode & 0o077 or not st.st_mode & 0o100):
+                return False
+        return True
+    except OSError:
+        return False
+
+
+def update_state(include_log=False):
+    if not update_launcher_ready():
+        return dict(available=False, busy=False, state="bootstrap", log="")
+    out = sp.run(["systemctl", "show", UPDATE_UNIT, "--property=ActiveState,SubState,Result,ExecMainStatus,InvocationID"],
+                 capture_output=True, text=True, timeout=8)
+    if out.returncode:
+        # A nonexistent transient service is normal before the first job.
+        if "not found" not in out.stderr.lower() and "not loaded" not in out.stderr.lower():
+            fail("Cannot inspect update service.")
+        return dict(available=True, busy=False, state="idle", log="")
+    d = dict(line.split("=", 1) for line in out.stdout.splitlines() if "=" in line)
+    state = d.get("ActiveState", "")
+    sub = d.get("SubState", "")
+    if state not in ("inactive", "active", "activating", "deactivating", "failed"):
+        fail("Unknown update service state.")
+    busy = state in ("activating", "deactivating") or state == "active" and sub != "exited"
+    log = ""
+    invocation = d.get("InvocationID", "")
+    if include_log and re.fullmatch(r"[0-9a-f]{32}", invocation) and invocation != "0" * 32:
+        log = cmd(["journalctl", "--no-pager", "-o", "cat", "-n", "80", "_SYSTEMD_INVOCATION_ID=" + invocation], timeout=10)[-16000:]
+    status = "running" if busy else "failed" if state == "failed" or d.get("Result") not in ("", None, "success") else "complete" if state == "active" and sub == "exited" else "idle"
+    return dict(available=True, busy=busy, state=status, log=log)
+
+
+def start_browser_update(d, f):
+    mode = f.get("mode")
+    if mode not in ("check", "install"):
+        fail("Select Check for updates or Install update.")
+    if not update_launcher_ready():
+        fail("Complete one verified console update to install the browser updater.")
+    if not firewall_ok():
+        fail("Restore the managed firewall before updating.")
+    if mode == "install":
+        if d.get("protection"):
+            fail("Disable automatic protection before installing an update.")
+        if f.get("confirm") != "yes" or not check_password(f.get("current", ""), auth_record()):
+            fail("Confirm the update with the current administrator password.")
+        if not d.get("revision") or f.get("revision") != d["revision"]:
+            fail("Configuration changed. Refresh and review the update.")
+    state = update_state()
+    if state["busy"]:
+        fail("An update operation is already running.")
+    # A completed transient service is retained for result/status polling.
+    # Stop/reset only the fixed service, never a caller-specified unit.
+    if state["state"] == "complete":
+        cmd(["systemctl", "stop", UPDATE_UNIT])
+    elif state["state"] == "failed":
+        cmd(["systemctl", "reset-failed", UPDATE_UNIT])
+    cmd(["systemd-run", "--quiet", "--unit=" + UPDATE_UNIT, "--remain-after-exit",
+         "--property=Type=exec", "--property=UMask=0077", "--property=WorkingDirectory=/",
+         "--property=StandardOutput=journal", "--property=StandardError=journal",
+         "/usr/bin/env", "-i", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root",
+         "/bin/bash", str(UPDATE_LAUNCHER), "--browser-check" if mode == "check" else "--browser-update"])
+    return "Update check started." if mode == "check" else "Verified update started. The website may restart; sign in again to review the result."
+
+
 def perform(action, f):
     # Only this closed dispatch is callable by the separate web account.
     if action != "password" and setup_required(auth_record()):
@@ -1026,6 +1099,10 @@ def perform(action, f):
         except (sp.SubprocessError, OSError, ValueError):
             out["telemetry"] = {}
         return out
+    if action == "update_status":
+        return update_state(include_log=True)
+    if action == "start_update":
+        return start_browser_update(d, f)
     if action in ("save_management", "save_ssh"):
         return fresh_save_network(action, d, f)
     if action == "shutdown_check":
@@ -1320,6 +1397,8 @@ def broker():
                     marker = lock.read()
                     manual = marker.startswith(("cluster:", "cluster-native:")) or marker == addr(req["fields"]["ip"])
                     fcntl.flock(lock, fcntl.LOCK_EX)
+                if req["action"] not in ("status", "telemetry", "logs", "update_status") and update_launcher_ready() and update_state()["busy"]:
+                    fail("An update operation is running. Other management changes are temporarily blocked.")
                 c.finish_removal()
                 lock.truncate(0)
                 if req["action"] == "manual_shutdown":
@@ -2390,7 +2469,7 @@ def ui_action_route(action, requested=""):
         ("nodes", ("save_node", "save_assignments", "remove_node", "enroll", "download_cleanup", "pin")),
         ("clusters", ("save_cluster", "remove_cluster", "verify_cluster")),
         ("policy", ("enable_protection", "disable_protection")),
-        ("settings", ("save_management", "save_ssh", "backup", "backups", "password")),
+        ("settings", ("save_management", "save_ssh", "backup", "backups", "password", "start_update")),
     ]:
         if action in actions:
             return route
@@ -2935,7 +3014,13 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + '<p class="muted">Dashboard refresh: 5 seconds. Optional voltage and load readings: every 30 seconds. Saving settings preserves monitoring and disables automatic protection.</p></section></div>'
     )
     out += (
-        '<div data-settings-tile="backups" id="backups"><section><h2>Backup &amp; updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.2</strong></div><div class="settingsrow"><span>Update source</span><strong>GitHub main · verified console updates</strong></div><p class="muted">Updates and backup restoration require trusted VM console maintenance. Browser updates are not implemented.</p><h3>Private local backups</h3>'
+        '<div data-settings-tile="backups" id="backups"><section><h2>Backup &amp; updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.2</strong></div><div class="settingsrow"><span>Update source</span><strong>GitHub main · verified development</strong></div><p class="muted">Only exact passing GitHub revisions with verified SHA-256 files can be installed. Disable automatic protection before installation. Backup restoration still requires the VM console.</p><div id="browser-update-status" role="status">Checking updater status…</div><div class="actions">'
+        + form(csrf, "start_update", hidden("mode", "check"), "Check for updates", "secondary", True).replace("<form ", '<form id="update-check-form" ', 1)
+        + ui_button("Install update", "install-update", True)
+        + '</div><details><summary>Update progress and details</summary><pre id="browser-update-log">No update operation recorded.</pre></details>'
+        + ui_details("install-update", "Install verified update", '<p class="warn">The controller will briefly restart. Automatic protection must be off. Review the configuration and verify receivers before enabling it again.</p>'
+            + form(csrf, "start_update", hidden("mode", "install") + hidden("revision", s.get("revision", "")) + field("current", "Current administrator password", "", "password") + check("confirm", "Install the latest verified GitHub main revision"), "Install update", "danger"))
+        + '<h3>Private local backups</h3>'
         + form(csrf, "backup", "", "Create backup", "", True)
         + form(csrf, "backups", "", "List backups", "secondary", True)
         + "</section></div></div></div>"
@@ -3254,6 +3339,29 @@ function route(){
  if(page==='events')document.dispatchEvent(new Event('ups-control-events-open'));
 }
 window.addEventListener('hashchange',route);route();
+const updateStatus=document.getElementById('browser-update-status'),updateForm=document.getElementById('update-check-form'),updateLog=document.getElementById('browser-update-log');
+if(updateStatus&&updateForm&&updateLog){
+ let updating=false;
+ async function updatePoll(){
+  if(selection!=='settings'||updating)return;
+  updating=true;
+  try{
+   const body=new URLSearchParams({action:'update_status',csrf:updateForm.elements.csrf.value});
+   const r=await fetch('/update-status',{method:'POST',body,credentials:'same-origin',cache:'no-store'});
+   if(r.status===401){location.reload();return;}
+   if(!r.ok)throw new Error('Update service unavailable');
+   const d=await r.json();
+   const lines={bootstrap:'Run one verified console update to enable website updates.',idle:'Ready to check GitHub.',running:'Update operation running. The website may restart.',failed:'Update operation failed. Review the details; no automatic retry.',complete:d.log.includes('UPDATE_AVAILABLE')?'Update available.':d.log.includes('UP_TO_DATE')?'Already up to date.':'Update operation completed. Review results.'};
+   updateStatus.textContent=lines[d.state]||'Update status unavailable.';
+   updateStatus.className=d.state==='failed'?'warn':d.state==='running'?'muted':'good';
+   updateLog.textContent=d.log||'No update operation recorded.';
+   updateForm.querySelector('button').disabled=d.busy||!d.available;
+   const install=document.querySelector('[data-dialog="install-update"]');if(install)install.disabled=d.busy||!d.available;
+  }catch{updateStatus.textContent='Waiting for controller response. If the website restarted, sign in again.';}
+  finally{updating=false;}
+ }
+ window.addEventListener('hashchange',updatePoll);updatePoll();setInterval(updatePoll,3000);
+}
 const dismiss=document.getElementById('ui-dismiss-result');if(dismiss)dismiss.addEventListener('click',()=>{const result=document.getElementById('ui-action-result');if(result)result.remove();});
 const modal=document.getElementById('ui-dialog'),slot=document.getElementById('ui-dialog-slot'),title=document.getElementById('ui-dialog-title');
 let moved=null,placeholder=null,trigger=null;
@@ -3727,10 +3835,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         token = self.token()
         csrf, initial = self.session_context()
         if not csrf:
-            if self.path in ("/probe", "/logs", "/shutdown-check"):
+            if self.path in ("/probe", "/logs", "/shutdown-check", "/update-status"):
                 return self.send("Session expired", 401, plain=True)
             return self.send("", 303, cookie=self.cookie(""), location="/login")
-        if self.path not in ("/action", "/probe", "/logs", "/shutdown-check"):
+        if self.path not in ("/action", "/probe", "/logs", "/shutdown-check", "/update-status"):
             return self.send("Not found", 404)
         if not hmac.compare_digest(csrf.encode(), f.pop("csrf", "").encode()):
             return self.send("Invalid or expired session / CSRF token", 403)
@@ -3745,6 +3853,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.ui_result_page = ui_action_route(action, f.pop("_ui_page", ""))
         if action == "save_management":
             f["client"] = self.client_address[0]
+        if self.path == "/update-status":
+            if action != "update_status":
+                return self.send("Invalid update status action.", 400, plain=True)
+            try:
+                return self.send(json.dumps(ui_rpc("update_status", {}), allow_nan=False), plain=True)
+            except (ValueError, OSError, KeyError):
+                return self.send("Update status temporarily unavailable.", 503, plain=True)
         if self.path == "/shutdown-check":
             if action != "shutdown_check":
                 return self.send("Invalid connection test action.", 400, plain=True)
@@ -3780,6 +3895,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send(message, 422, plain=True)
         if action in (
             "manual_shutdown",
+            "start_update",
             "enable_protection",
             "disable_protection",
             "password",
