@@ -13,7 +13,7 @@
 ## Actual shutdown on the disposable R620
 
 1. Schedule downtime and keep automatic protection off. Check the target's physical asset identity and IPv4 in the trusted console. For the first test enroll only the disposable R620. Move unrelated guests and verify independent BMC access.
-2. For an existing legacy enrollment follow [receiver replacement](LOCAL-APPLIANCE.md#receiver-replacement). Otherwise use Dashboard → **+ Add Proxmox**, save and run the connecting script on the R620 console. Confirm live authorization. Pin the HOST Ed25519 public key from that console.
+2. For an existing legacy enrollment follow [receiver replacement](LOCAL-APPLIANCE.md#receiver-replacement). Otherwise use Dashboard → **+ Add Proxmox**, save and run the connecting script on the R620 console. Confirm live authorization. Verify the HOST Ed25519 public key and SHA256 fingerprint from that console before pinning.
 3. In **Testing → Connection tests**, select **Verify** for this host. Confirm pinned key, authentication, receiver, shutdown capability, unauthorized-command rejection and blocked shell. Verification cannot request poweroff. Stop if capability is unavailable. Optionally observe the host with `journalctl -t pveups -f -n 0`.
 4. Open **Testing → Actual shutdown**. Select the R620, compare its IP with the independent console, type that exact IPv4 address, enter the current PVEUPS administrator password and check the authorization box. Press **Shut down selected node** once. This sends a real graceful poweroff request. A UPS, simulated outage, cluster, VM-host selection and stopped monitoring are unnecessary.
 5. Check **Testing → View test history**. A preflight failure means the shutdown command was not sent. An accepted request means the receiver returned success after systemctl accepted poweroff. Missing, late or invalid acknowledgments leave delivery unconfirmed. Never infer power state from the ACK, loss of SSH or ping. Do not resubmit until the outcome is independently established.
@@ -29,3 +29,11 @@
 - [ ] Verify concurrent dispatch, an unreachable target, optional VM host last, one incident across controller restart, no repeat after ambiguous delivery and independent power state of each intended target. Verify every unintended host stayed up.
 - [ ] Restore utility, restart systems, verify the incident clears only after consecutive healthy samples, confirm subsequent recovery and disable protection before reconfiguration.
 - [ ] Review firewall, certificate lifecycle, service separation, host sudo policy and rollback evidence. Record administrator approval before changing the channel. Publish no credentials, real addresses, console output containing secrets or raw appliance backups.
+
+## Required removal and recovery acceptance
+
+- [ ] Download and copy cleanup from an empty Nodes page. Verify the downloaded file matches the reviewed release. Confirm cancelling on the host changes nothing.
+- [ ] Remove unpinned, partially enrolled and unreachable nodes with confirmation. Verify the record, active targets, pending state, both key files, SSH pin and endpoint firewall permission disappear. Check polling continuity, protection disabled and historical evidence intact.
+- [ ] Check interrupted removal and recovery on a disposable controller. Confirm no queued request reaches a deleted or replacement enrollment. During the authorized shutdown test verify reporting for any overlapping request and reconcile power status independently.
+- [ ] On disposable legacy and production hosts test complete and partial installations, absent account, receiver and sudo rule, repeated cleanup, symbolic links, unexpected files and modified accounts. Verify unrelated keys, SSH policy, packages, VM data, storage, network, firewall, HA and quorum remain unchanged. Check sudoers and SSH validation and the legacy reload.
+- [ ] Replace the disposable host OS. Reuse its name and IP, confirm a new controller key pair, reject the wrong host fingerprint, verify the correct one independently and retry an interrupted enrollment. Recheck restricted access before authorizing protection.

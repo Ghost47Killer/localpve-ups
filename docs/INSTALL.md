@@ -21,12 +21,12 @@ clear
         sudo apt-get update
         sudo apt-get install -y curl ca-certificates python3
     fi
-    export PVEUPS_COMMIT=ae0f62b7704ec20a985f8100bc8616a5569ee029
+    export PVEUPS_COMMIT=0b90eb0243866dbc9c7563addd4c3a35cbde6f06
     REPO=Ghost47Killer/localpve-ups
     WORK=$(mktemp -d)
     trap 'rm -rf -- "$WORK"' EXIT
     curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 60 \
-        "https://api.github.com/repos/$REPO/actions/runs/49179620502" -o "$WORK/ci.json"
+        "https://api.github.com/repos/$REPO/actions/runs/49184706305" -o "$WORK/ci.json"
     python3 -I - "$WORK/ci.json" "$PVEUPS_COMMIT" "$REPO" <<'PY'
 import json,sys
 d=json.load(open(sys.argv[1]))
@@ -39,7 +39,7 @@ PY
     curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 120 \
         "https://raw.githubusercontent.com/$REPO/$PVEUPS_COMMIT/pveups-install.sh" \
         -o "$WORK/pveups-install.sh"
-    printf '%s  %s\n' '3866fe191a5a6c977d238f83ae693b492a6a51104375b840fc61d7ce74fe8f6e' "$WORK/pveups-install.sh" |
+    printf '%s  %s\n' 'fe0991c11587d87a5f83956e8cee71acda430cca4c9886f914d64257f3c9d411' "$WORK/pveups-install.sh" |
         sha256sum --strict -c -
     bash -n "$WORK/pveups-install.sh"
     bash "$WORK/pveups-install.sh" install </dev/tty
@@ -57,3 +57,23 @@ Follow [monitoring setup](UPS-ONLY.md) and [acceptance](VALIDATION.md). Use the 
 A managed or partially installed appliance is refused. Ordinary fresh deployment errors trigger cleanup of newly created application files, accounts, units and firewall, with forwarding restored where possible. Packages and SSH may remain installed. Interruption, reboot or failed cleanup can leave partial state. Inspect from the VM console with `sudo systemctl status pveups-firewall pveups-web pveups-web-broker.socket pveups` and `sudo nft list table inet pveups_guard`. A monitor with no UPS can be inactive.
 
 For a lost web password use `sudo /usr/bin/python3 -I /usr/local/libexec/pveups.py reset-web-password`. To recover a mistaken allowlist use the VM console, stop the web service and monitor, back up `/etc/pveups-web/settings.json` privately, correct its clients field with sudoedit, then run `sudo /usr/bin/python3 -I /usr/local/libexec/pveups.py firewall-apply` and start the web service. Review protection before resuming monitoring. On incomplete deployment, restore the pre-install snapshot instead of deleting management markers or flushing nftables.
+
+## Remove and re-enroll a node
+
+1. Open **Protection → Nodes → Manage** for the intended IPv4 address. If the enrollment dialog is open, expand **Other node settings**. Check the removal confirmation and choose **Remove node**. This works even if the host is offline, enrollment failed or no pin exists. UPS polling keeps its current state. Automatic protection turns off for the whole inventory.
+2. Check the result. A shutdown already dispatched may still power off the host. Check its console or BMC and Testing history before taking further action. If removal is pending, check controller storage and firewall health and refresh to resume. Leave the removal marker in place.
+3. **The host can still have authorized files.** Under **Protection → Nodes → Host cleanup**, use **Copy cleanup command** or **Download cleanup script**, even with no nodes. Transfer the [standalone script](../tools/pveups-host-cleanup.sh) privately. On the intended Proxmox root console paste the complete command or run the following from the download directory.
+
+```bash
+bash pveups-host-cleanup.sh
+```
+
+4. Verify the physical host identity before typing `REMOVE`. The script has no controller address or target binding. It checks both ordinary and old lab enrollments. It needs the installed Python 3 and local system tools only. Review all conflicts, including missing validators. Resolve unexpected contents manually and rerun after an interruption. Validate SSH access from a second session before leaving the console.
+5. Add the same hostname and IPv4 again. PVEUPS generates a fresh dedicated controller key pair. Run the new connecting script on that host. For an interrupted attempt, clean partial host files and retry **Generate connecting script**. Remove and add the record again to discard a damaged controller key.
+6. Enter the HOST Ed25519 public key and the complete `SHA256:…` fingerprint printed on the trusted console. Independently compare the fingerprint using the command below. Confirm it and choose **Pin & verify**. After OS replacement treat the key as new. Investigate any unexplained change before accepting it.
+
+```bash
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+Review all remaining nodes and re-enable automatic protection explicitly when ready. Retire obsolete downloaded enrollment scripts securely. Do not reinstall an old authorization from a backup.

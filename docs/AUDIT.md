@@ -1,6 +1,6 @@
 # v1.0.0 engineering and security review
 
-Baseline [9dc74c5](https://github.com/Ghost47Killer/localpve-ups/commit/9dc74c5b47ade921c911c339725aa761c56834cb) included archived installers, two historical web sources, 19 incremental migrations, a reconstructed fresh installer and a channel pinned independently of main. The production payload at [ae0f62b](https://github.com/Ghost47Killer/localpve-ups/commit/ae0f62b7704ec20a985f8100bc8616a5569ee029) replaces the runtime build chain. This review covers the public repository. Neither the private appliance filesystem nor physical infrastructure was available for inspection.
+Baseline [9dc74c5](https://github.com/Ghost47Killer/localpve-ups/commit/9dc74c5b47ade921c911c339725aa761c56834cb) included archived installers, two historical web sources, 19 incremental migrations, a reconstructed fresh installer and a channel pinned independently of main. The production payload at [0b90eb0](https://github.com/Ghost47Killer/localpve-ups/commit/0b90eb0243866dbc9c7563addd4c3a35cbde6f06) replaces the runtime build chain. This review covers the public repository. Neither the private appliance filesystem nor physical infrastructure was available for inspection.
 
 ## Findings and disposition
 
@@ -16,7 +16,8 @@ Severity describes impact before correction. Several findings were risks created
 | High | Fixed SNMP port, broad endpoint egress, unrestricted temporary DNS and forced legacy algorithms in a diagnostic. | Per-address and port rules scoped to monitor UID, timed probe pairs, resolver and user limits, updater cleanup timer, saved SNMP profiles only. The current browser must remain in the allowlist. |
 | High | Invalid, old or unavailable data could be mistaken for current readings. | Validate readings, consume controller timestamps, expire stale values and hide readings during refresh failures. Separate telemetry generations across monitor reconfiguration. |
 | High | Reconstructing the application from historical patches was fragile across installation lineages. The old updater rejected production versions. | Install canonical files. Upgrade known 0.5.4 data layouts under locks with backups, nftables preflight, service checks and rollback. The launcher accepts ordered major releases and rejects unknown or descending paths. |
-| High | Removing the wrong enrollment or trusting mutable host identity would expose real power control. | Per-node Ed25519 keys, strict host pins, exact source and target, root-managed forced login shell and narrowly checked sudo policy. Removal checks known receiver contents and matching enrollment. |
+| High | Removing the wrong enrollment or trusting mutable host identity would expose real power control. | Per-node Ed25519 keys, strict host pins, exact source and target, root-managed forced login shell and narrowly checked sudo policy. Offline cleanup verifies managed artifacts independently of the controller. |
+| High | Removing a record previously retained credentials and required prior remote cleanup. A running monitor could retain stale targets. | Journal removal, block dispatch, wait for active sends, remove both key files and the pin, rebuild the firewall and require a fresh fingerprint after replacement. |
 | Medium | Duplicate request headers, unbounded interpretation of malformed CSRF values and management lock placement warranted hardening. | Reject duplicate Host, Origin and length headers and transfer encodings. Compare CSRF as bytes. Use a root-directory broker lock and constrain status fields. |
 | Medium | The Testing panel mixed simulations and SSH delivery, and exposed raw protocol output. | Separate connection checks, isolated virtual cases and an explicit actual-shutdown form. Technical details expand on demand. Test reports and real incidents remain separate. |
 | Medium | Host placement was required for unrelated operations. | Optional host-last ordering. Other targets receive concurrent requests. Standalone operation needs no cluster changes. |
@@ -31,18 +32,19 @@ Severity describes impact before correction. Several findings were risks created
 
 ## Regression evidence
 
-[GitHub workflow for the application commit](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49179620502). The push run passed. The workflow uses checkout v6.1.0 pinned by commit with Node 24. It validates the generated firewall in an isolated network namespace. No physical shutdown is part of CI.
+[GitHub workflow for the application commit](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49184706305). The push run passed. The workflow uses checkout v6.1.0 pinned by commit with Node 24. It validates the generated firewall in an isolated network namespace. No physical shutdown is part of CI.
 
 | Scope | Local result |
 | --- | --- |
 | Core self-tests, including generated receiver with inert sudo and logger | 29 passed |
 | Web self-tests, including real loopback TLS and broker protocol isolation | 10 passed |
 | Release tests for authorization, monitoring, saved profiles, persistence, migration and rollback | 23 passed |
+| Controller removal and offline host recovery, including interrupted and overlapping operations | 12 passed |
 | Historical test executions across successive builds | 677 passed, including repeated tests |
 | Virtual scenarios | 14 checked within the release tests |
 | Authenticated browser suites | 5 passed across 0.5.1 through 1.0.0 |
-| Manifest | 41 files verified |
-| Remote installer | Download matched local bytes and pinned payload self-tests passed. The source archive passed all 41 manifest entries. The installer gate accepted a matching success and rejected seven mismatched workflow fixtures |
+| Manifest | 43 files verified |
+| Remote installer | Download matched local bytes and pinned payload self-tests passed. The source archive passed all 43 manifest entries. The installer gate accepted a matching success and rejected seven mismatched workflow fixtures |
 
 ## Additional local integration checks
 

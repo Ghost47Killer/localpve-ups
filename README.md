@@ -5,10 +5,11 @@ PVEUPS monitors network UPS devices from a dedicated Debian 13 VM and requests g
 **This build can power off real hosts.** Monitoring starts when you save the first UPS. Automatic protection requires separate authorization. Physical acceptance is pending and the [approved update channel](release-channel.json) remains at v0.5.4.
 
 - [Install on a new VM](docs/INSTALL.md#fresh-installation--copy-and-paste)
-- [Upgrade v0.5.4 and replace legacy receivers](docs/LOCAL-APPLIANCE.md)
+- [Remove and re-enroll nodes](docs/INSTALL.md#remove-and-re-enroll-a-node) · [Offline host cleanup](tools/pveups-host-cleanup.sh)
+- [Upgrade v0.5.4 or an earlier v1.0.0 build](docs/LOCAL-APPLIANCE.md)
 - [Configure monitoring and shutdown policy](docs/UPS-ONLY.md)
 - [Perform the R620 shutdown and physical acceptance checks](docs/VALIDATION.md)
 - [Security boundaries](docs/SECURITY.md) · [Engineering audit](docs/AUDIT.md) · [Changelog](CHANGELOG.md)
-- [Verified application run](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49179620502) · [Developer handoff](ai/ACTIVE-HANDOFF.md)
+- [Verified application run](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49184706305) · [Developer handoff](ai/ACTIVE-HANDOFF.md)
 
 For approved updates, run `clear` followed by `bash ~/pveups-update.sh` from the VM administrator account. Keep deployment keys, enrollment scripts, configuration, backups and operator evidence private.

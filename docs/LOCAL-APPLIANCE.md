@@ -13,12 +13,12 @@ The channel remains at **0.5.4** until physical acceptance. A v1 installation ah
 
 The launcher validates ordered version history, a 40-character commit, successful push workflow and checksums from that commit. It closes download access before migration. Historical migrations in [updates](../updates/) remain available for local versions from 0.3.2 through 0.5.4. Upgrade and verify the old appliance at 0.5.4 before moving to 1.0.0. Future production releases must include a complete payload and a migration that explicitly supports their incoming versions.
 
-## Direct v0.5.4 to v1.0.0 deployment
+## Direct deployment from v0.5.4 or an earlier v1.0.0 build
 
-This is the controlled deployment path before channel promotion. Use a maintenance window, a tested private VM snapshot, a trusted VM console and independent access to each host. Keep UPS monitoring available elsewhere during service interruption. Disable old cluster protection and save the original connecting and rollback scripts. Do not enroll live hosts from a legacy controller.
+This is the controlled deployment path before channel promotion. Use a maintenance window, a tested private VM snapshot, a trusted VM console and independent access to each host. Keep UPS monitoring available elsewhere during service interruption. Disable automatic protection and finish any pending controller removal. Do not enroll live hosts from a legacy controller.
 
-1. Verify the [pinned regression run](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49179620502) passed on commit `ae0f62b7704ec20a985f8100bc8616a5569ee029`. On a trusted workstation obtain [that exact source archive](https://github.com/Ghost47Killer/localpve-ups/archive/ae0f62b7704ec20a985f8100bc8616a5569ee029.tar.gz). Extract and transfer the repository privately to the VM. Keep the default-deny firewall in place.
-2. From the extracted directory, run the following block as the normal sudo administrator. It verifies the pinned manifest, tests the new application, migrates both supported 0.5.4 lineages and installs the launcher for future updates.
+1. Verify the [pinned regression run](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49184706305) passed on commit `0b90eb0243866dbc9c7563addd4c3a35cbde6f06`. On a trusted workstation obtain [that exact source archive](https://github.com/Ghost47Killer/localpve-ups/archive/0b90eb0243866dbc9c7563addd4c3a35cbde6f06.tar.gz). Extract and transfer the repository privately to the VM. Keep the default-deny firewall in place.
+2. From the extracted directory, run the following block as the normal sudo administrator. It verifies the pinned manifest, tests the new application, migrates either supported 0.5.4 lineage or refreshes an earlier v1.0.0 installation and installs the launcher for future updates.
 
 ```bash
 clear
@@ -29,10 +29,11 @@ clear
     systemd-detect-virt --vm --quiet
     grep -qx 'VERSION_ID="13"' /etc/os-release
     grep -qx 'ID=debian' /etc/os-release
-    echo '3061538b859e3f54ac56d63ee53eae99352f3f426451baaf668f27ab2c0be66b  SHA256SUMS' | sha256sum --strict -c -
+    echo '604b45ad65777f0f55e74e49f6e7ef5434fddca2a7a310b6dfeb00ca7226cb10  SHA256SUMS' | sha256sum --strict -c -
     sha256sum --strict -c SHA256SUMS
     bash pveups-install.sh --self-test
-    sudo -- /usr/bin/python3 -I updates/pveups-upgrade.py 0.5.4-local-lab-web 1.0.0
+    previous=$(sudo cat /etc/pveups/.managed)
+    sudo -- /usr/bin/python3 -I updates/pveups-upgrade.py "$previous" 1.0.0
     if [[ -f ~/pveups-update.sh ]]; then
         cp --backup=numbered ~/pveups-update.sh ~/pveups-update.sh.previous
     fi
@@ -46,9 +47,7 @@ clear
 
 ## Receiver replacement
 
-In Protection → Proxmox nodes → Manage, retain the original scripts. Use **Rollback / disconnect** on the correct trusted host console. The new rollback checks the target, source, key, account, directory contents, sudo rule and known receiver contents. If the installation differs, stop and inspect it with the original enrollment material. Keep the controller record for re-enrollment.
-
-Generate **Install / connecting script** on the upgraded controller, inspect it and execute on that same Proxmox console. Confirm authorization for real shutdown. Save the new rollback script. Pin the host Ed25519 public key from the console and verify again. No SSH daemon reload, HA edit or quorum change is required. To reverse a receiver upgrade disable protection, disconnect the new enrollment, then use the saved original script if restoring the original controller.
+Use the [removal and re-enrollment procedure](INSTALL.md#remove-and-re-enroll-a-node). Controller removal works independently of the host. Run the standalone cleanup on the trusted host console even if the original enrollment script is lost. Generate a fresh enrollment, verify the fingerprint and check the receiver before enabling protection.
 
 ## Rollback
 

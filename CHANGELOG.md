@@ -2,6 +2,8 @@
 
 ## 1.0.0 — live shutdown, physical acceptance pending
 
+- Added confirmed controller removal with dispatch synchronization, recovery on interruption and key deletion. UPS monitoring continues. Protection turns off.
+- Added standalone offline Proxmox cleanup, empty-inventory copy and download, fresh keys on re-enrollment and required SHA256 verification for new or changed pins. Earlier v1.0.0 builds can use the direct upgrade.
 - Added authorized real graceful poweroff for one selected node or all verified nodes under the ANY UPS policy. New receiver protocol, harmless capability checks, legacy detection, optional host-last delivery and durable intent before dispatch.
 - Separated default-on monitoring from explicit protection. Unified SNMP configuration and read-only probing across security levels and ports. Consolidated Testing, added dashboard shortcuts and improved telemetry expiry.
 - Replaced the fresh source reconstruction chain with canonical Python files. Added a version-aware launcher, 0.5.4 migration, rollback and service checks. Scoped firewall access and added CI checks.
