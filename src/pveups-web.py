@@ -882,6 +882,50 @@ def testing_panel(csrf, s):
     return p
 
 
+def ensure_cluster(d, name):
+    if not isinstance(name, str):
+        fail("Invalid cluster ID/name.")
+    name = name.strip()
+    if not name:
+        return ""
+    if not core().valid_cluster_name(name):
+        fail("Cluster ID/name: 1–40 letters, digits, spaces, dots, hyphens or underscores; start with a letter or digit.")
+    groups = d.setdefault("clusters", {})
+    if name not in groups:
+        # New inline groups are native/independent until coordinated topology is explicitly reviewed.
+        groups[name] = dict(mode="independent", deadline=180, reserve=60, fallback="hold", outside=False)
+    return name
+
+
+def save_node_assignments(d, f):
+    if not d.get("revision") or f.get("revision") != d["revision"]:
+        fail("Configuration changed. Refresh the node inventory before saving assignments.")
+    try:
+        rows = json.loads(f.get("assignments", ""))
+    except (ValueError, TypeError):
+        fail("Invalid node assignments.")
+    if not isinstance(rows, list) or len(rows) != len(d["nodes"]) or not rows:
+        fail("Submit all current nodes together.")
+    nodes = {n["ip"]: n for n in d["nodes"]}
+    available = {u["ip"] for u in d["ups"]}
+    seen = set()
+    for row in rows:
+        if not isinstance(row, list) or len(row) != 4:
+            fail("Invalid node assignment row.")
+        ip, group, scope, selected = row
+        if not isinstance(ip, str) or ip not in nodes or ip in seen:
+            fail("Unknown or duplicate node. Refresh the inventory.")
+        if scope not in ("all", "selected") or not isinstance(selected, list) or any(not isinstance(a, str) for a in selected):
+            fail("Invalid UPS selection.")
+        if len(set(selected)) != len(selected) or not set(selected) <= available or (scope == "selected" and not selected):
+            fail("Select at least one registered UPS, or explicitly choose All UPS devices.")
+        seen.add(ip)
+        nodes[ip]["cluster"] = ensure_cluster(d, group)
+        nodes[ip]["ups_ips"] = sorted(selected) if scope == "selected" else []
+    save_config(d)
+    return "Node assignments saved together. Automatic protection is off; review and enable it again."
+
+
 def perform(action, f):
     # Only this closed dispatch is callable by the separate web account.
     if action != "password" and setup_required(auth_record()):
@@ -997,16 +1041,18 @@ def perform(action, f):
         if name not in d.get("clusters", {}) or c.cluster_mode(d, name) != "coordinated":
             fail("Select a coordinated cluster.")
         return monitor_command("verify-cluster", name, timeout=45)
+    if action == "save_assignments":
+        return save_node_assignments(d, f)
     if action == "save_cluster":
         name = f.get("name", "").strip()
         groups = d.setdefault("clusters", {})
         if f.get("create") == "yes":
-            if not re.fullmatch(r"[1-9][0-9]{0,3}", name):
-                fail("Enter a cluster number from 1 to 9999, without leading zeros.")
+            if not c.valid_cluster_name(name):
+                fail("Enter a valid cluster ID/name.")
             if name in groups:
-                fail("That cluster number already exists. Edit the existing group.")
+                fail("That cluster ID/name already exists. Edit the existing group.")
         elif name not in groups:
-            fail("Create a numbered cluster first.")
+            fail("Create a cluster first.")
         groups[name] = dict(mode=f.get("mode", ""),
             deadline=c.number(f.get("deadline", 180), 30, 240), reserve=c.number(f.get("reserve", 60), 30, 300),
             fallback=f.get("fallback", "hold"), outside=f.get("outside") == "yes")
@@ -1031,11 +1077,11 @@ def perform(action, f):
             "hostkey": old.get("hostkey", ""),
             "enrollment_id": old.get("enrollment_id", secrets.token_hex(16)),
         }
-        n["cluster"] = f.get("cluster", old.get("cluster", ""))
+        n["cluster"] = ensure_cluster(d, f.get("cluster", old.get("cluster", "")))
         n["late_guests"] = f.get("late_guests") == "yes" if "policy_mode" in f else old.get("late_guests", False)
         n["policy_mode"] = f.get("policy_mode", old.get("policy_mode", "global"))
         if "ups_assignment" in f:
-            scope = f["ups_assignment"]
+            scope = "all" if f.get("all_ups") == "yes" else f["ups_assignment"]
             available = {u["ip"] for u in d["ups"]}
             selected = [addr(k.removeprefix("assigned_ups_")) for k, v in f.items()
                         if k.startswith("assigned_ups_") and v == "yes"]
@@ -1183,7 +1229,7 @@ def broker():
             ):
                 fail("Invalid request.")
             if any(
-                not isinstance(k, str) or not isinstance(v, str) or len(v) > 4096
+                not isinstance(k, str) or not isinstance(v, str) or len(v) > (16384 if req["action"] == "save_assignments" and k == "assignments" else 4096)
                 for k, v in req["fields"].items()
             ):
                 fail("Invalid field.")
@@ -1713,7 +1759,12 @@ main{padding:12px}
 #nodes td:last-child .actions{justify-content:flex-end}
 .ups-assignment{border:1px solid var(--line);border-radius:6px;padding:10px;margin:10px 0;min-width:0}
 .ups-assignment legend{font-weight:600;padding:0 5px}
-.ups-assignment label{overflow-wrap:anywhere}
+.ups-assignment label{overflow-wrap:anywhere;display:flex;align-items:center;gap:8px;margin:5px 0}
+.ups-assignment input[type=checkbox]{width:auto;flex:none}
+.summary-link{display:block;color:inherit;text-decoration:none;cursor:pointer}
+.summary-link:hover,.summary-link:focus-visible{border-color:var(--blue)}
+#assignment-table select{min-width:120px}
+.inline-ups{min-width:150px}.inline-ups summary{cursor:pointer}.inline-ups .ups-assignment{min-width:190px}
 .cluster-card{margin:10px 0;padding:12px;border:1px solid var(--line);border-radius:8px}
 .allowlist-row{display:flex;align-items:end;gap:8px;margin:5px 0}
 .allowlist-row label{flex:1;min-width:0;margin:0}
@@ -2063,18 +2114,20 @@ def ups_form(csrf, u=None, version="3"):
     return out.replace("</form>", '<pre class="local-probe-result" hidden></pre></form>', 1)
 
 
-def ups_assignment_fields(n, s):
+def ups_assignment_fields(n, s, compact=False):
     selected = set(n.get("ups_ips", []))
-    out = '<fieldset class="ups-assignment"><legend>Attached UPS devices</legend>'
-    out += select("ups_assignment", "UPS trigger scope",
-                  [("all", "All UPS devices (ANY)"), ("selected", "Selected UPS devices only")],
-                  "selected" if selected else "all")
-    out += '<p class="muted">Select the UPS units supplying this node. In Selected mode, any attached UPS can trigger its policy. All mode includes future UPS devices.</p>'
+    all_mode = not selected
+    out = '<fieldset class="ups-assignment" data-ups-picker><legend>Attached UPS devices</legend>'
+    out += hidden("ups_assignment", "selected")
+    out += check("all_ups", "All registered UPS devices (includes future devices)", all_mode)
     for u in s.get("ups", []):
-        out += check("assigned_ups_" + u["ip"], u["name"] + " · " + u["ip"], u["ip"] in selected)
+        title = " · ".join(x for x in (u["name"], u.get("brand", ""), u["ip"]) if x)
+        out += check("assigned_ups_" + u["ip"], title, all_mode or u["ip"] in selected)
     if not s.get("ups"):
         out += '<p class="muted">No UPS devices configured. Add a UPS first.</p>'
-    return out + '<p class="muted">A coordinated cluster shuts down as a group when an enabled member reaches its assigned UPS threshold.</p></fieldset>'
+    if not compact:
+        out += '<p class="muted">Any attached UPS can trigger the node policy; coordinated clusters shut down as a group.</p>'
+    return out + '</fieldset>'
 
 
 def ups_assignment_label(n, s):
@@ -2088,8 +2141,6 @@ def ups_assignment_label(n, s):
 def node_form(csrf, n=None, s=None):
     n = n or {}
     s = s or {}
-    groups = [("", "Standalone (no cluster)")] + [(k, "Cluster " + k) for k in cluster_order(s)]
-
     p = s.get("policy", POLICY)
     return form(
         csrf,
@@ -2097,8 +2148,8 @@ def node_form(csrf, n=None, s=None):
         '<div class="grid">'
         + field("name", "Node name", n.get("name", ""))
         + field("ip", "Proxmox IPv4", n.get("ip", ""))
-        + select("cluster", "Cluster number / group", groups, n.get("cluster", ""))
-        + '<p class="muted">Create a cluster below the Proxmox inventory, then assign the same number to each member.</p>'
+        + field("cluster", "Cluster ID / Name", n.get("cluster", ""), required=False, placeholder="Blank = standalone").replace('<input name="cluster"', '<input list="cluster-suggestions" maxlength="40" name="cluster"', 1)
+        + '<p class="muted">Enter any valid ID/name or choose a suggestion. New groups start in independent mode.</p>'
         + select("policy_mode", "Automatic policy", [("global", "Global thresholds"), ("custom", "Node thresholds"), ("disabled", "Monitor only")], n.get("policy_mode", "global"))
         + field("charge", "Node battery threshold (%)", n.get("charge", p["charge"]), "number")
         + field("runtime", "Node runtime threshold (minutes)", n.get("runtime", p["runtime"]), "number")
@@ -2176,7 +2227,7 @@ def ui_action_route(action, requested=""):
         ("testing", ("testing_run", "testing_history", "manual_shutdown")),
         ("events", ("logs",)),
         ("ups", ("save_ups", "remove_ups")),
-        ("nodes", ("save_node", "remove_node", "enroll", "download_cleanup", "pin", "save_cluster", "remove_cluster", "verify_cluster")),
+        ("nodes", ("save_node", "save_assignments", "remove_node", "enroll", "download_cleanup", "pin", "save_cluster", "remove_cluster", "verify_cluster")),
         ("policy", ("enable_protection", "disable_protection")),
         ("settings", ("save_management", "save_ssh", "backup", "backups", "password")),
     ]:
@@ -2258,7 +2309,7 @@ def cluster_form(csrf, name="", spec=None):
     if not isinstance(spec, dict):
         spec = dict(mode="independent" if spec == "independent" else "coordinated", deadline=180, reserve=60, fallback="hold", outside=False)
     fields = (hidden("name", name) if name else hidden("create", "yes")
-              + field("name", "Cluster number (1–9999)", placeholder="1"))
+              + field("name", "Cluster ID / Name", placeholder="HomeLab"))
     fields += select("mode", "Shutdown policy", [("coordinated", "Coordinated (guests first, then hosts)"), ("independent", "Independent nodes; native manual cluster shutdown")], spec["mode"])
     fields += field("deadline", "Guest verification deadline (seconds; 30–240)", spec.get("deadline", 180), "number")
     fields += field("reserve", "UPS remaining runtime reserve (seconds; 30–300)", spec.get("reserve", 60), "number")
@@ -2282,7 +2333,7 @@ def cluster_panel(csrf, s):
         if not members:
             out += form(csrf, "remove_cluster", hidden("name", name) + check("confirm", "Confirm removal"), "Remove empty cluster", "danger")
         out += "</section>"
-    return out + "<h3>Add numbered cluster</h3>" + cluster_form(csrf) + "</section>"
+    return out + ui_button("Add cluster ID", "add-cluster") + "</section>"
 
 
 def dashboard_nodes(s):
@@ -2357,11 +2408,11 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + "</div></div>"
     )
     out += (
-        '<div class="grid summary-grid"><div class="tile"><small>UPS online / configured</small><div class="metric" id="online-count">— / '
+        '<div class="grid summary-grid"><a class="tile summary-link" href="#ups"><small>UPS online / configured</small><div class="metric" id="online-count">— / '
         + str(len(s["ups"]))
-        + '</div></div><div class="tile"><small>Proxmox nodes</small><div class="metric">'
+        + '</div></a><a class="tile summary-link" href="#nodes"><small>Proxmox nodes</small><div class="metric">'
         + str(len(s["nodes"]))
-        + '</div></div><div class="tile"><small>Monitoring</small><div class="metric" id="monitor-mode">'
+        + '</div></a><div class="tile"><small>Monitoring</small><div class="metric" id="monitor-mode">'
         + esc("Active" if s["monitor"] else "Stopped")
         + '</div></div><div class="tile"><small>Firewall</small><div id="dashboard-firewall" class="metric '
         + ("good" if s["firewall"] else "critical")
@@ -2371,7 +2422,6 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     )
     out += (
         '<div class="grid ups-grid" id="local-live-telemetry" aria-live="polite"></div><p class="muted small" id="local-telemetry-note">Loading live readings…</p>'
-        + ui_legend()
     )
     out += dashboard_nodes(s)
     out += (
@@ -2511,8 +2561,9 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     )
     out += (
         '<div data-subpage="nodes" id="nodes"><section><div class="panelhead"><h2>Proxmox management</h2>'
-        + ui_button("Add node", "add-node", True)
-        + '</div><div class="tablewrap"><table><thead><tr><th>Node</th><th>IP address</th><th>Role</th><th>Enrollment</th><th>Actions</th></tr></thead><tbody>'
+        + '<div class="actions">' + ui_button("Add cluster ID", "add-cluster") + ui_button("Add node", "add-node", True) + '</div>'
+        + '</div><datalist id="cluster-suggestions">' + "".join('<option value="' + esc(k) + '"></option>' for k in cluster_order(s)) + '</datalist>'
+        + '<div class="tablewrap"><table id="assignment-table"><thead><tr><th>Node</th><th>IP address</th><th>Cluster ID / Name</th><th>Attached UPS</th><th>Role</th><th>Enrollment</th><th>Actions</th></tr></thead><tbody>'
     )
     dialogs = ""
     for n in s["nodes"]:
@@ -2527,11 +2578,12 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             else ""
         )
         out += (
-            "<tr><td>"
+            '<tr data-assignment-node="' + esc(a) + '"><td>'
             + esc(n["name"])
-            + "<br><small>" + esc(n.get("cluster") or "Standalone") + " · " + esc(n.get("policy_mode", "global")) + "</small><br><small>" + esc(ups_assignment_label(n, s)) + " · " + esc(str(n.get("charge", s["policy"]["charge"]))) + "% / " + esc(str(n.get("runtime", s["policy"]["runtime"]))) + " min</small></td><td>"
+            + "<br><small>" + esc(n.get("policy_mode", "global")) + " · " + esc(str(n.get("charge", s["policy"]["charge"]))) + "% / " + esc(str(n.get("runtime", s["policy"]["runtime"]))) + " min</small></td><td>'
             + esc(a)
-            + "</td><td>"
+            + "</td><td>" + select("cluster", "Cluster", [("", "Standalone")] + [(k, k) for k in cluster_order(s)], n.get("cluster", ""))
+            + '</td><td><details class="inline-ups"><summary>' + esc(ups_assignment_label(n, s)) + '</summary>' + ups_assignment_fields(n, s, compact=True) + '</details></td><td>"
             + ("VM host · last" if n["local"] else "Parallel")
             + "</td><td>"
             + (
@@ -2588,8 +2640,9 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         )
     out += (
         "</tbody></table></div>"
-        + ("" if s["nodes"] else '<p class="empty">No nodes configured.</p>')
+        + (form(csrf, "save_assignments", hidden("revision", s.get("revision", "")) + hidden("assignments", "") + '<p class="muted">Save all cluster and UPS assignments together. Automatic protection resets to off.</p>', "Save assignments").replace("<form ", '<form id="assignment-form" ', 1) if s["nodes"] else '<p class="empty">No nodes configured.</p>')
         + "</section>"
+        + ui_details("add-cluster", "Add cluster ID / Name", cluster_form(csrf, spec=dict(mode="independent", deadline=180, reserve=60, fallback="hold", outside=False)))
         + dialogs
         + ui_details("add-node", "Add Proxmox node", node_form(csrf, s=s))
         + cluster_panel(csrf, s)
@@ -3056,6 +3109,28 @@ if(shutdownDialog){
  form.addEventListener('submit',e=>{
   if(!shutdownDialog.open||sending||e.submitter!==submit||form.elements.review.value!=='yes'){e.preventDefault();return;}
   sending=true;form.elements.confirm.value='yes';submit.disabled=true;
+ });
+}
+function refreshUpsPicker(picker){
+ const all=picker.querySelector('[name=all_ups]');
+ const choices=Array.from(picker.querySelectorAll('[name^=assigned_ups_]'));
+ for(const choice of choices){choice.disabled=all.checked;if(all.checked)choice.checked=true;}
+}
+for(const picker of document.querySelectorAll('[data-ups-picker]')){
+ refreshUpsPicker(picker);
+ picker.addEventListener('change',()=>refreshUpsPicker(picker));
+}
+const assignmentForm=document.getElementById('assignment-form');
+if(assignmentForm){
+ assignmentForm.addEventListener('submit',event=>{
+  const rows=[];
+  for(const row of document.querySelectorAll('#assignment-table [data-assignment-node]')){
+   const all=row.querySelector('[name=all_ups]').checked;
+   const selected=Array.from(row.querySelectorAll('[name^=assigned_ups_]:checked')).map(i=>i.name.slice('assigned_ups_'.length));
+   if(!all&&!selected.length){event.preventDefault();window.alert('Select at least one UPS for '+row.dataset.assignmentNode+' or choose All registered UPS devices.');return;}
+   rows.push([row.dataset.assignmentNode,row.querySelector('[name=cluster]').value,all?'all':'selected',all?[]:selected]);
+  }
+  assignmentForm.elements.assignments.value=JSON.stringify(rows);
  });
 }
 const allowEditor=document.getElementById('allowlist-editor');
