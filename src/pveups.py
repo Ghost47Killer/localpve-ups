@@ -36,24 +36,11 @@ FWUNIT = Path("/etc/systemd/system/pveups-firewall.service")
 LOG = logging.getLogger("pveups")
 OIDS = {"battery_status": "2.1", "seconds": "2.2", "runtime": "2.3", "charge": "2.4", "source": "4.1"}
 PREFIX = ".1.3.6.1.2.1.33.1."
-RECEIVER = """#!/bin/sh
-# Forced login shell. Legacy requests always remain inert.
-PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH
-reject() { /usr/bin/logger -t pveups -- 'Rejected unauthorized SSH request'; printf 'PVEUPS_REJECTED\n'; exit 126; }
-[ "$#" -eq 2 ] && [ "$1" = '-c' ] && [ "$2" = 'pveups-receiver' ] || reject
-case "${SSH_ORIGINAL_COMMAND-}" in check|capabilities-v1|pveups-poweroff-v1) ;; *) reject;; esac
-/usr/bin/sudo -n -l -- /usr/bin/systemctl poweroff >/dev/null 2>&1 || { printf 'PVEUPS_SUDO_DENIED\n'; exit 1; }
-if [ "$SSH_ORIGINAL_COMMAND" = check ]; then
-    /usr/bin/logger -t pveups -- 'Authenticated check; sudo policy matched' || exit 1
-    printf 'PVEUPS_CHECK_SAFE\n'
-elif [ "$SSH_ORIGINAL_COMMAND" = capabilities-v1 ]; then
-    printf 'PVEUPS_CAP_GRACEFUL_V1\n'
-elif [ "$SSH_ORIGINAL_COMMAND" = pveups-poweroff-v1 ]; then
-    /usr/bin/logger -t pveups -- 'Authorized graceful poweroff requested' || exit 1
-    /usr/bin/sudo -n -- /usr/bin/systemctl poweroff </dev/null >/dev/null 2>&1 || exit 1
-    printf 'PVEUPS_ACCEPTED_V1\n'
-fi
-"""
+RECEIVER_V1_SHA = "9d0b1098014c5d9ce19b8d1c79b49ae127d6c8e6359230c422e1f35abe3b365c"
+SUDO_COMMANDS = ["/usr/bin/systemctl poweroff","/usr/bin/systemd-run --unit=pveups-guest-stop.service --collect --no-block /usr/bin/pvenode stopall --force-stop 0 --timeout 120","/usr/bin/pvesh get /nodes/localhost/qemu --output-format json","/usr/bin/pvesh get /nodes/localhost/lxc --output-format json","/usr/bin/pvesh get /cluster/status --output-format json","/usr/bin/pvesh get /cluster/ha/resources --output-format json"]
+SUDO_RULE = "pveups ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff, /usr/bin/systemd-run --unit=pveups-guest-stop.service --collect --no-block /usr/bin/pvenode stopall --force-stop 0 --timeout 120, /usr/bin/pvesh get /nodes/localhost/qemu --output-format json, /usr/bin/pvesh get /nodes/localhost/lxc --output-format json, /usr/bin/pvesh get /cluster/status --output-format json, /usr/bin/pvesh get /cluster/ha/resources --output-format json\n"
+LEGACY_RULE = "pveups ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff\n"
+RECEIVER = "#!/bin/sh\n# Forced login shell. Legacy requests always remain inert.\nPATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH\nreject() { /usr/bin/logger -t pveups -- 'Rejected unauthorized SSH request'; printf 'PVEUPS_REJECTED\n'; exit 126; }\n[ \"$#\" -eq 2 ] && [ \"$1\" = '-c' ] && [ \"$2\" = 'pveups-receiver' ] || reject\ncase \"${SSH_ORIGINAL_COMMAND-}\" in check|capabilities-v1|pveups-poweroff-v1|cluster-capabilities-v1|cluster-info-v1|guest-status-v1|guest-stop-v1) ;; *) reject;; esac\n/usr/bin/sudo -n -l -- /usr/bin/systemctl poweroff >/dev/null 2>&1 || { printf 'PVEUPS_SUDO_DENIED\n'; exit 1; }\nif [ \"$SSH_ORIGINAL_COMMAND\" = check ]; then\n    /usr/bin/logger -t pveups -- 'Authenticated check; sudo policy matched' || exit 1\n    printf 'PVEUPS_CHECK_SAFE\n'\nelif [ \"$SSH_ORIGINAL_COMMAND\" = capabilities-v1 ]; then\n    printf 'PVEUPS_CAP_GRACEFUL_V1\n'\nelif [ \"$SSH_ORIGINAL_COMMAND\" = cluster-capabilities-v1 ]; then\n    /usr/bin/sudo -n -l -- /usr/bin/systemd-run --unit=pveups-guest-stop.service --collect --no-block /usr/bin/pvenode stopall --force-stop 0 --timeout 120 >/dev/null 2>&1 || exit 1\n    /usr/bin/sudo -n -l -- /usr/bin/pvesh get /nodes/localhost/qemu --output-format json >/dev/null 2>&1 || exit 1\n    /usr/bin/sudo -n -l -- /usr/bin/pvesh get /nodes/localhost/lxc --output-format json >/dev/null 2>&1 || exit 1\n    /usr/bin/sudo -n -l -- /usr/bin/pvesh get /cluster/status --output-format json >/dev/null 2>&1 || exit 1\n    /usr/bin/sudo -n -l -- /usr/bin/pvesh get /cluster/ha/resources --output-format json >/dev/null 2>&1 || exit 1\n    printf 'PVEUPS_CAP_COORDINATED_V1\\n'\nelif [ \"$SSH_ORIGINAL_COMMAND\" = cluster-info-v1 ]; then\n    /usr/bin/sudo -n -- /usr/bin/pvesh get /cluster/status --output-format json </dev/null || exit 1\n    printf '\\nPVEUPS_SPLIT\\n'\n    /usr/bin/sudo -n -- /usr/bin/pvesh get /cluster/ha/resources --output-format json </dev/null || exit 1\nelif [ \"$SSH_ORIGINAL_COMMAND\" = guest-status-v1 ]; then\n    /usr/bin/sudo -n -- /usr/bin/pvesh get /nodes/localhost/qemu --output-format json </dev/null || exit 1\n    printf '\\nPVEUPS_SPLIT\\n'\n    /usr/bin/sudo -n -- /usr/bin/pvesh get /nodes/localhost/lxc --output-format json </dev/null || exit 1\nelif [ \"$SSH_ORIGINAL_COMMAND\" = guest-stop-v1 ]; then\n    /usr/bin/logger -t pveups -- 'Authorized non-forced guest shutdown requested' || exit 1\n    /usr/bin/sudo -n -- /usr/bin/systemd-run --unit=pveups-guest-stop.service --collect --no-block /usr/bin/pvenode stopall --force-stop 0 --timeout 120 </dev/null >/dev/null 2>&1 || exit 1\n    printf 'PVEUPS_GUEST_STOP_ACCEPTED_V1\\n'\nelif [ \"$SSH_ORIGINAL_COMMAND\" = pveups-poweroff-v1 ]; then\n    /usr/bin/logger -t pveups -- 'Authorized graceful poweroff requested' || exit 1\n    /usr/bin/sudo -n -- /usr/bin/systemctl poweroff </dev/null >/dev/null 2>&1 || exit 1\n    printf 'PVEUPS_ACCEPTED_V1\n'\nfi\n"
 SERVICE = """[Unit]
 Description=PVEUPS isolated UPS monitor
 Wants=network-online.target
@@ -198,9 +185,12 @@ def disable_forwarding():
 
 def vm_only():
     if Path("/usr/bin/pveversion").exists() or Path("/etc/pve").exists():
-        fail("This command is for the isolated Debian VM, not a PVE host.")
-    if capture(["systemd-detect-virt", "--vm"]) == "none":
-        fail("Expected a virtual machine.")
+        fail("Use the dedicated Debian controller, not a PVE host.")
+    release = Path("/etc/os-release").read_text().splitlines()
+    if 'ID=debian' not in release or 'VERSION_ID="13"' not in release:
+        fail("Expected Debian 13.")
+    if sp.run(["systemd-detect-virt", "--container", "--quiet"], check=False).returncode == 0:
+        fail("Containers are not supported; use a dedicated VM or physical PC.")
 
 
 def host_only():
@@ -282,6 +272,17 @@ def load():
     return c
 
 
+def cluster_settings(c, name):
+    value = c.get("clusters", {}).get(name, "independent")
+    if value == "independent":
+        return dict(mode="independent", deadline=180, reserve=60, fallback="hold", outside=False)
+    return value
+
+
+def cluster_mode(c, name):
+    return cluster_settings(c, name)["mode"]
+
+
 def validate_scopes(c):
     clusters = c.get("clusters", {})
     if not isinstance(clusters, dict) or len(clusters) > 32:
@@ -289,13 +290,22 @@ def validate_scopes(c):
     for name, mode in clusters.items():
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}", name):
             fail("Cluster name must be 1–40 letters, digits, hyphens or underscores.")
-        if mode not in ("independent",):
+        spec = cluster_settings(c, name)
+        if not isinstance(spec, dict) or spec.get("mode") not in ("independent", "coordinated"):
             fail("Unsupported cluster mode.")
+        number(spec.get("deadline", 180), 30, 240)
+        number(spec.get("reserve", 60), 30, 300)
+        if spec.get("fallback", "hold") not in ("hold", "native") or type(spec.get("outside", False)) is not bool:
+            fail("Invalid cluster deadline policy.")
     ups = {u["ip"] for u in c["ups"]}
     for n in c["nodes"]:
         cluster = n.get("cluster", "")
-        if cluster and cluster not in clusters:
+        if not isinstance(cluster, str) or (cluster and cluster not in clusters):
             fail("Unknown cluster.")
+        if type(n.get("late_guests", False)) is not bool:
+            fail("Invalid guest dependency setting.")
+        if cluster and cluster_mode(c, cluster) == "coordinated" and n.get("local"):
+            fail("Coordinated mode requires the active controller outside the protected cluster.")
         mode = n.get("policy_mode", "global")
         if mode not in ("global", "custom", "disabled"):
             fail("Invalid node policy mode.")
@@ -503,15 +513,19 @@ def host_verify(src):
     commands = listing.split("may run the following commands", 1)
     if (
         len(commands) != 2
-        or commands[1].split(":", 1)[-1].strip() != "(root) NOPASSWD: /usr/bin/systemctl poweroff"
+        or not commands[1].split(":", 1)[-1].strip().startswith("(root) NOPASSWD:")
+        or [re.sub(r"^\(root\)\s+NOPASSWD:\s*", "", x.strip()) for x in re.split(r",\s*|\n\s*", commands[1].split(":", 1)[-1].strip())] != SUDO_COMMANDS
     ):
         fail("Unexpected effective sudo permissions; refusing setup.")
-    capture(["sudo", "-l", "-U", HOST, "--", "/usr/bin/systemctl", "poweroff"])
+    for command in SUDO_COMMANDS:
+        capture(["sudo", "-l", "-U", HOST, "--", *command.split()])
     for cmd in (
         ["/usr/bin/systemctl", "reboot"],
         ["/usr/bin/systemctl", "poweroff", "--force"],
         ["/bin/sh"],
         ["/usr/bin/pvecm", "expected", "1"],
+        ["/usr/bin/pvenode", "stopall", "--force-stop", "1"],
+        ["/usr/bin/pvesh", "create", "/nodes/localhost/stopall"],
     ):
         if (
             sp.run(
@@ -620,7 +634,7 @@ def host_setup(src=None, key=None, target=None):
             (HB / ".managed").read_text().strip() != src
             or AUTHKEY.read_text() != f'from="{src}",restrict,command="pveups-receiver" {key}\n'
             or SHELL.read_text() != RECEIVER
-            or RULE.read_text() != "pveups ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff\n"
+            or RULE.read_text() != SUDO_RULE
         ):
             fail(
                 "Existing enrollment differs. Run Host cleanup from Protection → Nodes before enrolling again."
@@ -678,7 +692,7 @@ def host_setup(src=None, key=None, target=None):
         verify_ssh_policy(
             capture(["sshd", "-T", "-C", f"user={HOST},host={src},addr={src}"]).splitlines()
         )
-        put(RULE, "pveups ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff\n", 0o440)
+        put(RULE, SUDO_RULE, 0o440)
         run(["sudo", "-n", "-u", HOST, "--", "/usr/bin/test", "-x", str(SHELL)])
         run(["sudo", "-n", "-u", HOST, "--", "/usr/bin/test", "-r", str(AUTHKEY)])
         say("[4/4] Verifying restricted account and sudo policy")
@@ -705,7 +719,7 @@ def managed_receiver():
     return (
         SHELL.read_text() == RECEIVER
         or hashlib.sha256(SHELL.read_bytes()).hexdigest()
-        == "b2129674a12b155ce4cd6c89bd60f3bddd686afe448cd7100aa41a5256e102c4"
+        in (RECEIVER_V1_SHA, "b2129674a12b155ce4cd6c89bd60f3bddd686afe448cd7100aa41a5256e102c4")
     )
 
 
@@ -731,7 +745,7 @@ def host_remove():
         not SHELL.is_file()
         or not managed_receiver()
         or not RULE.is_file()
-        or RULE.read_text() != "pveups ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff\n"
+        or RULE.read_text() not in (LEGACY_RULE, SUDO_RULE)
     ):
         fail(
             "Receiver or sudo rule differs from this managed version; refusing to overwrite or delete it."
@@ -780,7 +794,8 @@ KEYDIR=HB/'.ssh'
 AUTHKEY=KEYDIR/'authorized_keys'
 ARM=Path('/run/pveups-host-armed')
 """
-    header += "RECEIVER=" + repr(RECEIVER) + "\n"
+    for key_name in ("RECEIVER", "RECEIVER_V1_SHA", "SUDO_COMMANDS", "SUDO_RULE", "LEGACY_RULE"):
+        header += key_name + "=" + repr(globals()[key_name]) + "\n"
     header += "TARGET, SOURCE, PUBLIC_KEY = " + repr((target, src, key)) + "\n"
     for fn in (
         run,
@@ -958,7 +973,8 @@ def validate_reading(r):
 
 
 def ssh(n, command):
-    if command not in ("check", "capabilities-v1", "pveups-denial-check", "", POWER):
+    if command not in ("check", "capabilities-v1", "pveups-denial-check", "", POWER,
+                       "cluster-capabilities-v1", "cluster-info-v1", "guest-status-v1", "guest-stop-v1"):
         fail("Invalid SSH request.")
     a = ip(n["ip"])
     args = [
@@ -1033,7 +1049,7 @@ def verify_node(n):
     return "legacy" if result == denied else "live"
 
 
-def guarded_power(n, authorization):
+def guarded_request(n, authorization, command):
     import fcntl
 
     # Hold the enrollment inode through the single bounded POWER call.
@@ -1052,7 +1068,11 @@ def guarded_power(n, authorization):
             )
         ):
             return None
-        return ssh(n, POWER)
+        return ssh(n, command)
+
+
+def guarded_power(n, authorization):
+    return guarded_request(n, authorization, POWER)
 
 
 def deliver(n, authorization=None):
@@ -1091,6 +1111,152 @@ def live_dispatch(c, deliver_one=deliver):
     return results
 
 
+def json_pair(result):
+    if not result or result[0] != 0:
+        return None
+    try:
+        left, right = result[1].split("\nPVEUPS_SPLIT\n")
+        a, b = json.loads(left), json.loads(right)
+        return (a, b) if isinstance(a, list) and isinstance(b, list) else None
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def cluster_identity(n):
+    if ssh(n, "cluster-capabilities-v1") != (0, "PVEUPS_CAP_COORDINATED_V1"):
+        return None
+    info = json_pair(ssh(n, "cluster-info-v1"))
+    if not info or info[1]:
+        return None
+    try:
+        clusters = [x for x in info[0] if x["type"] == "cluster"]
+        hosts = [x for x in info[0] if x["type"] == "node"]
+        local = [x["name"] for x in hosts if x.get("local") == 1]
+        names = tuple(sorted(x["name"] for x in hosts))
+        if (len(clusters) != 1 or clusters[0]["quorate"] != 1 or len(local) != 1
+                or not names or len(set(names)) != len(names) or any(x.get("online") != 1 for x in hosts)):
+            return None
+        return clusters[0]["name"], names, local[0]
+    except (TypeError, KeyError, ValueError):
+        return None
+
+
+def cluster_preflight(c, name, nodes):
+    spec = cluster_settings(c, name)
+    if not spec.get("outside") or any(n.get("local") for n in nodes) or len(nodes) < 2:
+        return False
+    identities = parallel(nodes, cluster_identity)
+    if any(x is None for x in identities):
+        return False
+    cluster, names, _ = identities[0]
+    return (len(names) == len(nodes) and all(x[:2] == (cluster, names) for x in identities)
+            and set(x[2] for x in identities) == set(names))
+
+
+def guests_stopped(n):
+    data = json_pair(ssh(n, "guest-status-v1"))
+    return bool(data is not None and all(isinstance(x, dict) and x.get("status") == "stopped" for rows in data for x in rows))
+
+
+def coordinated_dispatch(c, name, nodes, readings=()):
+    spec = cluster_settings(c, name)
+    auth = c.get("authorization")
+    def outcome(msg):
+        return [(n["ip"], msg) for n in nodes]
+    if not cluster_preflight(c, name, nodes):
+        return outcome("NOT SENT — coordinated preflight failed: receiver, membership, HA, quorum or controller placement")
+    limit = spec.get("deadline", 180)
+    reserve = spec.get("reserve", 60)
+    assigned = [node_policy(c, n)[1] for n in nodes]
+    known = []
+    for a, r in readings:
+        if r is None or not any(not selected or a in selected for selected in assigned):
+            continue
+        try:
+            if validate_reading(r)["source"] == 5:
+                known.append(r["runtime"] * 60)
+        except RuntimeError:
+            continue
+    if known:
+        limit = min(limit, max(0, min(known) - reserve))
+    end = time.monotonic() + limit
+    def request(n):
+        try:
+            result = guarded_request(n, auth, "guest-stop-v1")
+            LOG.warning("Cluster %s guest shutdown %s: %s", name, n["ip"],
+                        "accepted" if result == (0, "PVEUPS_GUEST_STOP_ACCEPTED_V1") else "unconfirmed; no retry")
+        except Exception:
+            LOG.warning("Cluster %s guest shutdown %s delivery unconfirmed; no retry", name, n["ip"])
+    complete = True
+    for late in (False, True):
+        group = [n for n in nodes if n.get("late_guests", False) == late]
+        if not group:
+            continue
+        if time.monotonic() >= end:
+            complete = False
+            break
+        parallel(group, request)
+        while True:
+            if all(parallel(group, guests_stopped)):
+                break
+            if time.monotonic() >= end:
+                complete = False
+                break
+            time.sleep(min(2, max(0, end - time.monotonic())))
+        if not complete:
+            break
+    if complete:
+        complete = all(parallel(nodes, guests_stopped))
+    if not complete and spec.get("fallback", "hold") != "native":
+        return outcome("HOST POWEROFF NOT SENT — guest shutdown incomplete at deadline; inspect before retry")
+    if not complete:
+        LOG.warning("Cluster %s deadline reached — explicitly authorized native fallback; guests may be forced by Proxmox", name)
+    else:
+        LOG.warning("Cluster %s all guests verified stopped; requesting parallel physical poweroff", name)
+    results = live_dispatch(dict(c, nodes=nodes))
+    if not complete:
+        results = [(a, "NATIVE DEADLINE FALLBACK — " + result) for a, result in results]
+    return results
+
+
+def dispatch_scopes(c, nodes, readings):
+    groups = {}
+    native, local = [], []
+    for n in nodes:
+        name = n.get("cluster", "")
+        if name and cluster_mode(c, name) == "coordinated":
+            groups.setdefault(name, []).append(n)
+        elif n.get("local"):
+            local.append(n)
+        else:
+            native.append(n)
+    if not groups:
+        return live_dispatch(dict(c, nodes=nodes))
+    jobs = [(name, members) for name, members in groups.items()]
+    if native:
+        jobs.append(("", native))
+    def run_group(job):
+        name, members = job
+        return coordinated_dispatch(c, name, members, readings) if name else live_dispatch(dict(c, nodes=members))
+    results = [result for batch in parallel(jobs, run_group) for result in batch]
+    if local:
+        results.extend(live_dispatch(dict(c, nodes=local)))
+    return results
+
+
+def operation_dispatch(fn, automatic=False):
+    import fcntl
+    with open(STATE / "shutdown-operation.lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if automatic:
+                LOG.warning("Manual shutdown in progress; defer automatic evaluation to next poll")
+                return
+            fail("Another shutdown operation is in progress; verify independently.")
+        return fn()
+
+
 def manual_cluster(c, name):
     if name not in c.get("clusters", {}):
         fail("Unknown cluster.")
@@ -1100,7 +1266,10 @@ def manual_cluster(c, name):
     # Entire group is explicitly preflighted; no arbitrary client-supplied IPs.
     if any(n.get("receiver") != "live" for n in nodes) or parallel(nodes, verify_node) != ["live"] * len(nodes):
         return [(n["ip"], "NOT SENT — cluster receiver preflight failed") for n in nodes]
-    return live_dispatch(dict(c, nodes=nodes, authorization=None))
+    manual = dict(c, nodes=nodes, authorization=None)
+    if cluster_mode(c, name) == "coordinated":
+        return coordinated_dispatch(manual, name, nodes)
+    return live_dispatch(manual)
 
 
 def evaluate(c, history, addr, r, now):
@@ -1287,6 +1456,7 @@ def scoped_automatic_step(c, state, readings, now):
     previous = state.get("sent")
     authorization = c["authorization"]
     targets, reasons = [], []
+    triggered_groups = set()
     for n in c["nodes"]:
         address = n["ip"]
         ns = scopes.setdefault(address, dict(history={}, sent=previous, recovery=0))
@@ -1296,8 +1466,35 @@ def scoped_automatic_step(c, state, readings, now):
         relevant = [(a, r) for a, r in readings if not selected or a in selected]
         trips = incident_step(policy, ns, relevant, now, "cluster")
         if trips and n.get("policy_mode", "global") != "disabled":
-            targets.append(n)
+            name = n.get("cluster", "")
+            if name and cluster_mode(c, name) == "coordinated":
+                triggered_groups.add(name)
+            else:
+                targets.append(n)
             reasons.extend(address + " via " + reason for reason in trips)
+    cluster_scopes = state.setdefault("cluster_scopes", {})
+    for name in c.get("clusters", {}):
+        if cluster_mode(c, name) != "coordinated":
+            continue
+        members = [n for n in c["nodes"] if n.get("cluster") == name]
+        if not members:
+            continue
+        group_state = cluster_scopes.setdefault(name, dict(sent=None, recovery=0))
+        if any(scopes[n["ip"]]["sent"] is not None for n in members):
+            group_state["sent"] = True
+        selected = [node_policy(c, n)[1] for n in members]
+        relevant = [r for a, r in readings if any(not ips or a in ips for ips in selected)]
+        restored = bool(relevant) and all(r is not None and r["source"] == 3 for r in relevant)
+        group_state["recovery"] = min(2, group_state.get("recovery", 0) + 1) if restored else 0
+        if group_state["recovery"] >= 2:
+            group_state["sent"] = None
+        if name in triggered_groups and group_state["sent"] is None:
+            targets.extend(members)
+            group_state["sent"] = True
+        elif group_state["sent"]:
+            for n in members:
+                if scopes[n["ip"]]["sent"] is None:
+                    scopes[n["ip"]]["sent"] = True
     if not targets:
         if all(scopes[n["ip"]]["sent"] is None for n in c["nodes"]):
             state["sent"] = None
@@ -1310,13 +1507,17 @@ def scoped_automatic_step(c, state, readings, now):
     state["incidents"] = (state.get("incidents", []) + [record])[-20:]
     save_state(state)
     LOG.warning("Automatic scoped graceful shutdown: %s", reasons)
-    record["results"] = live_dispatch(dict(c, nodes=targets))
+    record["results"] = dispatch_scopes(c, targets, readings)
     save_state(state)
 
 
 def automatic_step(c, state, readings, now):
     if c.get("protection") is not True or not c.get("authorization"):
         return
+    return operation_dispatch(lambda: automatic_step_locked(c, state, readings, now), automatic=True)
+
+
+def automatic_step_locked(c, state, readings, now):
     if scoped_config(c) or "node_scopes" in state:
         return scoped_automatic_step(c, state, readings, now)
     if state.get("authorization") != c["authorization"]:
@@ -2086,10 +2287,15 @@ def main():
     elif cmd == "manual-internal":
         d = json.loads((CFG / "config.json").read_text())
         n = next(n for n in d["nodes"] if n["ip"] == ip(args[0]))
-        say(deliver(n))
+        say(operation_dispatch(lambda: deliver(n)))
     elif cmd == "manual-cluster-internal":
         d = json.loads((CFG / "config.json").read_text())
-        say(json.dumps(manual_cluster(d, args[0])))
+        say(json.dumps(operation_dispatch(lambda: manual_cluster(d, args[0]))))
+    elif cmd == "verify-clusters":
+        d = json.loads((CFG / "config.json").read_text())
+        say(json.dumps({name: cluster_preflight(d, name, [n for n in d["nodes"] if n.get("cluster") == name])
+                        for name in d.get("clusters", {}) if cluster_mode(d, name) == "coordinated"
+                        and any(n.get("cluster") == name for n in d["nodes"])}))
     elif cmd == "verify-all":
         d = json.loads((CFG / "config.json").read_text())
         say(json.dumps(parallel(d["nodes"], verify_node)))

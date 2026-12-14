@@ -239,6 +239,65 @@ class Release(unittest.TestCase):
         c.manual_cluster(self.d, "lab")
         self.assertEqual(send.call_count, 1)
 
+    def test_coordinated_barrier(self):
+        n2 = dict(node, ip="192.0.2.31", late_guests=True, cluster="lab")
+        n1 = dict(node, cluster="lab")
+        self.d.update(nodes=[n1,n2], clusters={"lab": dict(mode="coordinated", deadline=180, reserve=60, fallback="hold", outside=True)})
+        self.stub(c, "cluster_preflight", return_value=True)
+        events = []
+        self.stub(c, "guarded_request", side_effect=lambda n,a,command: (events.append(("request",n["ip"],command)) or (0,"PVEUPS_GUEST_STOP_ACCEPTED_V1")))
+        self.stub(c, "guests_stopped", side_effect=lambda n: (events.append(("verify",n["ip"])) or True))
+        self.stub(c, "live_dispatch", side_effect=lambda cfg: (events.append(("power",)) or []))
+        c.coordinated_dispatch(self.d, "lab", self.d["nodes"])
+        self.assertLess(events.index(("verify",n1["ip"])),events.index(("request",n2["ip"],"guest-stop-v1")))
+        self.assertEqual(events[-1],("power",))
+        self.assertEqual(sum(e[0]=="request" for e in events),2)
+        c.cluster_preflight.return_value=False
+        self.assertIn("NOT SENT",str(c.coordinated_dispatch(self.d,"lab",self.d["nodes"])))
+        self.assertEqual(c.live_dispatch.call_count,1)
+
+    def test_coordinated_deadline_hold_and_fallback(self):
+        self.d.update(clusters={"lab": dict(mode="coordinated", deadline=30, reserve=60, fallback="hold", outside=True)})
+        self.stub(c, "cluster_preflight", return_value=True)
+        self.stub(c, "guarded_request")
+        self.stub(c, "live_dispatch", return_value=[(node["ip"],"accepted")])
+        low=[(ups["ip"],dict(battery,runtime=0))]
+        result=c.coordinated_dispatch(self.d,"lab",self.d["nodes"],low)
+        self.assertIn("NOT SENT",str(result))
+        c.guarded_request.assert_not_called()
+        c.live_dispatch.assert_not_called()
+        self.d["clusters"]["lab"]["fallback"]="native"
+        self.assertIn("NATIVE DEADLINE FALLBACK",str(c.coordinated_dispatch(self.d,"lab",self.d["nodes"],low)))
+        c.live_dispatch.assert_called_once()
+
+    def test_coordinated_trigger_and_dedup(self):
+        n1=dict(node,cluster="lab",ups_ips=[ups["ip"]])
+        n2=dict(node,ip="192.0.2.31",cluster="lab",policy_mode="disabled",ups_ips=["192.0.2.11"])
+        self.d.update(protection=True,authorization="test",nodes=[n1,n2],ups=[ups,dict(ups,ip="192.0.2.11")],
+                      clusters={"lab":dict(mode="coordinated",deadline=180,reserve=60,fallback="hold",outside=True)})
+        send=self.stub(c,"coordinated_dispatch",return_value=[])
+        for tick in range(5):
+            c.automatic_step(self.d,c.read_state(),[(ups["ip"],battery),("192.0.2.11",utility)],tick)
+        self.assertEqual(send.call_count,1)
+        self.assertEqual(len(send.call_args.args[2]),2)
+        for tick in range(5,9):
+            c.automatic_step(self.d,c.read_state(),[(ups["ip"],battery),("192.0.2.11",utility)],tick)
+        self.assertEqual(send.call_count,1)
+        for tick in range(9,12):
+            c.automatic_step(self.d,c.read_state(),[(ups["ip"],utility),("192.0.2.11",utility)],tick)
+        for tick in range(12,16):
+            c.automatic_step(self.d,c.read_state(),[(ups["ip"],battery),("192.0.2.11",utility)],tick)
+        self.assertEqual(send.call_count,2)
+
+    def test_coordinated_membership(self):
+        n2=dict(node,ip="192.0.2.31")
+        self.d.update(nodes=[node,n2],clusters={"lab":dict(mode="coordinated",outside=True)})
+        self.stub(c,"cluster_identity",side_effect=lambda n: ("actual",("pve1","pve2"),"pve1" if n["ip"]==node["ip"] else "pve2"))
+        self.assertTrue(c.cluster_preflight(self.d,"lab",self.d["nodes"]))
+        self.assertFalse(c.cluster_preflight(self.d,"lab",[node]))
+        self.d["clusters"]["lab"]["outside"]=False
+        self.assertFalse(c.cluster_preflight(self.d,"lab",self.d["nodes"]))
+
     def test_invalid_scope(self):
         self.d["nodes"][0]["ups_ips"] = ["192.0.2.99"]
         with self.assertRaises(RuntimeError):

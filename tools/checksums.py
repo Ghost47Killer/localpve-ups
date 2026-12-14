@@ -11,7 +11,7 @@ def hashes(files):
 import base64, zlib
 
 web = Path("src/pveups-web.py")
-encoded = base64.b64encode(zlib.compress(Path("tools/pveups-host-cleanup.sh").read_bytes(), 9))
+encoded = base64.b64encode(zlib.compress(Path("tools/pveups-host-cleanup.sh").read_bytes(), 0))
 source = web.read_text()
 start = source.index("CLEANUP = ")
 end = source.index("  # generated cleanup payload", start)
