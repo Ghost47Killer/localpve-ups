@@ -473,13 +473,11 @@ def firewall_ok():
     return True
 
 
-def authorize(d, f, phrase):
-    if f.get("confirm") != "yes" or not phrase or f.get("phrase") != phrase:
-        fail("Confirm the requested operation and enter the exact text.")
+def authorize_protection_enable(d, f):
+    if f.get("confirm") != "yes":
+        fail("Confirm automatic shutdown authorization.")
     if not d.get("revision") or f.get("revision") != d["revision"]:
         fail("Configuration changed or request already consumed. Refresh and review.")
-    if not check_password(f.get("current", ""), auth_record()):
-        fail("Current administrator password required.")
     if not firewall_ok():
         fail("Restore the managed firewall first.")
 
@@ -761,11 +759,9 @@ def testing_action(c, d, f):
     return testing_save(reports)
 
 
-def confirmation(s, phrase, message):
+def protection_confirmation(s, message):
     return (
         hidden("revision", s.get("revision", ""))
-        + field("phrase", "Type " + phrase + " to confirm")
-        + field("current", "Current administrator password", "", "password")
         + check("confirm", message).replace('type="checkbox"', 'type="checkbox" required')
     )
 
@@ -917,7 +913,7 @@ def perform(action, f):
         except (OSError, sp.SubprocessError):
             fail("Delivery unconfirmed. Check the physical console and history before another request.")
     if action == "enable_protection":
-        authorize(d, f, "ENABLE")
+        authorize_protection_enable(d, f)
         validate_draft(d)
         issues = missing(dict(sanitized(d), firewall=True))
         if issues:
@@ -937,6 +933,10 @@ def perform(action, f):
             fail("Monitor startup failed. Check the service journal.")
         return "Automatic graceful shutdown enabled."
     if action == "disable_protection":
+        if not d.get("revision") or f.get("revision") != d["revision"]:
+            fail("Configuration changed. Refresh before disabling protection.")
+        if not check_password(f.get("current", ""), auth_record()):
+            fail("Current administrator password required to disable protection.")
         save_config(d)
         return "Automatic protection disabled. Monitoring preference preserved."
     if action == "testing_run":
@@ -963,6 +963,10 @@ def perform(action, f):
             return testing_save([dict(scenario="UPS connections", status="FAILED", events=[str(exc)])])
         return testing_save([dict(scenario="UPS connections", status="PASS", events=[result])])
     if action in ("start_ups", "stop"):
+        if d.get("protection"):
+            if action == "start_ups" and d.get("monitor_enabled"):
+                return "Monitoring already enabled. Automatic protection retained."
+            fail("Disable automatic protection with the administrator password before changing monitoring.")
         d["monitor_enabled"] = action == "start_ups"
         save_config(d)
         return (
@@ -2344,7 +2348,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
                 else "Ready. Enable automatic protection in Shutdown policy."
             )
         )
-        + '</p><a href="#protection">Configure protection</a>'
+        + '</p><a href="#policy">Configure protection</a>'
     )
     if s["nodes"]:
         out += (
@@ -2560,14 +2564,18 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + "</section><section><h2>Automatic shutdown</h2>"
     )
     if s.get("protection"):
-        out += form(csrf, "disable_protection", "", "Disable protection", "secondary")
+        out += '<p class="good">Automatic shutdown authorized.</p><p class="warn">Disabling protection leaves servers without automatic UPS shutdown.</p>'
+        out += form(csrf, "disable_protection",
+                    hidden("revision", s.get("revision", ""))
+                    + field("current", "Current administrator password", "", "password"),
+                    "Disable protection", "danger")
     elif issues:
         out += '<p class="warn">' + esc(" ".join(issues)) + "</p>"
     else:
         out += form(
             csrf,
             "enable_protection",
-            confirmation(s, "ENABLE", "I authorize real graceful shutdown according to the configured node and cluster policies."),
+            protection_confirmation(s, "I authorize real graceful shutdown according to the configured node and cluster policies."),
             "Enable protection",
             "danger",
         )
@@ -3423,6 +3431,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if action in (
             "manual_shutdown",
             "enable_protection",
+            "disable_protection",
             "password",
             "save_ssh",
         ) and not self.server.sessions.attempt(self.client_address[0]):
