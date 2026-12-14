@@ -95,3 +95,5 @@ Initial integrated VM installer: concurrent multi-UPS polling, ANY cluster thres
 ## 0.1 (archived, not recommended)
 
 Initial read-only UPS diagnostic and restricted SSH receipt test. No monitoring daemon. Retained for development history.
+
+- Browser updates in Settings: check-only and password-confirmed install, detached fixed root-owned updater, actual progress/status logs, disabled protection prerequisite and blocked concurrent management mutations. Bootstrap through one verified console update. Development channel only; live appliance acceptance pending.
