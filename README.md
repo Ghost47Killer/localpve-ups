@@ -1,6 +1,6 @@
 # PVEUPS v1.0.0
 
-PVEUPS monitors network UPS devices from a dedicated Debian 13 VM and requests graceful shutdown of standalone or clustered Proxmox hosts over restricted, pinned SSH.
+The UPS Control website is the management interface for PVEUPS. PVEUPS monitors network UPS devices from a dedicated Debian 13 VM and requests graceful shutdown of standalone or clustered Proxmox hosts over restricted, pinned SSH.
 
 **This build can power off real hosts.** Monitoring starts when you save the first UPS. Automatic protection requires separate authorization. Physical acceptance is pending and the [approved update channel](release-channel.json) remains at v0.5.4.
 

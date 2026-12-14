@@ -60,6 +60,9 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                     page.add_init_script("Date.now = () => new Date().getTime() + 86400000")
                     errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
                     page.goto(origin)
+                    if production:
+                        expect(page).to_have_title('UPS Control')
+                        expect(page.locator('header')).to_contain_text('UPS Control')
                     assert page.request.get(origin+'/pveups-local-telemetry').status==401
                     page.locator('input[name=username]').fill('admin')
                     page.locator('input[name=password]').fill('test password 12345')

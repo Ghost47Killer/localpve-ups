@@ -2,6 +2,8 @@
 
 ## 1.0.0 — live shutdown, physical acceptance pending
 
+- Rename the website header, browser title and user-facing prompts to UPS Control without changing internal service names or installation paths.
+
 - Replace the node removal checkbox with a dedicated confirmation dialog; show target identity and consequences, retain authenticated backend checks.
 
 - Separate enrollment public key and fingerprint into numbered, blank-line-delimited copy sections and match web form labels; omit fingerprint metadata.

@@ -1751,7 +1751,7 @@ def form(csrf, action, inside, button, style="", inline=False):
     )
 
 
-def wrap(body, title="PVEUPS", csrf=None):
+def wrap(body, title="UPS Control", csrf=None):
     nav = ""
     if csrf:
         nav = (
@@ -1779,7 +1779,7 @@ def wrap(body, title="PVEUPS", csrf=None):
         + esc(title)
         + "</title><style>"
         + CSS
-        + '</style><script src="/appearance.js"></script></head><body><header><strong>◈ PVEUPS <small>v1.0.0</small></strong>'
+        + '</style><script src="/appearance.js"></script></head><body><header><strong>◈ UPS Control <small>v1.0.0</small></strong>'
         + nav
         + right
         + "</header><main>"
@@ -1804,7 +1804,7 @@ def initial_password_page(csrf, error=""):
     msg = '<p class="warn">' + esc(error) + "</p>" if error else ""
     return wrap(
         '<section class="login"><h1>Set your administrator password</h1>'
-        '<p>Change the initial password before accessing PVEUPS. Use at least 12 characters.</p>'
+        '<p>Change the initial password before accessing UPS Control. Use at least 12 characters.</p>'
         + msg
         + form(csrf, "password",
                field("new", "New password (12+ characters)", "", "password")
@@ -2028,7 +2028,7 @@ def ui_enrollment_panel(csrf, n, result):
         )
     return (
         out
-        + '</div><div class="enrollment-step"><h3>2. Pin and verify</h3><p>Copy the single value line from each numbered console section into its matching field. The public key starts with ssh-ed25519; the fingerprint starts with SHA256:. Do not include headings or other text. PVEUPS will test restricted SSH without powering off the host.</p></div>'
+        + '</div><div class="enrollment-step"><h3>2. Pin and verify</h3><p>Copy the single value line from each numbered console section into its matching field. The public key starts with ssh-ed25519; the fingerprint starts with SHA256:. Do not include headings or other text. UPS Control will test restricted SSH without powering off the host.</p></div>'
     )
 
 
@@ -2433,7 +2433,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out += (
         '<dialog id="remove-node-dialog" aria-labelledby="remove-node-title">'
         '<h2 id="remove-node-title">Remove Proxmox node?</h2>'
-        '<p>Are you sure you want to remove <strong id="remove-node-target"></strong> from PVEUPS?</p>'
+        '<p>Are you sure you want to remove <strong id="remove-node-target"></strong> from UPS Control?</p>'
         '<p class="warn">Removal disables automatic protection and deletes controller keys. Host files remain, even when unreachable. Run host cleanup separately. UPS polling continues.</p>'
         + form(
             csrf,
