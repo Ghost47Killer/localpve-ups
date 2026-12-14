@@ -113,7 +113,8 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         node_tile=page.locator('#dashboard-nodes')
                         expect(node_tile).to_contain_text('Fixture PVE')
                         expect(node_tile).to_contain_text('192.0.2.20')
-                        expect(node_tile).to_contain_text('Verified for shutdown')
+                        expect(node_tile.locator('.node-mini small.good')).to_have_text('Verified')
+                        expect(node_tile).to_contain_text('Saved enrollment status, not live host power or reachability.')
                         node_tile.get_by_role('button',name='Manage').click()
                         expect(page.locator('#ui-dialog')).to_be_visible()
                         expect(page.locator('#ui-dialog-title')).to_contain_text('Fixture PVE')
@@ -121,13 +122,22 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(node_tile).to_be_visible()
                         for width in (390,1360):
                             page.set_viewport_size({'width':width,'height':844})
-                            for route in ('ups','protection','policy','testing','events','settings','dashboard'):
+                            for route in ('ups','nodes','clusters','protection','policy','testing','events','settings','dashboard'):
                                 page.evaluate('route=>location.hash=route',route)
                                 area=page.locator('#'+route)
                                 expect(area).to_be_visible()
-                                assert area.evaluate('x=>x.getBoundingClientRect().top>=document.querySelector("header").getBoundingClientRect().bottom')
+                                assert area.evaluate('x=>x.getBoundingClientRect().top>=document.querySelector(".topbar").getBoundingClientRect().bottom-1')
+                                if width>700:
+                                    assert area.evaluate('x=>x.getBoundingClientRect().left>=document.querySelector("header").getBoundingClientRect().right-1')
+                                else:
+                                    assert area.evaluate('x=>x.getBoundingClientRect().left>=0')
                                 assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
                             assert page.locator('.topology small').first.evaluate('x=>getComputedStyle(x).display==="block"')
+                        expect(page.locator('nav a[data-nav]')).to_have_count(8)
+                        expect(page.locator('#dashboard .summary-grid .tile')).to_have_count(4)
+                        page.locator('nav a[data-nav=settings]').click()
+                        expect(page.locator('#settings [data-settings-tile]')).to_have_count(4)
+                        page.locator('nav a[data-nav=dashboard]').click()
                         page.locator('#dashboard [data-dialog=add-ups]').click()
                         modal=page.locator('#ui-dialog')
                         expect(modal).to_be_visible()
