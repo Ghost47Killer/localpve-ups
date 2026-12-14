@@ -41,6 +41,10 @@ print(d['version']);print(d['commit']);print(d['run_id'])
 print(*m,sep='\n')
 PY
 }
+# Keep this guard shared between the self-test and the actual update path.
+supports_target(){
+    (( $1 >= 0 && $1 <= 22 ))
+}
 first_migration(){
     local current=$1 target=$2
     if (( current == target && target >= 20 )); then
@@ -68,6 +72,8 @@ if [[ "${1:-}" == --self-test ]]; then
     [[ $(first_migration 20 22) == 21 ]]
     [[ $(first_migration 21 22) == 22 ]]
     [[ $(first_migration 22 22) == 22 ]]
+    supports_target 22 || die '1.0.2 migration unexpectedly blocked'
+    if supports_target 23; then die 'Unsupported future migration accepted'; fi
     validate_channel <(printf '{"version":"1.0.2","commit":"%040d","run_id":1,"migrations":["0.5.4","1.0.0","1.0.1","1.0.2"]}' 0) >/dev/null
     [[ $(first_migration 18 19) == 19 ]]
     [[ $(first_migration 19 19) == 20 ]]
@@ -226,7 +232,7 @@ if (( current == target && target <= 19 )); then
     save_preference
     exit 0
 fi
-if (( target > 21 )); then die 'This launcher does not support the target migration yet.'; fi
+supports_target "$target" || die 'This launcher does not support the target migration yet.'
 if (( target >= 20 )); then
     revpath=/etc/pveups/.revision
     oldrev=unknown
