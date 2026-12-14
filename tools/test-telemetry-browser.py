@@ -38,8 +38,12 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
             if production and action=='verify_cluster':
                 assert fields==dict(name='fixture'),fields
                 return dict(cluster_verification=True,cluster='fixture',rows=[dict(name=n['name'],ip=n['ip'],status='Verified',ready=True) for n in status['nodes']],passed=True,topology='PASS — topology verified',changed=False)
+            if production and action=='shutdown_check':
+                assert fields['revision']=='revision',fields
+                rows=[dict(name=n['name'],ip=n['ip'],ready=not(mode.get('shutdown_fail') and n['ip']=='192.0.2.21'),attempts=3 if mode.get('shutdown_fail') and n['ip']=='192.0.2.21' else 1,status='Connection or capability check failed' if mode.get('shutdown_fail') and n['ip']=='192.0.2.21' else 'Connected') for n in status['nodes'] if fields['ip'].startswith('cluster:') and n.get('cluster')=='fixture' or n['ip']==fields['ip']]
+                return dict(rows=rows,failed=any(not r['ready'] for r in rows),target=fields['ip'],revision=fields['revision'])
             if production and action=='manual_shutdown':
-                assert fields in (dict(ip='192.0.2.20',revision='revision',review='yes',confirm='yes'),dict(ip='cluster:fixture',revision='revision',review='yes',confirm='yes'))
+                assert fields in (dict(ip='192.0.2.20',revision='revision',review='yes',confirm='yes',override=''),dict(ip='cluster:fixture',revision='revision',review='yes',confirm='yes',override=''))
                 return 'SYNTHETIC — ACCEPTED'
             if production and action=='logs':
                 assert fields['category'] in ('monitor','shutdown','web','firewall','all')
@@ -257,9 +261,16 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         page.locator('nav a[data-nav=dashboard]').click()
                         expect(page.locator('#dashboard-nodes')).to_contain_text('Second PVE')
                         expect(page.locator('#dashboard-nodes [data-shutdown-target="cluster:fixture"]')).to_be_visible()
+                        mode['shutdown_fail']=True
                         page.locator('#dashboard-nodes [data-shutdown-target="cluster:fixture"]').click()
+                        expect(confirm.get_by_role('button',name='Send anyway')).to_be_visible()
                         expect(confirm).to_contain_text('Second PVE')
+                        expect(confirm).to_contain_text('3 / 3 attempts')
+                        confirm.get_by_role('button',name='Send anyway').click()
+                        expect(confirm).to_contain_text('Final confirmation')
                         confirm.get_by_role('button',name='Cancel').click()
+                        assert calls.count('manual_shutdown')==1
+                        mode['shutdown_fail']=False
                         page.locator('nav a[data-nav=clusters]').click()
                         page.locator('#cluster-management').get_by_role('button',name='Verify cluster',exact=True).click()
                         expect(page.locator('#ui-action-result')).to_contain_text('Cluster verification passed')
@@ -359,7 +370,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                     server.sessions.clear()
                     expect(page.locator('form[action="/login"]')).to_be_visible(timeout=12000)
                     assert not errors,errors
-                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry','manual_shutdown','save_ups','save_assignments','remove_node','logs','verify_cluster'} if production else {'status','telemetry'}),calls
+                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry','manual_shutdown','save_ups','save_assignments','remove_node','logs','verify_cluster','shutdown_check'} if production else {'status','telemetry'}),calls
                     browser.close()
             finally: server.shutdown();worker.join(5)
     print('PASS: actual authenticated HTTPS + browser DOM, clock skew, genuine staleness, missing reading, broker failure/recovery, stopped monitoring, session expiry; no physical transport.')
