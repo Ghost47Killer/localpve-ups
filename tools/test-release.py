@@ -309,8 +309,8 @@ class Release(unittest.TestCase):
         ]
         for name in files:
             (self.tmp / name).write_text("original")
-        for lineage in ("local-patched", "fresh", "earlier-v1"):
-            previous = c.VERSION if lineage == "earlier-v1" else m.PREVIOUS
+        for lineage in ("local-patched", "fresh", "earlier-v1", "same-version"):
+            previous = {"earlier-v1": "1.0.0", "same-version": c.VERSION}.get(lineage, m.PREVIOUS)
             (self.tmp / ".managed").write_text(previous)
             (self.tmp / "config.json").write_text(json.dumps(old))
             (self.tmp / "known_hosts").write_text("")
@@ -319,7 +319,7 @@ class Release(unittest.TestCase):
             m.upgrade(previous, c.VERSION)
             self.assertEqual((self.tmp / "backup/pveups.py").read_text(), lineage)
             self.assertEqual(c.APP.read_text(), Path("src/pveups.py").read_text())
-            self.assertEqual((self.tmp / ".managed").read_text().strip(), "1.0.0")
+            self.assertEqual((self.tmp / ".managed").read_text().strip(), c.VERSION)
             for name in files[:5]:
                 self.assertEqual((self.tmp / name).read_text(), "original")
             self.assertEqual(

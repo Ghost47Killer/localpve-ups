@@ -43,8 +43,8 @@ PY
 }
 first_migration(){
     local current=$1 target=$2
-    if (( current == target && target == 20 )); then
-        echo 20
+    if (( current == target && target >= 20 )); then
+        echo "$target"
     else
         echo "$((current+1))"
     fi
@@ -60,6 +60,9 @@ if [[ "${1:-}" == --self-test ]]; then
     [[ "$(migration_entry "$file" <(printf '%s  updates/%s\n' "$hash" "$file"))" == "$hash updates/$file" ]]
     if migration_entry "$file" <(printf '%s  %s\n%s  updates/%s\n' "$hash" "$file" "$hash" "$file"); then die 'Ambiguous migration accepted'; fi
     [[ $(first_migration 20 20) == 20 ]]
+    [[ $(first_migration 21 21) == 21 ]]
+    [[ $(first_migration 20 21) == 21 ]]
+    [[ $(first_migration 19 21) == 20 ]]
     [[ $(first_migration 19 20) == 20 ]]
     [[ $(first_migration 18 19) == 19 ]]
     [[ $(first_migration 19 19) == 20 ]]
@@ -182,8 +185,8 @@ runs=[r for r in d.get('workflow_runs',[]) if r.get('head_sha')==head and r.get(
 if not runs: sys.exit('No regression run for current main; no changes applied.')
 r=max(runs,key=lambda x:x['id'])
 if r.get('status')!='completed' or r.get('conclusion')!='success': sys.exit('Current main regression is not successful; no changes applied.')
-# This launcher knows the 1.0.0 migration only. Verify canonical VERSION below.
-print(json.dumps(dict(version='1.0.0',commit=head,run_id=r['id'],migrations=sys.argv[3:]+['1.0.0'])))
+# The current complete migration supports both v1.0.0 and v1.0.1.
+print(json.dumps(dict(version='1.0.1',commit=head,run_id=r['id'],migrations=sys.argv[3:]+['1.0.0','1.0.1'])))
 PYDEV
 else
     "${CURL[@]}" "https://raw.githubusercontent.com/$REPO/main/release-channel.json" -o "$WORK/channel.json"
@@ -217,8 +220,8 @@ if (( current == target && target <= 19 )); then
     save_preference
     exit 0
 fi
-if (( target > 20 )); then die 'This launcher does not support the target migration yet.'; fi
-if (( target == 20 )); then
+if (( target > 21 )); then die 'This launcher does not support the target migration yet.'; fi
+if (( target >= 20 )); then
     revpath=/etc/pveups/.revision
     oldrev=unknown
     if sudo test -e "$revpath" || sudo test -L "$revpath"; then
@@ -300,7 +303,7 @@ compare_managed(){
     done
     return "$difference"
 }
-if (( target == 20 )); then
+if (( target >= 20 )); then
     echo '===== COMPARING MANAGED FILES ====='
     changed=0
     compare_managed || changed=1
@@ -330,7 +333,7 @@ for (( i=first; i<=target; i++ )); do
     bash "$WORK/pveups-local-update-v${versions[$i]}.sh"
     [[ "$(sudo cat "$MARK")" == "${versions[$i]}-local-lab-web" ]] || die 'Migration did not reach expected version.'
 done
-if (( target == 20 )); then
+if (( target >= 20 )); then
     compare_managed || die 'Post-update managed file verification failed.'
     if ! cmp -s "$WORK/pveups-update.sh" "$HOME/pveups-update.sh" || [[ -L "$HOME/pveups-update.sh" ]]; then
         next=$(mktemp "$HOME/.pveups-update.XXXXXXXX")

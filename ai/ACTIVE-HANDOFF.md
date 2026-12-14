@@ -1,21 +1,19 @@
-# PVEUPS v1.0.0 handoff
+# UPS Control / PVEUPS v1.0.1 development handoff
 
-The application commit is `0b90eb0243866dbc9c7563addd4c3a35cbde6f06`. The [regression run 49184706305](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49184706305) passed. The [approved channel](../release-channel.json) is still v0.5.4. No production-stable designation or promotion until the administrator supplies [physical evidence](../docs/VALIDATION.md).
+The repository main branch is the source of truth. v1.0.1 is a development candidate, not a production-approved release. The approved channel remains v0.5.4. The pinned v1.0.0 installer and direct deployment references are historical verified baselines; refresh them only after the exact new main regression succeeds.
 
-The new controller and receiver are live-capable. Restrict requests to the dedicated receiver and graceful systemctl operation. No SSH-based rehearsal, automatic ambiguous retry, quorum edits, forced poweroff or infrastructure changes. Keep virtual cases isolated. Never use hardware in automated tests.
+## Current work
+- Website branding UPS Control, local favicon, compact Dashboard Proxmox inventory with management buttons and enrollment status (not live power status).
+- Random initial and recovery passwords; reset command in installation guide. Existing credentials preserved.
+- Enrollment confirmation defaults Yes; separate copyable host Ed25519 key and SHA256 fingerprint. Node removal uses a confirmation popup, keeps offline removal and standalone host cleanup.
+- UPS table Details requests the latest monitor snapshot; Refresh requests the same read-only telemetry. Remove uses a red trash icon, actions align right; diagnostics remain in Testing. No forced extra SNMP poll.
+- Events loads on navigation and category change; UPS monitoring, shutdown/protection (filtered monitor journal), web/management, firewall and all application logs. Existing search/level filters retained.
+- Actual shutdown always lists configured nodes, including unverified nodes. Confirm dialog replaces repeated password, typed IP and checkbox. Authenticated session, CSRF, pinned key, firewall, revision consumption, broker lock and live receiver checks remain. Missing pin or failed verification prevents dispatch. Automatic activation still requires password and explicit authorization. No physical tests run by CI.
+- v1.0.1 migration accepts v0.5.4 and v1.0.0/v1.0.1. Existing v1.0.0 launcher must be replaced once by trusted transfer of the new verified launcher. Migration disables automatic protection and clears saved receiver verification; no re-enrollment needed if pin/keys remain valid. Manual testing can verify before dispatch.
+- Individual node UPS assignments and runtime/charge thresholds are on hold by operator request. Current global ANY UPS policy remains unchanged.
 
-## Removal and recovery
+## Next steps
+Check exact main commit and regression run; fix failures without bypassing checks. Update pinned documentation only to verified immutable references. Provide minimal verified launcher bootstrap instructions for existing VM. Test disposable host actual graceful shutdown once with independent BMC confirmation; test recovery and automatic controlled outage. Do not promote production until physical acceptance. See docs/VALIDATION.md and docs/SECURITY.md.
 
-Controller removal rolls forward on broker or firewall startup. Preserve the journal until cleanup completes. Do not restore old enrollment keys. The [offline cleanup source](../tools/pveups-host-cleanup.sh) is embedded by tools/checksums.py. Review receiver hashes against all historical installers when changing it. Verify recovery, key rotation and independent console fingerprint checks as part of physical acceptance.
-
-## Source of truth
-
-- [Core](../src/pveups.py) contains the monitor, incident latch, isolated simulations, generated restricted receiver, firewall, installation and embedded tests.
-- [Web](../src/pveups-web.py) contains the HTTPS application, browser assets, broker, policy and authorization. The [legacy web sources](../archive/src/) are regression fixtures.
-- [Installer](../pveups-install.sh) pins canonical sources. [Updater](../pveups-update.sh) retains approved channel checks. [Production migration](../updates/pveups-upgrade.py) replaces both historical 0.5.4 lineages and earlier v1.0.0 builds using saved state. Preserve older migrations and archived assertions.
-- Run `python3 tools/checksums.py` after payload or workflow changes, then verify `sha256sum --strict -c SHA256SUMS`, `bash pveups-install.sh --self-test`, `python3 tools/test-release.py`, `python3 tools/test-removal.py` and `python3 tools/test-telemetry-browser.py`. Run the full [workflow](../.github/workflows/lab-regression.yml) as well. Update immutable download references only to a successful push run.
-- Read the [audit](../docs/AUDIT.md), [security notes](../docs/SECURITY.md) and [migration guide](../docs/LOCAL-APPLIANCE.md). No real addresses, hostnames, keys, credentials, generated scripts, journal dumps or raw backups in public updates.
-
-## Next physical work
-
-Test fresh Debian 13 and both appliance lineages from snapshots. Verify the SSH allowlist and browser management before relying on the VM. Replace the old receiver on the disposable host, pin its console key and verify. Perform the real website shutdown once and independently confirm the host is off. Validate recovery and controlled automatic low battery shutdown. The operator's earlier Eaton polling and acknowledged receipt establish the historical baseline only.
+## Development
+Canonical src/pveups.py, src/pveups-web.py, pveups-install.sh, pveups-update.sh, updates/pveups-upgrade.py. Keep archived installers and migrations. Run tools/checksums.py after changes, verify manifest, self-tests, tools/test-release.py, tools/test-removal.py, tools/test-telemetry-browser.py and full GitHub workflow. Never expose real host addresses, keys, credentials or raw journals in public repository. Do not modify quorum, HA or guest configuration. Use minimal host receiver and no automatic retry of ambiguous shutdown.

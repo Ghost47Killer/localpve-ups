@@ -89,7 +89,7 @@ def upgrade(previous, target):
     c.vm_only()
     c.administrator()
     if (
-        previous not in (PREVIOUS, "1.0.0")
+        previous not in (PREVIOUS, "1.0.0", "1.0.1")
         or target != c.VERSION
         or c.RUN.exists()
         or (c.CFG / ".removal").exists()
