@@ -35,6 +35,9 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                 assert fields==dict(ip='192.0.2.20',enrollment_id='',confirm='yes'),fields
                 status['nodes']=[]
                 return 'SYNTHETIC — node removed'
+            if production and action=='verify_cluster':
+                assert fields==dict(name='fixture'),fields
+                return dict(cluster_verification=True,cluster='fixture',rows=[dict(name=n['name'],ip=n['ip'],status='Verified',ready=True) for n in status['nodes']],passed=True,topology='PASS — topology verified',changed=False)
             if production and action=='manual_shutdown':
                 assert fields in (dict(ip='192.0.2.20',revision='revision',review='yes',confirm='yes'),dict(ip='cluster:fixture',revision='revision',review='yes',confirm='yes'))
                 return 'SYNTHETIC — ACCEPTED'
@@ -251,6 +254,11 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         page.locator('[data-shutdown-target="192.0.2.20"]').click()
                         expect(confirm).to_be_visible()
                         confirm.get_by_role('button',name='Cancel').click()
+                        page.locator('#cluster-management').get_by_role('button',name='Verify cluster',exact=True).click()
+                        expect(page.locator('#ui-action-result')).to_contain_text('Cluster verification passed')
+                        expect(page.locator('#ui-action-result')).to_contain_text('No shutdown sent')
+                        expect(page.locator('#ui-action-result')).to_contain_text('Second PVE')
+                        assert calls.count('manual_shutdown')==1
                         page.locator('[data-shutdown-target="cluster:fixture"]').click()
                         expect(confirm).to_contain_text('Second PVE')
                         confirm.get_by_role('button',name='Continue').click()
@@ -344,7 +352,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                     server.sessions.clear()
                     expect(page.locator('form[action="/login"]')).to_be_visible(timeout=12000)
                     assert not errors,errors
-                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry','manual_shutdown','save_ups','save_assignments','remove_node','logs'} if production else {'status','telemetry'}),calls
+                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry','manual_shutdown','save_ups','save_assignments','remove_node','logs','verify_cluster'} if production else {'status','telemetry'}),calls
                     browser.close()
             finally: server.shutdown();worker.join(5)
     print('PASS: actual authenticated HTTPS + browser DOM, clock skew, genuine staleness, missing reading, broker failure/recovery, stopped monitoring, session expiry; no physical transport.')
