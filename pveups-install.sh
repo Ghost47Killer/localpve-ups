@@ -104,6 +104,7 @@ if ! sudo test -x /usr/sbin/sshd || ! command -v ip; then
     sudo apt-get install -y --no-install-recommends openssh-server iproute2
 fi
 sudo -- /usr/bin/python3 -I "$src/src/pveups.py" install "${SSH_CONNECTION:-}"
+sudo install -o root -g root -m 700 "$src/pveups-update.sh" /usr/local/libexec/pveups-update.sh
 configure_update_home "$HOME" "$src/pveups-update.sh"
 echo 'Installation complete. Verified development channel selected.'
 echo 'Future updates use bash ~/pveups-update.sh'
