@@ -2,6 +2,8 @@
 
 ## 1.0.1 — development candidate, physical acceptance pending
 
+- Operator controls candidate: numbered cluster creation (1–9999, existing named groups preserved), direct manual node and group shutdown actions, two-step confirmation with administrator password, and per-entry management IPv4/CIDR allowlist editing. Existing broker, quorum, firewall and revision checks remain. Independent audit and physical acceptance required.
+
 - Support migration from both v1.0.0 and historical v0.5.4, and same-version synchronization. Upgrade the older launcher once before using v1.0.1. Keep production channel unchanged.
 
 - Simplify UPS management actions, refresh telemetry on Details or Refresh, align actions right, add a red trash icon, categorize and automatically load Events logs, and make all configured nodes selectable for confirmed actual shutdown with safe receiver verification.
