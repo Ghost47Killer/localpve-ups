@@ -407,7 +407,9 @@ def active(unit):
 
 
 def fresh_save_network(action, d, f):
-    if not check_password(f.get("current", ""), auth_record()):
+    # Allowlist edits use the authenticated admin session and CSRF checks.
+    # SSH access changes retain explicit password reauthorization.
+    if action == "save_ssh" and not check_password(f.get("current", ""), auth_record()):
         fail("Current password is incorrect.")
     if not active("pveups-firewall.service"):
         fail("Managed firewall must be active.")
@@ -1688,7 +1690,7 @@ main{padding:12px}
 .allowlist-row{display:flex;align-items:end;gap:8px;margin:5px 0}
 .allowlist-row label{flex:1;min-width:0;margin:0}
 .allowlist-row button{flex-shrink:0;margin-bottom:4px}
-#shutdown-dialog [hidden],#allowlist-editor[hidden]{display:none!important}
+#shutdown-dialog [hidden],#allowlist-editor[hidden],label[data-allowlist-raw][hidden]{display:none!important}
 #shutdown-dialog .danger{margin-top:8px}
 #dashboard-nodes{margin:12px 0}
 #dashboard-nodes .node-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:6px}
@@ -2608,7 +2610,6 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             select("management", "Current management interface", choices, selected)
             + field("clients", "Authorized management IPv4 addresses / networks", st["clients"])
             + '<div id="allowlist-editor" hidden><p class="muted">Add an individual IPv4 address or a CIDR network. Existing access is retained until you apply changes.</p><div id="allowlist-rows"></div><button type="button" class="secondary" id="allowlist-add">+ Add IP / network</button><p id="allowlist-message" role="status"></p></div>'
-            + field("current", "Current administrator password", "", "password")
             + check("confirm", "Apply with console access"),
             "Apply network settings",
         ),
@@ -2979,6 +2980,8 @@ if(shutdownDialog){
   if(!option)return;
   reset();trigger=button;form.elements.ip.value=value;
   document.getElementById('shutdown-target-name').textContent=option.text;
+  // Keep the dialog outside hidden navigation pages for direct node/group actions.
+  if(shutdownDialog.parentElement!==document.body)document.body.appendChild(shutdownDialog);
   shutdownDialog.showModal();cancel.focus();
  }
  reset();
@@ -3018,7 +3021,7 @@ if(allowEditor){
   label.appendChild(input);line.append(label,remove);rows.appendChild(line);sync();if(focus)input.focus();
  }
  const initial=raw.value.split(',').map(x=>x.trim()).filter(Boolean);
- raw.type='hidden';raw.closest('label').hidden=true;raw.required=false;
+ raw.type='hidden';raw.closest('label').dataset.allowlistRaw='';raw.closest('label').hidden=true;raw.required=false;
  for(const value of initial)row(value);
  if(!initial.length)row('');
  add.addEventListener('click',()=>{if(rows.children.length<16)row('',true);});
@@ -3398,7 +3401,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "manual_shutdown",
             "enable_protection",
             "password",
-            "save_management",
             "save_ssh",
         ) and not self.server.sessions.attempt(self.client_address[0]):
             return self.send("Authorization rate limited. Wait one minute.", 429)
