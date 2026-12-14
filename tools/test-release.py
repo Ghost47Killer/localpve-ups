@@ -225,9 +225,37 @@ class Release(unittest.TestCase):
         self.assertEqual(self.d["nodes"][0]["receiver"], "live")
         w.monitor_command.assert_called_once_with("verify-cluster-receivers", "lab", timeout=45)
         self.assertFalse(self.d["protection"])
-        with self.assertRaisesRegex(ValueError, "No shutdown sent.*PVE2"):
-            w.perform("manual_shutdown", dict(ip="cluster:lab", revision=self.d["revision"], review="yes", confirm="yes"))
         w.monitor_command.assert_called_once_with("verify-cluster-receivers", "lab", timeout=45)
+
+    def test_shutdown_connection_retries_are_read_only(self):
+        sleep = self.stub(c.time, "sleep")
+        c.ssh.side_effect = [(255, ""), (255, ""), (0, c.CAPABILITY)]
+        self.assertEqual(c.shutdown_connection_check(node), dict(ready=True, attempts=3, status="Connected"))
+        self.assertEqual([x.args[1] for x in c.ssh.call_args_list], ["capabilities-v1"] * 3)
+        self.assertEqual([x.args[0] for x in sleep.call_args_list], [2, 2])
+        c.ssh.reset_mock()
+        sleep.reset_mock()
+        c.ssh.side_effect = [(255, "")] * 3
+        self.assertFalse(c.shutdown_connection_check(node)["ready"])
+        self.assertEqual(c.ssh.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_shutdown_check_session_scope_and_override(self):
+        sessions = w.Sessions()
+        token, _ = sessions.create()
+        other, _ = sessions.create()
+        report = dict(target="cluster:lab", revision="r", failed=True)
+        fields = dict(ip="cluster:lab", revision="r", review="yes", confirm="yes", override="yes")
+        sessions.record_shutdown_check(token, report)
+        self.assertFalse(sessions.consume_shutdown_check(other, fields))
+        self.assertFalse(sessions.consume_shutdown_check(token, dict(fields, override="")))
+        sessions.record_shutdown_check(token, report)
+        self.assertTrue(sessions.consume_shutdown_check(token, fields))
+        self.assertFalse(sessions.consume_shutdown_check(token, fields))
+        self.d.update(clusters={"lab": dict(mode="coordinated")}, nodes=[dict(node, cluster="lab", receiver="unverified")])
+        w.monitor_command.return_value = '[]'
+        w.perform("manual_shutdown", dict(fields, revision=self.d["revision"]))
+        w.monitor_command.assert_called_once_with("manual-cluster-native-internal", "lab", timeout=330)
 
     def test_cluster_verification_requires_complete_report(self):
         self.d.update(clusters={"lab": dict(mode="independent")}, nodes=[dict(node, cluster="lab", receiver="unverified")])
@@ -355,7 +383,8 @@ class Release(unittest.TestCase):
         self.assertIsNone(send.call_args.args[0]["authorization"])
         c.verify_node.return_value = "legacy"
         c.manual_cluster(self.d, "lab")
-        self.assertEqual(send.call_count, 1)
+        self.assertEqual(send.call_count, 2)
+        c.verify_node.assert_not_called()
 
     def test_coordinated_barrier(self):
         n2 = dict(node, ip="192.0.2.31", late_guests=True, cluster="lab")
@@ -524,17 +553,16 @@ class Release(unittest.TestCase):
         done = []
 
         def send(n, command):
-            if command == c.POWER:
-                return 0, "PVEUPS_ACCEPTED_V1"
+            self.assertEqual(command, c.POWER)
             if not n["local"]:
                 barrier.wait(3)
             done.append(n["ip"])
-            return (255, "") if n["ip"].endswith("4") else (0, c.CAPABILITY)
+            return (255, "") if n["ip"].endswith("4") else (0, "PVEUPS_ACCEPTED_V1")
 
         c.ssh.side_effect = send
         results = c.live_dispatch(self.d)
         self.assertEqual(done[-1], "192.0.2.3")
-        self.assertIn("NOT SENT", results[0][1])
+        self.assertIn("UNCONFIRMED", results[0][1])
         self.assertEqual(str(results).count("ACCEPTED"), 2)
 
     def test_virtual(self):
@@ -680,9 +708,9 @@ class Release(unittest.TestCase):
 
     def test_no_ambiguous_replay(self):
         self.stub(c, "guarded_power", side_effect=lambda n, a: c.ssh(n, c.POWER))
-        c.ssh.side_effect = [(0, c.CAPABILITY), TimeoutError()]
-        self.assertIn("UNCONFIRMED", c.deliver(node))
-        self.assertEqual([call.args[1] for call in c.ssh.call_args_list], ["capabilities-v1", c.POWER])
+        c.ssh.side_effect = [TimeoutError()]
+        self.assertIn("UNCONFIRMED", c.deliver(dict(node, receiver="unverified")))
+        self.assertEqual([call.args[1] for call in c.ssh.call_args_list], [c.POWER])
 
     def test_manual_denial(self):
         fields = dict(review="yes", confirm="yes", ip=node["ip"], revision=self.d["revision"])
@@ -692,10 +720,9 @@ class Release(unittest.TestCase):
         w.monitor_command.assert_not_called()
         self.d["nodes"][0]["hostkey"] = "pin"
         self.d["nodes"][0]["receiver"] = "legacy"
-        w.monitor_command.return_value = "legacy"
-        with self.assertRaisesRegex(ValueError, "No shutdown sent"):
-            w.perform("manual_shutdown", fields)
-        w.monitor_command.assert_called_once_with("web-test-node", node["ip"], timeout=40)
+        w.monitor_command.return_value = "SEND ATTEMPTED — DELIVERY UNCONFIRMED"
+        w.perform("manual_shutdown", fields)
+        w.monitor_command.assert_called_once_with("manual-internal", node["ip"], timeout=25)
 
     def test_monitor_ups_only(self):
         (self.tmp / "config.json").write_text(json.dumps(self.d))
