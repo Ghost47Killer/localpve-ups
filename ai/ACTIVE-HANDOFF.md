@@ -150,3 +150,6 @@ Battery deadline tranche (#58 candidate): automatic native per-node deadlines ar
 
 
 #63 cumulative stage allocation candidate: #60–#62 exact-head push and PR regressions passed. Persist first eligible target stage expiry before admission, cumulative within the eligible batch, independent for later newly eligible targets. Retain through missing telemetry, deferral, same-boot restart and definite pre-send failure; existing feed recovery/boot reset govern removal. Native and coordinated dispatch clamp to retained stage limits. Unknown runtime can still have a configured stage limit. Deliberately does not renew expired retry windows; independent review must assess retry availability, coordinated membership transitions and controller-last timing before release. Exact-head CI pending; no live actions.
+
+
+#64 deadline module consolidation: move battery_cutoff, latest_battery_cutoff, retain_battery_cutoffs and retain_stage_cutoffs unchanged into existing deadlines.py authoring module; deterministic bundled runtime retains the same functions and signatures. No change to delivery or timing semantics. #63 push/PR CI still in progress at observation. Exact-head CI pending; no live actions.
