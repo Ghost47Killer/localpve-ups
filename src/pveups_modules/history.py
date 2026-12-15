@@ -61,7 +61,22 @@ class HistoryStore:
             charge INTEGER, runtime INTEGER, load INTEGER, voltage INTEGER,
             PRIMARY KEY(address, at)) WITHOUT ROWID""")
         self.db.execute("CREATE INDEX IF NOT EXISTS samples_at ON samples(at)")
-        self.db.commit()
+        # Rebuild the counter once on opening (including upgrade from an older
+        # database). SQLite maintains it atomically with every row mutation.
+        # UPSERT below avoids REPLACE deleting an existing primary key.
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("""CREATE TABLE IF NOT EXISTS history_count (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                rows INTEGER NOT NULL CHECK(rows>=0))""")
+            self.db.execute("DROP TRIGGER IF EXISTS history_count_insert")
+            self.db.execute("DROP TRIGGER IF EXISTS history_count_delete")
+            self.db.execute("DELETE FROM history_count")
+            self.db.execute("INSERT INTO history_count SELECT 1,count(*) FROM samples")
+            self.db.execute("""CREATE TRIGGER history_count_insert AFTER INSERT ON samples
+                BEGIN UPDATE history_count SET rows=rows+1 WHERE id=1; END""")
+            self.db.execute("""CREATE TRIGGER history_count_delete AFTER DELETE ON samples
+                BEGIN UPDATE history_count SET rows=rows-1 WHERE id=1; END""")
 
     def append(self, rows, now, retention, max_rows=HISTORY_MAX_ROWS):
         if not 1 <= retention <= 90 or not 1 <= max_rows <= HISTORY_MAX_ROWS:
@@ -69,12 +84,18 @@ class HistoryStore:
         if not history_storage_available(self.path):
             raise OSError("Optional history paused to preserve incident storage headroom.")
         with self.db:
-            self.db.executemany("INSERT OR REPLACE INTO samples VALUES (?,?,?,?,?,?,?)", rows)
+            self.db.executemany("""INSERT INTO samples VALUES (?,?,?,?,?,?,?)
+                ON CONFLICT(address,at) DO UPDATE SET source=excluded.source,
+                charge=excluded.charge,runtime=excluded.runtime,
+                load=excluded.load,voltage=excluded.voltage""", rows)
             self.db.execute("DELETE FROM samples WHERE at < ?", (int(now)-retention*86400,))
             # At 20 UPS and the minimum five-second poll, even a transition on
             # every poll fits a 14-day window (4,838,420 inclusive samples).
             # The database and row bounds remain independent safety limits.
-            excess = self.db.execute("SELECT max(0,count(*)-?) FROM samples", (max_rows,)).fetchone()[0]
+            count = self.db.execute("SELECT rows FROM history_count WHERE id=1").fetchone()
+            if count is None or type(count[0]) is not int or count[0] < 0:
+                raise sqlite3.DatabaseError("History row count unavailable.")
+            excess = max(0, count[0]-max_rows)
             if excess:
                 self.db.execute("""DELETE FROM samples WHERE (address,at) IN
                     (SELECT address,at FROM samples ORDER BY at,address LIMIT ?)""", (excess,))
@@ -105,6 +126,7 @@ def history_read(path, address, hours, now, retention=None, dropped=None):
         db.execute("PRAGMA query_only=ON")
         deadline = time.monotonic()+1
         db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        db.execute("BEGIN")  # Consistent read snapshot across all diagnostics.
         # Keep the latest actual sample in each bucket; never interpolate a
         # missing reading or invent a utility interval.
         rows = db.execute("""SELECT at,source,charge,runtime,load,voltage
@@ -114,8 +136,14 @@ def history_read(path, address, hours, now, retention=None, dropped=None):
               GROUP BY (at-?)/?
             ) ORDER BY at LIMIT ?""",
             (address,address,start,end,start,width,HISTORY_POINTS+1)).fetchall()
-        # Shared capacity, actual retained extent, and recent observed rate.
-        total, oldest, newest = db.execute("SELECT count(*),min(at),max(at) FROM samples").fetchone()
+        # Use the transactional count on current databases; older databases
+        # remain readable until the first successful writer migration.
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_count'").fetchone():
+            total, = db.execute("SELECT rows FROM history_count WHERE id=1").fetchone()
+        else:
+            total, = db.execute("SELECT count(*) FROM samples").fetchone()
+        oldest, = db.execute("SELECT min(at) FROM samples").fetchone()
+        newest, = db.execute("SELECT max(at) FROM samples").fetchone()
         first,last = db.execute("SELECT min(at),max(at) FROM samples WHERE address=?", (address,)).fetchone()
         recent, recent_first, recent_last = db.execute(
             "SELECT count(*),min(at),max(at) FROM samples WHERE at>=? AND at<=?",

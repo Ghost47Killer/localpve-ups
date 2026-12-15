@@ -44,6 +44,50 @@ class HistoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             h.history_read(self.path,self.a,2,now)
 
+    def test_transactional_count_migration_upsert_prune_and_rollback(self):
+        import sqlite3
+        with sqlite3.connect(self.path) as old:
+            old.execute("""CREATE TABLE samples (at INTEGER NOT NULL,
+                address TEXT NOT NULL, source TEXT NOT NULL, charge INTEGER,
+                runtime INTEGER, load INTEGER, voltage INTEGER,
+                PRIMARY KEY(address,at)) WITHOUT ROWID""")
+            old.execute("INSERT INTO samples VALUES (?,?,?,?,?,?,?)",
+                        h.history_sample(self.a,self.r,100,valid))
+        old.close()
+        store=h.HistoryStore(self.path)
+        try:
+            def check(expected):
+                self.assertEqual(store.db.execute("SELECT rows FROM history_count").fetchone()[0],expected)
+                self.assertEqual(store.db.execute("SELECT count(*) FROM samples").fetchone()[0],expected)
+                self.assertEqual(h.history_read(self.path,self.a,1,200)["diagnostics"]["total_rows"],expected)
+            check(1)
+            statements=[]
+            store.db.set_trace_callback(statements.append)
+            store.append([h.history_sample(self.a,None,100,valid),
+                          h.history_sample(self.a,self.r,105,valid)],105,14)
+            store.db.set_trace_callback(None)
+            self.assertFalse(any("count(*)" in x.lower() for x in statements))
+            check(2)
+            self.assertEqual(store.db.execute("SELECT source FROM samples WHERE at=100").fetchone()[0],"unknown")
+            with self.assertRaises(sqlite3.IntegrityError):
+                store.append([h.history_sample(self.a,self.r,110,valid),
+                              (111,None,"utility",100,60,None,None)],111,14)
+            check(2)
+            store.append([h.history_sample(self.a,self.r,115,valid)],115,14,max_rows=1)
+            check(1)
+        finally:
+            store.close()
+        # Reopening repairs metadata after an older writer or interrupted
+        # migration; count derives from actual stored rows, never the cache.
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE history_count SET rows=100")
+        db.close()
+        reopened=h.HistoryStore(self.path)
+        try:
+            self.assertEqual(reopened.db.execute("SELECT rows FROM history_count").fetchone()[0],1)
+        finally:
+            reopened.close()
+
     def test_nonblocking_producer_transition_and_queue_full(self):
         writer = h.HistoryWriter.__new__(h.HistoryWriter)
         writer.queue = queue.Queue(maxsize=1)
