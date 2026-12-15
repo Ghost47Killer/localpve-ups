@@ -121,3 +121,11 @@ The new recovery-aware bootstrap records previous signed identity and managed in
 
 ### Boot-time firewall guard
 The signed transaction provisions a separate fixed root-owned firewall pre-start guard before the write fence can be set. On a restart while that fence exists, the guard attempts to atomically replace only the managed nftables table with loopback-only input/output and drop-forwarding policy, then refuses the normal firewall service start. This deliberately removes remote access; use the hypervisor console for recovery. A kernel/nft failure is a failed safety check, not evidence the network is restricted. Existing active firewall rules are not changed by installing the inert guard. The verified recovery path restores the previous managed rules and services after all managed bytes are coherent. Actual reboot/nft and console-recovery testing remains mandatory.
+
+### Upgrade an existing trusted bootstrap (candidate)
+
+Before staging a recovery-protocol-1 candidate, an administrator with the exact reviewed second-audit installed core/bootstrap (or matching current core) can update only the independently provisioned bootstrap using the reviewed checkout:
+
+    sudo python3 -I tools/provision-optional.py upgrade-browser-bootstrap --confirm-reviewed-bootstrap
+
+The command requires existing disarmed configuration, no maintenance fence or unresolved browser authorization, inactive fixed update service, exact existing verifier/unit, and valid existing public trust anchor and signed identity. It accepts only the pinned second-audit bootstrap digest or exact current bytes, and replaces only that file atomically. It does not change the signing key, channel, sequence, revision, candidate, verifier or unit. Interruption leaves old or new complete bytes; the same command is idempotent. Unknown legacy variants or unresolved operation records are refused for independent review; do not force-reset trust state. No key rotation is implemented here. Test this on the disposable baseline before allowing staged updates.

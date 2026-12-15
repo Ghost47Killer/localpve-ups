@@ -166,3 +166,7 @@ Battery deadline tranche (#58 candidate): automatic native per-node deadlines ar
 
 ## Second-audit remediation continuation (2026-12-15)
 Draft PR #7, dev/v1.0.3-reliability. Prior correction commits 52161b4, 1b9f386 and 88f45fd passed push regression. New changes: 437976d durable signed replacement/rollback; 999d18f pending-operation startup index (3000-record fixture); subsequent recovery/maintenance interoperability and pre-plan abort. All are development-only. Verify exact final-head CI and repeat independent Codex audit. Physical receiver migration/rollback, firewall/SSH/sudo/systemd effective controls and physical interruption/outage tests remain explicit release gates. No merge, deployment, release marker promotion, or real shutdown performed.
+
+
+## Remediation continuation — receiver capacity / trusted bootstrap
+Exact checkpoint 1770203 passed push CI (run 49639975283). Subsequent receiver archival retains retired IDs permanently while compacting only accepted old records, and a console-only pinned predecessor bootstrap transition preserves existing signed trust. Verify new final-head CI and independent Codex audit. Uncertain receiver ledger entries remain retained for independent reconciliation; no production or lab physical tests have been performed. PR #7 remains draft; no release marker promotion.

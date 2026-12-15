@@ -7,6 +7,7 @@ arbitrary web-supplied code. The default appliance installer stays unchanged.
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -26,6 +27,9 @@ MSTATE = Path("/var/lib/pveups-maintenance")
 NOTIFY = "pveups-notify"
 MARK = NCFG / ".managed"
 MAX_CONFIG = 65536
+# Independently audited second checkpoint, not arbitrary historical inputs.
+LEGACY_BOOTSTRAP_SHA = "906733a8f2fe0123261f665c582c5253baee15fd0234273772f12eb963b42597"
+LEGACY_CORE_SHA = "8b55a28b86e3479e7fdc6b08189b7c7b8403a07afe46b8bfe274b5687a2e9a4f"
 
 
 def load(path, name):
@@ -246,6 +250,85 @@ def browser_install(core, key_path, channel, sequence):
     print("Maintenance trust anchor provisioned. Stage an owner-signed release before using Update.")
 
 
+def bootstrap_transition(old, new):
+    if old == new:
+        return False
+    if hashlib.sha256(old).hexdigest()!=LEGACY_BOOTSTRAP_SHA:
+        raise RuntimeError("Installed bootstrap is not an explicitly reviewed predecessor.")
+    return True
+
+
+def bootstrap_core():
+    # Only this console action accepts the exact second-audit predecessor.
+    path=LIB/"pveups.py"
+    raw=read_regular(path,root=True)
+    if raw!=read_regular(ROOT/"src/pveups.py") and hashlib.sha256(raw).hexdigest()!=LEGACY_CORE_SHA:
+        raise RuntimeError("Installed core is not a reviewed bootstrap migration baseline.")
+    core=load(path,"installed_bootstrap_core")
+    core.root()
+    core.vm_only()
+    core.administrator()
+    for name in (".removal",".receiver-maintenance.json",".update-recovery.json",".update-write-in-progress"):
+        if os.path.lexists(CFG/name):
+            raise RuntimeError("Existing maintenance fence; resolve first.")
+    if run("systemctl","is-active","--quiet","pveups-firewall.service",check=False).returncode:
+        raise RuntimeError("Managed firewall must be active.")
+    return core
+
+
+def browser_upgrade(core):
+    """Trusted console only; one atomic file replacement, no trust reset."""
+    config=current_config()
+    if config.get("protection") is not False or config.get("manual_override"):
+        raise RuntimeError("Disarm and resolve manual authorization before bootstrap maintenance.")
+    st=MSTATE.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid or stat.S_IMODE(st.st_mode)!=0o700:
+        raise RuntimeError("Unsafe existing maintenance state directory.")
+    # Do not create or clear any authorization. Resolve ambiguous legacy state
+    # independently rather than interpreting it as an untouched installation.
+    if os.path.lexists(MSTATE/"request.json"):
+        raise RuntimeError("Existing update authorization requires inspection.")
+    if os.path.lexists(MSTATE/"operation.json"):
+        operation=json.loads(read_regular(MSTATE/"operation.json",root=True,limit=MAX_CONFIG))
+        if operation.get("state") not in ("completed","rolled_back","aborted"):
+            raise RuntimeError("Existing update operation requires recovery.")
+    if run("systemctl","show","--property=ActiveState","--value","pveups-browser-update.service").stdout.strip()!="inactive":
+        raise RuntimeError("Browser maintenance service must be inactive.")
+    version=read_regular(CFG/".managed",root=True).decode().strip()
+    commit=read_regular(CFG/".revision",root=True).decode().strip()
+    identity=read_regular(CFG/".signed-release.json",root=True,limit=MAX_CONFIG)
+    state=json.loads(identity)
+    if state!=trust_state(state["channel"],version,commit,state["sequence"]):
+        raise RuntimeError("Existing signed release identity differs.")
+    key=read_regular(CFG/"update-signing-public.pem",root=True,limit=8192)
+    check=subprocess.run(["/usr/bin/openssl","pkey","-pubin","-outform","DER"],
+                         input=key,capture_output=True,timeout=10)
+    prefix=bytes.fromhex("302a300506032b6570032100")
+    if check.returncode or len(check.stdout)!=len(prefix)+32 or not check.stdout.startswith(prefix):
+        raise RuntimeError("Existing public trust anchor is invalid.")
+    verifier=LIB/"pveups-verify-release.py"
+    unit=UNITS/"pveups-browser-update.service"
+    if read_regular(verifier,root=True)!=read_regular(ROOT/"updates/verify-release.py"):
+        raise RuntimeError("Installed verifier differs from reviewed source.")
+    expected_unit=load(ROOT/"updates/browser-update-unit.py","reviewed_browser_unit").SERVICE_UNIT
+    if read_regular(unit,root=True)!=expected_unit.encode():
+        raise RuntimeError("Installed maintenance service differs.")
+    # Refuse hidden unit overrides; no unit or verifier changes are required.
+    effective=run("systemctl","show","--property=FragmentPath","--property=DropInPaths",
+                  "--property=NeedDaemonReload","pveups-browser-update.service").stdout.splitlines()
+    if set(effective)!={"FragmentPath="+str(unit),"DropInPaths=","NeedDaemonReload=no"}:
+        raise RuntimeError("Unexpected effective maintenance unit.")
+    target=LIB/"pveups-browser-update.py"
+    old=read_regular(target,root=True)
+    new=read_regular(ROOT/"updates/browser-update.py")
+    compile(new,str(target),"exec")
+    if bootstrap_transition(old,new):
+        core.put(target,new.decode("utf-8"),0o644)
+    if read_regular(target,root=True)!=new or read_regular(CFG/".signed-release.json",root=True)!=identity or read_regular(CFG/"update-signing-public.pem",root=True)!=key:
+        raise RuntimeError("Bootstrap or trust-state readback differs.")
+    print("Recovery-aware bootstrap verified. Existing channel, sequence and public trust anchor preserved.")
+
+
 def manual_worker_install(core):
     current_config()
     path=LIB/"pveups-web.py"
@@ -268,6 +351,8 @@ def main():
     notify.add_argument("config", type=Path)
     actions.add_parser("disable-notifications")
     actions.add_parser("manual-worker")
+    upgrade = actions.add_parser("upgrade-browser-bootstrap")
+    upgrade.add_argument("--confirm-reviewed-bootstrap",action="store_true",required=True)
     browser = actions.add_parser("browser-update")
     browser.add_argument("public_key", type=Path)
     browser.add_argument("--channel", choices=("development", "production"), required=True)
@@ -277,6 +362,9 @@ def main():
         parser.exit(1, "Run using sudo from a normal administrator.\n")
     try:
         with locks():
+            if args.action == "upgrade-browser-bootstrap":
+                browser_upgrade(bootstrap_core())
+                return
             core = installed_core()
             if args.action == "notifications":
                 notification_install(core, args.config)

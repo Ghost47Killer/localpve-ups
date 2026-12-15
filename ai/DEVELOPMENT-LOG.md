@@ -214,3 +214,7 @@ Battery deadline tranche (#58 candidate): automatic native per-node deadlines ar
 
 ### 2026-12-15 — Second-audit correction continuation
 Implemented durable signed-update rollback plans and boot-time write fences, an authoritative pending-operation index with one-time legacy migration, and pre-plan recovery/maintenance interoperability. Added filesystem-only interruption, 3000-record startup, corruption and manual authorization tests. Initial three corrective commits passed push CI; final-head results require verification. Privileged installed-system acceptance is not inferred from CI.
+
+
+### Receiver capacity and bootstrap compatibility
+Added explicit accepted-record archive/compaction with permanent deduplication identities, and an exact predecessor trusted-bootstrap transition preserving signed trust state. Added offline tests; physical privileged acceptance remains pending. Previous 1770203 checkpoint completed CI successfully.

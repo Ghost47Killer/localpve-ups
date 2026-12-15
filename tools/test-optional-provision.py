@@ -1,5 +1,7 @@
 """Offline provisioning policy checks. Never modifies the host."""
 import importlib.util
+import hashlib
+from unittest.mock import patch
 import json
 import os
 from pathlib import Path
@@ -34,6 +36,15 @@ class ProvisionTests(unittest.TestCase):
                      ("development", "1.0.2", "a"*40, True)):
             with self.subTest(args=args), self.assertRaises(RuntimeError):
                 p.trust_state(*args)
+
+    def test_bootstrap_transition_is_exact_and_idempotent(self):
+        old=b"reviewed predecessor"
+        new=b"reviewed successor"
+        with patch.object(p,"LEGACY_BOOTSTRAP_SHA",hashlib.sha256(old).hexdigest()):
+            self.assertTrue(p.bootstrap_transition(old,new))
+            self.assertFalse(p.bootstrap_transition(new,new))
+            with self.assertRaises(RuntimeError):
+                p.bootstrap_transition(b"modified predecessor",new)
 
     def test_source_symlink_and_oversize_rejected(self):
         with tempfile.TemporaryDirectory() as d:
