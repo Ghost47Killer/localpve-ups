@@ -1566,6 +1566,8 @@ def perform(action, f):
         if issues:
             fail(" ".join(issues)[:330])
         targets = c.protection_targets(d)
+        if not c.incident_capacity_available(d["nodes"]):
+            fail("Incident storage headroom is insufficient or unknown. Preserve evidence and free space before enabling protection.")
         statuses = json.loads(monitor_command("verify-all", timeout=45))
         if not targets or statuses != ["live"] * len(targets):
             fail("Receiver verification failed. Recheck nodes in Testing.")
@@ -3298,7 +3300,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out += power_topology(s)
     out += '<section><h2>Shutdown operation status</h2><div id="operation-progress" aria-live="polite">No recent operation loaded.</div><small class="muted">Accepted is not proof of physical poweroff. A running record may survive interruption; check timestamps and host console.</small></section>'
     out += '<section><h2>Shutdown timing diagnostics</h2><div id="deadline-diagnostics" aria-live="polite">Waiting for retained timing evidence.</div><small class="muted">Estimates from the last valid decision, not authorization or guaranteed battery life. Readiness, cluster checks and new samples may shorten dispatch time.</small><p id="startup-reconciliation" class="muted small"></p></section>'
-    out += '<section><h2>Operational health</h2><p id="receiver-health">Waiting for scheduled receiver checks.</p><small class="muted">UPS data is checked continuously. Receiver checks are read-only and scheduled when utility is stable. Authorization alone does not prove readiness.</small></section>'
+    out += '<section><h2>Operational health</h2><p id="receiver-health">Waiting for scheduled receiver checks.</p><p id="incident-storage-health" role="status">Checking incident storage capacity.</p><small class="muted">UPS data is checked continuously. Receiver checks are read-only and scheduled when utility is stable. Authorization alone does not prove readiness.</small></section>'
     out += (
         '<section><div class="panelhead"><h2>Shutdown protection</h2><span id="dashboard-protection" class="badge">'
         + ("Enabled" if enabled else "Off")
@@ -3841,7 +3843,14 @@ function render(d){
  if(typeof d.firewall==='boolean'){
   set('dashboard-firewall',d.firewall?'Active':'Inactive');
   document.getElementById('dashboard-firewall').className='metric '+(d.firewall?'good':'critical');
-  set('dashboard-protection',d.protection?(d.monitor&&d.firewall?'Enabled':'Unavailable'):'Off');
+  set('dashboard-protection',d.protection?(d.monitor&&d.firewall?(t.incident_storage?.status==='critical'||t.incident_storage?.status==='unknown'?'Storage blocked':!t.incident_storage?'Status unknown':'Enabled'):'Unavailable'):'Off');
+ }
+ const storage=t.incident_storage,storageEl=document.getElementById('incident-storage-health');
+ if(storageEl){
+  const kind=storage?.status;
+  const label=kind==='critical'?'Insufficient incident storage — shutdown admission may be refused. Preserve evidence and free space now.':kind==='low'?'Low incident storage headroom — optional history may pause. Free space before an outage.':kind==='ready'?'Incident storage headroom available.':'Incident storage capacity unknown.';
+  storageEl.textContent=label+(Number.isFinite(storage?.free_bytes)?' Available: '+(storage.free_bytes/1048576).toFixed(1)+' MiB'+(Number.isFinite(storage.free_inodes)?' · '+storage.free_inodes+' free inodes':''):'');
+  storageEl.className=kind==='critical'?'critical':kind==='low'?'warn':kind==='ready'?'good':'muted';
  }
  const health=t.health, healthAge=health?d.server_time-health.at:Infinity;
  set('receiver-health',!d.monitor?'Monitoring stopped':!health||!Number.isFinite(healthAge)||healthAge<0?'Receiver health unknown / not yet tested':(health.ok?'Scheduled receiver checks passed':'Receiver or cluster check failed')+' · '+Object.entries(health.nodes||{}).map(([a,v])=>a+': '+v).join(', ')+' · '+timeText(health.at));

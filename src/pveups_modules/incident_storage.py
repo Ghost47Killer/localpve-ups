@@ -131,15 +131,29 @@ def coordinator_archive_previous(node, record):
         persist_json(STATE,record,filename)
 
 
-def incident_capacity_available(nodes):
-    """Conservative pre-intent free-space check; no automatic evidence deletion.
+def incident_storage_health(nodes):
+    """Read-only capacity estimate, not a reservation or a delivery guarantee."""
+    minimum_bytes = 4*1024*1024 + len(nodes)*256*1024
+    minimum_inodes = 64 + len(nodes)*8
+    try:
+        v = os.statvfs(STATE)
+        free = v.f_bavail*v.f_frsize
+        inodes = None if v.f_files == 0 else v.f_favail
+        if free < 0 or (inodes is not None and inodes < 0):
+            raise ValueError("Invalid filesystem capacity.")
+    except (OSError, ValueError):
+        return dict(status="unknown", free_bytes=None, free_inodes=None,
+                    required_bytes=minimum_bytes, required_inodes=minimum_inodes)
+    critical = free < minimum_bytes or (inodes is not None and inodes < minimum_inodes)
+    low = free < HISTORY_MIN_FREE_BYTES or (inodes is not None and inodes < HISTORY_MIN_FREE_INODES)
+    return dict(status="critical" if critical else "low" if low else "ready",
+                free_bytes=free, free_inodes=inodes, required_bytes=minimum_bytes,
+                required_inodes=minimum_inodes)
 
-    Reserve room for journal, per-target evidence and atomic replacements.
-    This is a headroom check, not a guarantee against external disk consumers.
-    """
-    v=os.statvfs(STATE)
-    return (v.f_bavail*v.f_frsize >= 4*1024*1024 + len(nodes)*256*1024
-            and (v.f_files==0 or v.f_favail>=64+len(nodes)*8))
+
+def incident_capacity_available(nodes):
+    """Conservative pre-intent headroom check; never delete evidence or bypass."""
+    return incident_storage_health(nodes)["status"] in ("ready", "low")
 
 
 def coordinator_reserve(config, nodes, operation_id, mode):

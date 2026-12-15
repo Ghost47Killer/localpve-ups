@@ -472,6 +472,28 @@ class Release(unittest.TestCase):
         w.perform("save_node", dict(node, ups_assignment="all"))
         self.assertEqual(self.d["nodes"][0]["ups_ips"], [])
 
+    def test_storage_health_and_arming_fail_closed(self):
+        def disk(free, inodes, files=10000):
+            return Mock(f_bavail=free, f_frsize=1, f_files=files, f_favail=inodes)
+        minimum=4*1024*1024+256*1024
+        for fake, status, allowed in (
+                (disk(minimum-1,1000),"critical",False),
+                (disk(minimum,71),"critical",False),
+                (disk(minimum,72),"low",True),
+                (disk(c.HISTORY_MIN_FREE_BYTES,512),"ready",True),
+                (disk(c.HISTORY_MIN_FREE_BYTES,0,0),"ready",True)):
+            with patch.object(c.os,"statvfs",return_value=fake):
+                self.assertEqual(c.incident_storage_health([node])["status"],status)
+                self.assertEqual(c.incident_capacity_available([node]),allowed)
+        with patch.object(c.os,"statvfs",side_effect=OSError("unavailable")):
+            self.assertEqual(c.incident_storage_health([node])["status"],"unknown")
+            self.assertFalse(c.incident_capacity_available([node]))
+            with self.assertRaisesRegex(ValueError,"Incident storage"):
+                w.perform("enable_protection",dict(revision=self.d["revision"],confirm="yes"))
+        self.assertFalse(self.d["protection"])
+        w.monitor_command.assert_not_called()
+        c.ssh.assert_not_called()
+
     def test_protection(self):
         self.assertFalse(self.d["protection"])
         f = dict(revision=self.d["revision"], confirm="yes")
