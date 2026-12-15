@@ -1013,9 +1013,8 @@ def read_ups(u):
 
 
 def ssh(n, command):
-    if command not in ("check", "capabilities-v1", "pveups-denial-check", "", POWER,
-                       "cluster-capabilities-v1", "cluster-info-v1", "guest-status-v1", "guest-stop-v1"):
-        fail("Invalid SSH request.")
+    if not allowed_receiver_command(n, command):
+        fail("Invalid SSH request for selected receiver protocol.")
     a = ip(n["ip"])
     args = [
         "/usr/bin/ssh",
@@ -1087,9 +1086,28 @@ def receiver_protocol(node):
     return value
 
 
+def allowed_receiver_command(node, command):
+    """Closed transport vocabulary. V2 never sends the legacy power verbs."""
+    version = receiver_protocol(node)
+    if not isinstance(command, str):
+        return False
+    if command in ("check", "capabilities-v1", "pveups-denial-check", "",
+                   "cluster-capabilities-v1", "cluster-info-v1", "guest-status-v1"):
+        return True
+    if version == 1:
+        return command in ("pveups-poweroff-v1", "guest-stop-v1")
+    if command == "capabilities-v2":
+        return True
+    match = re.fullmatch(r"pveups-v2 (poweroff|guest-stop) [0-9a-f]{32} ([0-9]{1,12}) ([0-9]{1,12})", command)
+    return bool(match and 1 <= int(match[3])-int(match[2]) <= 30)
+
+
 def v2_capability(node, transport, clock=time.time):
     start=clock()
-    result=transport(node,"capabilities-v2")
+    try:
+        result=transport(node,"capabilities-v2")
+    except Exception:
+        return False
     end=clock()
     if not isinstance(result,tuple) or len(result)!=2 or result[0]!=0 or not isinstance(result[1],str):
         return False
@@ -1477,6 +1495,19 @@ def final_dispatch_deadline(start, guest_end, now, emergency=False):
     if emergency and guest_end <= start:
         end = min(start + POWEROFF_WINDOW, now + POWEROFF_WINDOW)
     return end
+
+def stage_window(config, nodes, cluster_mode, cluster_settings):
+    """Maximum wall-clock allocation for one parallel stage, including final send."""
+    windows = [POWEROFF_WINDOW]
+    for name in {n.get("cluster", "") for n in nodes}:
+        if name and cluster_mode(config, name) == "coordinated":
+            windows.append(cluster_settings(config, name)["deadline"] + POWEROFF_WINDOW)
+    return max(windows)
+
+
+def stage_cutoff(batch_start, allocated, stage_start, window):
+    """Later stages cannot restart the original cumulative budget."""
+    return min(batch_start + allocated + window, stage_start + window)
 # END MODULE deadlines.py
 
 
@@ -1490,6 +1521,11 @@ def coordinated_dispatch(c, name, nodes, readings=()):
     limit = spec.get("deadline", 180)
     budget = runtime_budget(c, nodes, readings or latest_readings(c), reserve)
     end = guest_deadline(start, limit, budget, c.get("_batch_started") if readings else None)
+    stage_end = c.get("_stage_deadline")
+    if stage_end is not None:
+        end = min(end, stage_end - POWEROFF_WINDOW)
+        if not time_for_request(stage_end, start, 2 * SSH_WINDOW):
+            return outcome("NOT SENT — shutdown request deadline expired")
     journal = c.get("_journal")
     if journal:
         for n in nodes:
@@ -1553,6 +1589,8 @@ def coordinated_dispatch(c, name, nodes, readings=()):
     else:
         LOG.warning("Cluster %s all guests verified stopped; requesting parallel physical poweroff", name)
     power_end = final_dispatch_deadline(start, end, time.monotonic(), emergency=not complete)
+    if stage_end is not None:
+        power_end = min(power_end, stage_end)
     results = live_dispatch(dict(c, nodes=nodes, _poweroff_deadline=power_end))
     if not complete:
         results = [(a, "NATIVE DEADLINE FALLBACK — " + result) for a, result in results]
@@ -1587,12 +1625,20 @@ def dispatch_scopes(c, nodes, readings):
     # Initial runtime samples belong to the batch start, not each later stage.
     c = dict(c, _batch_started=c.get("_batch_started", time.monotonic()))
     results = []
+    allocated = 0
     for stage, members in stage_batches(c, nodes):
+        start = time.monotonic()
+        window = stage_window(c, members, cluster_mode, cluster_settings)
+        end = stage_cutoff(c["_batch_started"], allocated, start, window)
+        allocated += window
         journal = c.get("_journal")
         if journal:
             for n in members:
                 journal.update(n["ip"], "stage_" + str(stage) + "_starting")
-        results.extend(dispatch_stage(c, members, readings))
+        if not time_for_request(end, time.monotonic(), 2 * SSH_WINDOW):
+            results.extend((n["ip"], "NOT SENT — shutdown request deadline expired") for n in members)
+            continue
+        results.extend(dispatch_stage(dict(c, _stage_deadline=end, _stage_started=start), members, readings))
     return results
 
 
@@ -1607,17 +1653,22 @@ def dispatch_stage(c, nodes, readings):
             local.append(n)
         else:
             native.append(n)
+    # Native members have their own bounded window even if a parallel
+    # coordinated group is allocated longer. No new window after a wait.
+    now = time.monotonic()
+    native_end = min(c.get("_stage_deadline", now + POWEROFF_WINDOW),
+                     c.get("_stage_started", now) + POWEROFF_WINDOW)
     if not groups:
-        return live_dispatch(dict(c, nodes=nodes))
+        return live_dispatch(dict(c, nodes=nodes, _poweroff_deadline=native_end))
     jobs = [(name, members) for name, members in groups.items()]
     if native:
         jobs.append(("", native))
     def run_group(job):
         name, members = job
-        return coordinated_dispatch(c, name, members, readings) if name else live_dispatch(dict(c, nodes=members))
+        return coordinated_dispatch(c, name, members, readings) if name else live_dispatch(dict(c, nodes=members, _poweroff_deadline=native_end))
     results = [result for batch in parallel(jobs, run_group) for result in batch]
     if local:
-        results.extend(live_dispatch(dict(c, nodes=local)))
+        results.extend(live_dispatch(dict(c, nodes=local, _poweroff_deadline=native_end)))
     return results
 
 
@@ -2186,15 +2237,17 @@ def manual_cluster(c, name, native=False):
     if native:
         # Explicit emergency selection: deliver() checks each enrolled pinned
         # receiver independently; one offline node does not suppress others.
-        return live_dispatch(dict(c, nodes=nodes, authorization=None))
+        return live_dispatch(dict(c, nodes=nodes, authorization=None,
+                                  _poweroff_deadline=time.monotonic() + POWEROFF_WINDOW))
     if c.get("_journal"):
         for n in nodes:
             c["_journal"].update(n["ip"], "cluster_preflight")
+    preflight_end = time.monotonic() + 5 * SSH_WINDOW
     if any(n.get("receiver") != "live" for n in nodes) or parallel(nodes, verify_node) != ["live"] * len(nodes):
         return [(n["ip"], "NOT SENT — cluster receiver preflight failed") for n in nodes]
+    if time.monotonic() > preflight_end:
+        return [(n["ip"], "NOT SENT — shutdown request deadline expired") for n in nodes]
     manual = dict(c, nodes=nodes, authorization=None)
-    if cluster_mode(c, name) == "coordinated":
-        return coordinated_dispatch(manual, name, nodes)
     return dispatch_scopes(manual, nodes, ())
 
 

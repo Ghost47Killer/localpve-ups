@@ -35,3 +35,16 @@ def final_dispatch_deadline(start, guest_end, now, emergency=False):
     if emergency and guest_end <= start:
         end = min(start + POWEROFF_WINDOW, now + POWEROFF_WINDOW)
     return end
+
+def stage_window(config, nodes, cluster_mode, cluster_settings):
+    """Maximum wall-clock allocation for one parallel stage, including final send."""
+    windows = [POWEROFF_WINDOW]
+    for name in {n.get("cluster", "") for n in nodes}:
+        if name and cluster_mode(config, name) == "coordinated":
+            windows.append(cluster_settings(config, name)["deadline"] + POWEROFF_WINDOW)
+    return max(windows)
+
+
+def stage_cutoff(batch_start, allocated, stage_start, window):
+    """Later stages cannot restart the original cumulative budget."""
+    return min(batch_start + allocated + window, stage_start + window)

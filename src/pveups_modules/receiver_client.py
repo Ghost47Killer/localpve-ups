@@ -15,9 +15,28 @@ def receiver_protocol(node):
     return value
 
 
+def allowed_receiver_command(node, command):
+    """Closed transport vocabulary. V2 never sends the legacy power verbs."""
+    version = receiver_protocol(node)
+    if not isinstance(command, str):
+        return False
+    if command in ("check", "capabilities-v1", "pveups-denial-check", "",
+                   "cluster-capabilities-v1", "cluster-info-v1", "guest-status-v1"):
+        return True
+    if version == 1:
+        return command in ("pveups-poweroff-v1", "guest-stop-v1")
+    if command == "capabilities-v2":
+        return True
+    match = re.fullmatch(r"pveups-v2 (poweroff|guest-stop) [0-9a-f]{32} ([0-9]{1,12}) ([0-9]{1,12})", command)
+    return bool(match and 1 <= int(match[3])-int(match[2]) <= 30)
+
+
 def v2_capability(node, transport, clock=time.time):
     start=clock()
-    result=transport(node,"capabilities-v2")
+    try:
+        result=transport(node,"capabilities-v2")
+    except Exception:
+        return False
     end=clock()
     if not isinstance(result,tuple) or len(result)!=2 or result[0]!=0 or not isinstance(result[1],str):
         return False

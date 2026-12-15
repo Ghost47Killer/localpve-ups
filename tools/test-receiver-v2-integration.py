@@ -56,5 +56,33 @@ class IntegrationTests(unittest.TestCase):
             wire="pveups-v2 poweroff "+"a"*32+" 100 115"
             self.assertEqual(call(wire).stdout,wire)
 
+    def test_actual_controller_transport_protocol_gating(self):
+        from unittest.mock import patch, Mock
+        core=load("src/pveups.py","transport_core")
+        v1=dict(ip="192.0.2.2", receiver_protocol=1)
+        v2=dict(v1, receiver_protocol=2)
+        wire=client.power_wire(v2,"pveups-poweroff-v1",clock=lambda:100,token=lambda size:"a"*32)
+        guest=client.power_wire(v2,"guest-stop-v1",clock=lambda:100,token=lambda size:"b"*32)
+        with patch.object(core.sp,"run",return_value=Mock(returncode=0,stdout="PVEUPS_V2_ACCEPTED\n")) as runner:
+            for command in ("capabilities-v2",wire,guest,"capabilities-v1"):
+                self.assertEqual(core.ssh(v2,command),(0,"PVEUPS_V2_ACCEPTED"))
+                args=runner.call_args.args[0]
+                self.assertEqual(args[-1],command)
+                self.assertIn("StrictHostKeyChecking=yes",args)
+                self.assertEqual(runner.call_args.kwargs["timeout"],8)
+            for node, command in ((v1,wire),(v1,"capabilities-v2"),(v2,"pveups-poweroff-v1"),
+                                  (v2,"guest-stop-v1"),(v2,wire+"; reboot"),
+                                  (v2,wire.replace("100 115","100 140"))):
+                runner.reset_mock()
+                with self.assertRaises(RuntimeError):
+                    core.ssh(node,command)
+                runner.assert_not_called()
+            self.assertEqual(core.ssh(v1,"pveups-poweroff-v1"),(0,"PVEUPS_V2_ACCEPTED"))
+
+    def test_v2_transport_exception_is_not_readiness(self):
+        def broken(*args):
+            raise OSError("mock")
+        self.assertFalse(client.v2_capability(dict(receiver_protocol=2),broken,clock=lambda:100))
+
 if __name__=="__main__":
     unittest.main(verbosity=2)

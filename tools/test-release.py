@@ -266,7 +266,7 @@ class Release(unittest.TestCase):
         n = dict(node, enrollment_id="enrolled")
         self.d.update(protection=True, authorization="test", nodes=[n])
         self.stub(c, "receiver_ready", return_value=True)
-        def power(target, authorization):
+        def power(target, authorization, **kw):
             incident = c.read_state()["sent"]
             path = self.tmp / c.automatic_journal_name(incident["incident_id"])
             self.assertEqual(json.loads(path.read_text())["nodes"][n["ip"]]["state"], "dispatching")
@@ -613,7 +613,7 @@ class Release(unittest.TestCase):
             c.validate_scopes(self.d)
 
     def test_incident_restart(self):
-        self.stub(c, "guarded_power", side_effect=lambda n, a: c.ssh(n, c.POWER))
+        self.stub(c, "guarded_power", side_effect=lambda n, a, **kw: c.ssh(n, c.POWER))
         self.d.update(protection=True, authorization="test", ups=[ups, dict(ups, ip="192.0.2.11")])
 
         def answer(n, command):
@@ -629,7 +629,7 @@ class Release(unittest.TestCase):
         self.assertEqual(sum(x.args[1] == c.POWER for x in c.ssh.call_args_list), 2)
 
     def test_parallel_partial(self):
-        self.stub(c, "guarded_power", side_effect=lambda n, a: c.ssh(n, c.POWER))
+        self.stub(c, "guarded_power", side_effect=lambda n, a, **kw: c.ssh(n, c.POWER))
         self.d["nodes"] = [dict(node, ip="192.0.2." + str(i), local=i == 3) for i in (3, 4, 5)]
         barrier = threading.Barrier(2)
         done = []
@@ -1148,7 +1148,7 @@ class Release(unittest.TestCase):
         self.assertEqual(state["history"], {})
 
     def test_no_ambiguous_replay(self):
-        self.stub(c, "guarded_power", side_effect=lambda n, a: c.ssh(n, c.POWER))
+        self.stub(c, "guarded_power", side_effect=lambda n, a, **kw: c.ssh(n, c.POWER))
         c.ssh.side_effect = [(0, c.CAPABILITY), TimeoutError()]
         self.assertIn("UNCONFIRMED", c.deliver(node))
         self.assertEqual([call.args[1] for call in c.ssh.call_args_list], ["capabilities-v1", c.POWER])

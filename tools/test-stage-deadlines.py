@@ -1,0 +1,55 @@
+"""Absolute stage deadlines with fake monotonic clock and no live commands."""
+import importlib.util
+import unittest
+from unittest.mock import patch
+
+spec=importlib.util.spec_from_file_location("core","src/pveups.py")
+c=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(c)
+
+def node(ip,stage=1,local=False,cluster=""):
+    return dict(ip=ip,stage=stage,local=local,cluster=cluster)
+
+class Tests(unittest.TestCase):
+    def test_cumulative_cutoff_never_extends_for_delayed_stage(self):
+        self.assertEqual(c.stage_cutoff(100,36,150,36),172)
+        self.assertEqual(c.stage_cutoff(100,36,110,36),146)
+        self.assertEqual(c.stage_cutoff(100,36,180,36),172)
+
+    def test_late_stage_no_dispatch(self):
+        nodes=[node("192.0.2.2"),node("192.0.2.3",stage=2),node("192.0.2.4",local=True)]
+        now=[100]
+        calls=[]
+        def send(cfg,members,readings):
+            calls.append(cfg["_stage_deadline"])
+            now[0]=190
+            return [(n["ip"],"SENT — ACCEPTED") for n in members]
+        with patch.object(c.time,"monotonic",side_effect=lambda:now[0]),patch.object(c,"dispatch_stage",side_effect=send):
+            results=c.dispatch_scopes(dict(nodes=nodes,clusters={},_batch_started=100),nodes,[])
+        self.assertEqual(calls,[136,208])
+        self.assertEqual(c.delivery_status(results[1][1]),"expired")
+
+    def test_worker_queue_delay_consumes_initial_window(self):
+        nodes=[node("192.0.2.2")]
+        with patch.object(c.time,"monotonic",return_value=140),patch.object(c,"dispatch_stage") as send:
+            result=c.dispatch_scopes(dict(nodes=nodes,clusters={},_batch_started=100),nodes,[])
+        send.assert_not_called()
+        self.assertEqual(c.delivery_status(result[0][1]),"expired")
+
+    def test_native_parallel_group_keeps_shorter_window(self):
+        nodes=[node("192.0.2.2",cluster="lab"),node("192.0.2.3")]
+        cfg=dict(nodes=nodes,clusters={"lab":dict(mode="coordinated",deadline=180)},
+                 _stage_started=100,_stage_deadline=316)
+        self.assertEqual(c.stage_window(cfg,nodes,c.cluster_mode,c.cluster_settings),216)
+        with patch.object(c.time,"monotonic",return_value=110),patch.object(c,"coordinated_dispatch",return_value=[]),patch.object(c,"live_dispatch",return_value=[]) as native:
+            c.dispatch_stage(cfg,nodes,[])
+        self.assertEqual(native.call_args.args[0]["_poweroff_deadline"],136)
+
+    def test_native_manual_uses_bounded_window(self):
+        nodes=[node("192.0.2.2",cluster="lab")]
+        with patch.object(c.time,"monotonic",return_value=100),patch.object(c,"live_dispatch",return_value=[]) as native:
+            c.manual_cluster(dict(nodes=nodes,clusters={"lab":"independent"}),"lab",native=True)
+        self.assertEqual(native.call_args.args[0]["_poweroff_deadline"],136)
+
+if __name__=="__main__":
+    unittest.main(verbosity=2)

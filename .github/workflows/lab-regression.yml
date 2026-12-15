@@ -30,6 +30,7 @@ jobs:
           python3 tools/test-controller-maintenance.py
           python3 tools/test-controller-maintenance-review.py
           python3 tools/test-receiver-migration-rehearsal.py
+          python3 tools/test-stage-deadlines.py
       - name: Verify bounded historical telemetry storage
         run: python3 tools/test-history.py
       - name: Verify owner-signed release primitives
