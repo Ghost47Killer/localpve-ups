@@ -56,3 +56,7 @@ The third independent audit is preserved in `CODEX-AUDIT-3-V1.0.3-7674d338.md` (
 ## Latest lifecycle integration
 
 Post-storage development: transactional history row accounting (`2dab375e`), storage health and arming guard (`a570770b`), recoverable initial signing trust provisioning (`33195033`), and v2 receiver retirement/legacy-cleanup refusal (`c3847de3` plus follow-up). Retirement intentionally retains ledger, account, helper and rule with restricted key revoked. Full artifact uninstall or reactivation is not part of this candidate. Actual installed restart/retirement, incomplete initial trust setup recovery, storage pressure and 20-UPS long-duration polling remain acceptance gates. No production deployment, signing or power operations were performed.
+
+## Pre-freeze verification
+
+Exact checkpoint `e98da56b9198f0614e200326b60b36f50d04b3ae`: push run 49654894669 and PR run 49654908008 both SUCCESS. Prior history optimization, storage health and signed trust recovery also passed push and PR. Subsequent policy rollback integration adds a reusable redacted rollback snapshot, full current-config digest binding, legacy-history default consistency and the consolidated v1.0.3 acceptance matrix in VALIDATION.md. Recheck both exact-head workflows after this change. Feature freeze remains conditional on regression results and independent audit; no installed acceptance implied. Review H-07 mixed positive/zero redundant-feed semantics, storage pressure and nonrenewable stage windows specifically. No merge or promotion authorized.

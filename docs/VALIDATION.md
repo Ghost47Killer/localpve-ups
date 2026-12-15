@@ -70,3 +70,21 @@ The controller can label a bounded receiver response as busy, uncertain, refused
 
 ## Consolidated next audit
 Use [NEXT-AUDIT-CHECKPOINT.md](NEXT-AUDIT-CHECKPOINT.md) for the finding-by-finding independent review and soak protocol. See [UPS-RUNTIME-COMPATIBILITY.md](UPS-RUNTIME-COMPATIBILITY.md) for the implemented telemetry contract and unverified hardware matrix. Code availability, exact-head CI, independent audit and installed-system acceptance are separate evidence categories.
+
+## v1.0.3 deployment readiness matrix
+
+Do not count fixture success as installed acceptance. Record exact commit, environment, measured result, evidence location and PASS/FAIL/NOT RUN for each gate. Use disposable isolated VMs and stubbed power dispatch unless the owner explicitly authorizes a physical shutdown test. Keep production protection, release channel and keys untouched during review.
+
+| Gate | Required evidence before release |
+| --- | --- |
+| Build and provenance | Exact-head push and PR regression, deterministic bundles, all SHA-256 pins, clean source, installer/updater version agreement. |
+| Fresh installation and migration | Debian 13 controller from normal sudo administrator; old v0.5.4 and v1.0.2 migration; reboot, retained TLS/pins/credentials/explicit history, disarmed state, no unmanaged egress. |
+| Protection | Direct SNMP, receiver readiness, independent and coordinated non-HA groups, redundant feeds, stage deadlines, native fallback, interrupted/ambiguous requests and persistent dedup; physical proof separately. |
+| History | 20 UPS and 32 targets configured; 14-day nominal minute and five-second transition datasets, oldest per device, every window, pruning, restart, writer pressure, free bytes/inodes and shutdown isolation. Six million rows / 1 GiB database cap; WAL measured separately. |
+| Lifecycle | V2 migration/rollback, interrupted retirement, archived request identities, no old-ticket reactivation; preserve unresolved evidence. |
+| Updates | Initial trust setup interruption/resume, signed staging and expiry, exact CI receipt, wrong key/sequence rejection, interrupted migration/boot recovery, firewall and service readback. |
+| Recovery | Redacted policy export, apply, rollback via same review flow, current trust preserved, stale digest/changed inventory refused, monitor remains stopped, reverify and explicitly rearm only after approval. |
+| Security | Effective systemd, SSH, sudo, TLS, nftables, account and path checks, negative privilege tests, no credential leaks. |
+| Release | Independent Codex finding-by-finding acceptance, owner physical/scale acceptance, reviewed exact main CI, owner-controlled signature and separate production promotion approval. |
+
+No actual installed or 14-day wall-clock soak result is recorded. Synthetic datasets demonstrate capacity, not uninterrupted production operation. Record poll/write/query latency, queue drops, WAL and DB bytes, RSS, evidence growth and per-device coverage; investigate every missed critical poll or unexpected dispatch. Do not relax deadline or evidence safeguards to obtain a pass.

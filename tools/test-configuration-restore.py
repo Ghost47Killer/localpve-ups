@@ -61,6 +61,34 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             r["review"](dict(BASE, protection=True), doc, "a", validate)
 
+    def test_policy_rollback_uses_same_review_path_and_preserves_current_secrets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            name = "policy-rollback-" + "a"*32 + ".json"
+            path = folder / name
+            previous = copy.deepcopy(BASE)
+            previous["charge"] = 45
+            previous["ups"][0]["authpass"] = "obsolete-secret"
+            current = copy.deepcopy(BASE)
+            current["ups"][0]["authpass"] = "new-secret"
+            for value in (r["snapshot"](previous), previous):
+                path.write_bytes(r["canonical"](value))
+                path.chmod(0o600)
+                doc, source = r["read_private_backup"](folder, name, os.geteuid())
+                self.assertEqual(doc, r["snapshot"](previous))
+                candidate, identity = r["review"](current, doc, source, lambda value: None)
+                self.assertEqual(candidate["charge"], 45)
+                self.assertEqual(candidate["ups"][0]["authpass"], "new-secret")
+                self.assertFalse(candidate["protection"])
+                changed = copy.deepcopy(current)
+                changed["ups"][0]["authpass"] = "changed-after-review"
+                self.assertNotEqual(identity, r["review"](changed, doc, source, lambda value: None)[1])
+        legacy = copy.deepcopy(BASE)
+        legacy.pop("history_days")
+        self.assertEqual(r["snapshot"](legacy)["policy"]["history_days"], 14)
+        legacy["history_days"] = 0
+        self.assertEqual(r["snapshot"](legacy)["policy"]["history_days"], 0)
+
     def test_archive_never_extracts_and_refuses_duplicates(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

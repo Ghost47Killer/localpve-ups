@@ -22,7 +22,7 @@ UPS_FIELDS = ("name", "brand", "location", "thresholds")
 NODE_FIELDS = ("name", "cluster", "policy_mode", "ups_ips", "charge", "runtime",
                "late_guests", "ups_policy", "stage")
 CLUSTER_FIELDS = ("mode", "deadline", "reserve", "fallback", "outside", "stage")
-DEFAULTS = dict(recovery_seconds=0, max_battery_seconds=0, health_interval=3600, history_days=0)
+DEFAULTS = dict(recovery_seconds=0, max_battery_seconds=0, health_interval=3600, history_days=14)
 
 
 def canonical(data):
@@ -126,7 +126,7 @@ def restore_policy(current, document, validate):
 
 
 def read_private_backup(directory, name, owner=0):
-    if not re.fullmatch(r"(?:pveups-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\.tar\.gz|policy-[0-9a-f]{32}\.json)", name):
+    if not re.fullmatch(r"(?:pveups-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}\.tar\.gz|policy-(?:rollback-)?[0-9a-f]{32}\.json)", name):
         raise ValueError("Select a local private backup by filename.")
     st = directory.lstat()
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != owner or st.st_mode & 0o077:
@@ -143,7 +143,12 @@ def read_private_backup(directory, name, owner=0):
     if name.endswith(".json"):
         if len(raw) > MAX_CONFIG:
             raise ValueError("Oversized policy document.")
-        return parse_json(raw), digest(raw)
+        document = parse_json(raw)
+        # Earlier candidate rollback files contained full configuration. Only
+        # extract the allowlisted policy; never restore old trust or secrets.
+        if name.startswith("policy-rollback-") and "schema" not in document:
+            document = snapshot(document)
+        return document, digest(raw)
     result = None
     count = total = 0
     # No extraction, links or arbitrary destination paths. Read only the
@@ -174,7 +179,7 @@ def review(current, document, source_digest, validate):
         raise ValueError("Disarm protection and clear pending authorization before restore.")
     candidate = restore_policy(current, document, validate)
     identity = digest(canonical(dict(revision=current["revision"], source=source_digest,
-                                     policy=document)))
+                                     current=digest(canonical(current)), policy=document)))
     return candidate, identity
 
 
@@ -189,7 +194,7 @@ def main():
     archive = runpy.run_path(str(ROOT / "tools/archive-incident-evidence.py"))
     web = runpy.run_path(str(ROOT / "src/pveups-web.py"))
     with archive["offline"](ctl):
-        for marker in (".update-recovery.json", ".update-write-in-progress"):
+        for marker in (".update-recovery.json", ".update-write-in-progress", ".signed-provision.json"):
             ctl.r["require_absent"](ctl.cfg / marker)
         current = ctl.config()
         if args.action == "export":
@@ -219,7 +224,7 @@ def main():
         # Same trusted endpoint identities and ports: no firewall or known-host
         # changes. Keep monitor stopped. One atomic, fsynced config replacement.
         rollback = BACKUPS / ("policy-rollback-" + secrets.token_hex(16) + ".json")
-        ctl.c["put"](rollback, canonical(current).decode() + "\n", 0o600)
+        ctl.c["put"](rollback, canonical(snapshot(current)).decode() + "\n", 0o600)
         candidate["revision"] = secrets.token_hex(16)
         candidate["generation"] = secrets.token_hex(16)
         ctl.c["put"](ctl.cfg / "config.json", canonical(candidate).decode() + "\n", 0o640, ctl.gid)
