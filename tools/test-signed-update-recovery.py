@@ -94,6 +94,28 @@ class Recovery(unittest.TestCase):
         self.assertEqual(json.loads(self.operation.read_text())["state"],"completed")
         self.services.assert_not_called()
 
+    def test_firewall_guard_never_runs_normal_firewall_with_write_fence(self):
+        ns = {"__name__": "fixture"}
+        exec(compile(m.FIREWALL_GUARD_SOURCE, "guard", "exec"), ns)
+        runner = Mock(return_value=SimpleNamespace(returncode=0))
+        fence = self.root / "write-fence"
+        self.assertEqual(ns["guard"](fence, runner), 0)
+        runner.assert_not_called()
+        fence.symlink_to(self.root/"missing")
+        self.assertEqual(ns["guard"](fence, runner), 1)
+        self.assertEqual(runner.call_count, 3)
+        self.assertEqual(runner.call_args_list[0].args[0], [ns["NFT"],"list","table","inet","pveups_guard"])
+        self.assertEqual(runner.call_args_list[1].args[0], [ns["NFT"],"-c","-f","-"])
+        self.assertEqual(runner.call_args_list[2].args[0], [ns["NFT"],"-f","-"])
+        batch = runner.call_args_list[2].kwargs["input"]
+        self.assertTrue(batch.startswith("delete table inet pveups_guard"))
+        self.assertEqual(batch.count("policy drop"), 3)
+        self.assertNotIn("flush ruleset", batch)
+        runner.reset_mock()
+        runner.return_value = SimpleNamespace(returncode=1)
+        self.assertEqual(ns["guard"](fence, runner), 1)
+        self.assertTrue(runner.call_args_list[-1].kwargs["input"].startswith("table inet pveups_guard"))
+
     def test_index_invalidation_absent_and_existing_stamp(self):
         spec = importlib.util.spec_from_file_location("index_upgrade", "updates/pveups-upgrade.py")
         real = importlib.util.module_from_spec(spec)

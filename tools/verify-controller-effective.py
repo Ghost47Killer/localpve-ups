@@ -98,7 +98,15 @@ def verify_fragment(unit, expected, cfg):
     if dropins:
         if dropins != [str(permitted)]:
             raise Refused("Unreviewed systemd drop-in: "+unit)
-        content = "[Unit]\nConditionPathExists=!"+str(cfg/".update-write-in-progress")+"\n"
+        if unit == "pveups-firewall.service":
+            spec = importlib.util.spec_from_file_location("reviewed_upgrade",ROOT/"updates/pveups-upgrade.py")
+            upgrade = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(upgrade)
+            content = upgrade.FIREWALL_GATE
+            if private_bytes(LIB/upgrade.FIREWALL_GUARD_NAME) != upgrade.FIREWALL_GUARD_SOURCE.encode():
+                raise Refused("Firewall recovery guard differs.")
+        else:
+            content = "[Unit]\nConditionPathExists=!"+str(cfg/".update-write-in-progress")+"\n"
         if private_bytes(permitted) != content.encode():
             raise Refused("Unexpected recovery drop-in.")
 

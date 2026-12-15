@@ -28,6 +28,9 @@ GATED_UNITS = ("pveups.service", "pveups-web.service", "pveups-web-broker.socket
                "pveups-web-broker@.service", "pveups-manual-worker.service")
 SERVICES = ["pveups-web-broker.socket", "pveups-web.service"]
 MAX_FILE = 4 * 1024 * 1024
+FIREWALL_GUARD_NAME = "pveups-update-firewall-guard.py"
+FIREWALL_GATE = "[Service]\nExecStartPre=/usr/bin/python3 -I /usr/local/libexec/" + FIREWALL_GUARD_NAME + "\n"
+FIREWALL_GUARD_SOURCE = "\"\"\"Fixed boot safety guard for interrupted signed UPS Control updates.\"\"\"\nimport os\nfrom pathlib import Path\nimport subprocess\nimport sys\n\nFENCE = Path(\"/etc/pveups/.update-write-in-progress\")\nNFT = \"/usr/sbin/nft\"\nRULES = \"\"\"table inet pveups_guard {\n chain input { type filter hook input priority 0; policy drop; iifname \"lo\" accept; }\n chain output { type filter hook output priority 0; policy drop; oifname \"lo\" accept; }\n chain forward { type filter hook forward priority 0; policy drop; }\n}\n\"\"\"\n\n\ndef guard(fence=FENCE, runner=subprocess.run):\n    try:\n        fence.lstat()\n    except FileNotFoundError:\n        return 0\n    except OSError:\n        # Cannot establish absence. Treat the write as incomplete.\n        pass\n    common = dict(text=True, timeout=15, env={\"PATH\":\"/usr/sbin:/usr/bin:/sbin:/bin\",\"LC_ALL\":\"C\"})\n    prior = runner([NFT,\"list\",\"table\",\"inet\",\"pveups_guard\"],capture_output=True,**common)\n    batch = (\"delete table inet pveups_guard\\n\" if prior.returncode==0 else \"\") + RULES\n    # The independent guard installs only its own table. The normal\n    # firewall executable is not allowed to run against mixed source/config.\n    runner([NFT,\"-c\",\"-f\",\"-\"],input=batch,check=True,**common)\n    runner([NFT,\"-f\",\"-\"],input=batch,check=True,**common)\n    print(\"Interrupted UPS Control update: network restricted; use hypervisor console.\",file=sys.stderr)\n    return 1\n\n\nif __name__==\"__main__\":\n    sys.exit(guard())\n"
 PHASES = ("prepared", "writing", "activating", "rolling_back", "committed", "rolled_back")
 
 
@@ -155,8 +158,14 @@ def marker(c, record, phase):
 def install_boot_gates(c, w):
     # Persistent, inert when no write is pending. Protect even old unit
     # definitions after abrupt power loss while their files are inconsistent.
+    helper = w.LIB / FIREWALL_GUARD_NAME
+    if os.path.lexists(helper):
+        if read_private(helper, private=False) != FIREWALL_GUARD_SOURCE:
+            raise MaintenanceBlocked("Existing firewall recovery guard differs.")
+    else:
+        c.put(helper, FIREWALL_GUARD_SOURCE, 0o644)
     content = "[Unit]\nConditionPathExists=!" + str(c.CFG / WRITE_FENCE) + "\n"
-    for unit in GATED_UNITS:
+    for unit, gate in [(name, content) for name in GATED_UNITS] + [("pveups-firewall.service", FIREWALL_GATE)]:
         directory = SYSTEM / (unit + ".d")
         if not directory.exists():
             directory.mkdir(mode=0o755)
@@ -166,10 +175,10 @@ def install_boot_gates(c, w):
             raise MaintenanceBlocked("Unsafe update gate directory.")
         path = directory / "90-pveups-update-recovery.conf"
         if os.path.lexists(path):
-            if read_private(path, private=False) != content:
+            if read_private(path, private=False) != gate:
                 raise MaintenanceBlocked("Existing update gate differs.")
         else:
-            c.put(path, content, 0o644)
+            c.put(path, gate, 0o644)
     w.cmd(["systemctl", "daemon-reload"])
 
 
