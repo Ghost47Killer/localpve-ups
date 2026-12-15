@@ -682,6 +682,33 @@ class Release(unittest.TestCase):
         self.assertFalse(c.health_snapshot(self.d, verify, cluster, self.d["nodes"], c.parallel, lambda: 2)["ok"])
         self.assertFalse(c.health_snapshot(self.d, verify, cluster, [], c.parallel, lambda: 3)["ok"])
 
+    def test_same_outage_retry_only_definitely_unsent_native_node(self):
+        a = dict(node, enrollment_id="one")
+        b = dict(node, ip="192.0.2.31", enrollment_id="two")
+        self.d.update(protection=True, authorization="test", nodes=[a, b])
+        replies = [[(a["ip"], "NOT SENT — capability or SSH unavailable"),
+                    (b["ip"], "SEND ATTEMPTED — DELIVERY UNCONFIRMED")],
+                   [(a["ip"], "SENT — ACCEPTED — physical poweroff unverified")]]
+        send = self.stub(c, "live_dispatch", side_effect=replies)
+        low = [(ups["ip"], dict(battery, battery_status=3))]
+        for tick in (1, 20, 46, 100):
+            c.automatic_step(self.d, c.read_state(), low, tick)
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual([n["ip"] for n in send.call_args.args[0]["nodes"]], [a["ip"]])
+        self.assertEqual(c.read_state()["sent"]["delivery"][a["ip"]]["attempt"], 2)
+
+    def test_readiness_retry_identity_and_deadline(self):
+        n = dict(node, enrollment_id="one")
+        r = dict(clock_boot_id="boot", decision_at=10, delivery={
+            n["ip"]: dict(state="readiness_failed", enrollment_id="one", attempt=1)})
+        self.assertTrue(c.retryable_readiness(r, n, 55, "boot"))
+        self.assertFalse(c.retryable_readiness(r, n, 54, "boot"))
+        self.assertFalse(c.retryable_readiness(r, n, 191, "boot"))
+        self.assertFalse(c.retryable_readiness(r, n, 55, "other"))
+        self.assertFalse(c.retryable_readiness(r, dict(n, enrollment_id="new"), 55, "boot"))
+        r["delivery"][n["ip"]]["state"] = "uncertain"
+        self.assertFalse(c.retryable_readiness(r, n, 55, "boot"))
+
     def test_dependency_all_requires_every_feed(self):
         cfg = dict(self.d, ups_policy="all")
         state = dict(history={}, sent=None)

@@ -1140,6 +1140,21 @@ def record_delivery_results(record, results):
         messages = answers.get(address, [])
         result = messages[0] if len(messages) == 1 else None
         target.update(state=delivery_status(result), result=result)
+
+
+def retryable_readiness(record, node, clock, boot_id):
+    """One bounded extra native attempt only after a recorded, definite non-send."""
+    if not isinstance(record, dict) or record.get("clock_boot_id") != boot_id:
+        return False
+    if not node.get("enrollment_id"):
+        return False
+    target = record.get("delivery", {}).get(node["ip"], {})
+    started = record.get("decision_at")
+    return (target.get("state") == "readiness_failed"
+            and target.get("enrollment_id") == node["enrollment_id"]
+            and target.get("attempt") == 1
+            and isinstance(started, (int, float))
+            and 45 <= clock - started <= 180)
 # END MODULE delivery.py
 
 
@@ -1407,7 +1422,10 @@ def launch_automatic(state, record, targets, mark, dispatch, worker=None):
         save_state(state)
         return
     try:
-        record["delivery"] = {n["ip"]: dict(state="dispatching", enrollment_id=n.get("enrollment_id"), result=None) for n in targets}
+        import secrets
+        record["incident_id"] = secrets.token_hex(16)
+        record["delivery"] = {n["ip"]: dict(state="dispatching", enrollment_id=n.get("enrollment_id"),
+                              result=None, attempt=record.get("attempts", {}).get(n["ip"], 1)) for n in targets}
         mark()
         state["sent"] = record
         state["incidents"] = (state.get("incidents", []) + [record])[-20:]
@@ -1488,7 +1506,7 @@ def evaluate(c, history, addr, r, now):
         return False, "not on battery"
     last = h.get("last_battery")
     if h.get("battery_since") is None or now < h["battery_since"] or (last is not None and now - last > 2 * c.get("poll", 5) + 10):
-        h["battery_since"] = now
+        h.update(battery_since=now, battery_count=0, threshold_count=0, confirmed=False)
     h["battery_count"] += 1
     h["last_battery"] = now
     if h["battery_count"] >= 2:
@@ -1524,7 +1542,7 @@ def recovery_step(c, state, restored, now):
     return state["recovery"] >= 2 and now - state["recovery_since"] >= c.get("recovery_seconds", 0)
 
 
-def incident_step(c, state, readings, now, mode, recovery_blocked=False):
+def incident_step(c, state, readings, now, mode, recovery_blocked=False, allow_latched=False):
     # Shared by the monitor and isolated tests. Never performs network I/O.
     if mode != "cluster":
         return []
@@ -1538,7 +1556,7 @@ def incident_step(c, state, readings, now, mode, recovery_blocked=False):
         state["sent"] = None
     if c.get("ups_policy", "any") == "all" and len(reasons) != len(readings):
         return []
-    return reasons if state["sent"] is None else []
+    return reasons if state["sent"] is None or allow_latched else []
 
 
 def initialize_decision_clock(state, boot_id):
@@ -1695,23 +1713,43 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None):
     previous = state.get("sent")
     authorization = c["authorization"]
     targets, reasons = [], []
+    attempts = {}
+    known_records = {r.get("incident_id"): r for r in state.get("incidents", [])
+                     if isinstance(r, dict) and r.get("incident_id")}
+    external_controller = not any(n.get("local") for n in c["nodes"])
     triggered_groups = set()
     selected_groups = []
     for n in c["nodes"]:
         address = n["ip"]
         ns = scopes.setdefault(address, dict(history={}, sent=previous, recovery=0))
         if ns.get("authorization") != authorization:
-            ns.update(history={}, recovery=0, recovery_since=None, recovery_last=None, authorization=authorization)
+            ns.update(history={}, recovery=0, recovery_since=None, recovery_last=None,
+                      authorization=authorization, retry_blocked=True)
         policy, selected = node_policy(c, n)
         relevant = [(a, r) for a, r in readings if not selected or a in selected]
-        trips = incident_step(policy, ns, relevant, clock, "cluster", recovery_blocked)
-        if trips and n.get("policy_mode", "global") != "disabled":
-            name = n.get("cluster", "")
-            if name and cluster_mode(c, name) == "coordinated":
-                triggered_groups.add(name)
-            else:
-                targets.append(n)
-            reasons.extend(address + " via " + reason for reason in trips)
+        trips = incident_step(policy, ns, relevant, clock, "cluster", recovery_blocked, allow_latched=True)
+        if not trips or n.get("policy_mode", "global") == "disabled":
+            continue
+        name = n.get("cluster", "")
+        coordinated = bool(name and cluster_mode(c, name) == "coordinated")
+        if ns["sent"] is not None:
+            # Do not replay a coordinated guest operation or a local-controller
+            # sequence. Extra native retries require fresh battery evidence,
+            # enough reserve, the original enrollment, and an exact recorded
+            # pre-POWER failure. A crash, ambiguous ACK or inventory edit holds.
+            ref = ns["sent"]
+            prior = known_records.get(ref.get("incident_id")) if isinstance(ref, dict) else None
+            budget = runtime_budget(c, [n], relevant, 60)
+            if (coordinated or not external_controller or ns.get("retry_blocked")
+                    or budget is None or budget < 45
+                    or not retryable_readiness(prior, n, clock, state.get("clock_boot_id"))):
+                continue
+            attempts[address] = 2
+        if coordinated:
+            triggered_groups.add(name)
+        else:
+            targets.append(n)
+        reasons.extend(address + " via " + reason for reason in trips)
     cluster_scopes = state.setdefault("cluster_scopes", {})
     for name in c.get("clusters", {}):
         if cluster_mode(c, name) != "coordinated":
@@ -1739,10 +1777,12 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None):
             state["sent"] = None
         save_state(state)
         return
-    record = dict(at=now, reasons=reasons, results="Dispatch started — delivery unconfirmed")
+    record = dict(at=now, reasons=reasons, results="Dispatch started — delivery unconfirmed",
+                  decision_at=clock, clock_boot_id=state.get("clock_boot_id"), attempts=attempts)
     def mark():
         for n in targets:
-            scopes[n["ip"]]["sent"] = dict(record)
+            scopes[n["ip"]]["sent"] = dict(incident_id=record["incident_id"], at=now)
+            scopes[n["ip"]]["retry_blocked"] = False
         for name in selected_groups:
             cluster_scopes[name]["sent"] = True
     snapshot = dict(c, nodes=list(c["nodes"]))
@@ -1753,21 +1793,8 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None):
 def automatic_step(c, state, readings, now, worker=None, clock=None):
     if c.get("protection") is not True or not c.get("authorization"):
         return
-    if scoped_config(c) or "node_scopes" in state:
-        return scoped_automatic_step(c, state, readings, now, worker, clock)
-    if state.get("authorization") != c["authorization"]:
-        state.update(history={}, recovery=0, recovery_since=None, recovery_last=None, authorization=c["authorization"])
-    by_address = dict(readings)
-    readings = [(u["ip"], by_address.get(u["ip"])) for u in c["ups"]]
-    reasons = incident_step(c, state, readings, now if clock is None else clock, "cluster", bool(worker and worker.pending))
-    if not reasons:
-        save_state(state)
-        return
-    # Durable intent before any I/O. A crash may lose delivery, never replay it.
-    record = {"at": now, "reasons": reasons, "results": "Dispatch started — delivery unconfirmed"}
-    snapshot = dict(c, nodes=list(c["nodes"]))
-    return launch_automatic(state, record, snapshot["nodes"], lambda: None,
-                            lambda: live_dispatch(snapshot), worker)
+    # Use one per-node incident path even for global threshold configurations.
+    return scoped_automatic_step(c, state, readings, now, worker, clock)
 
 
 def monitor():

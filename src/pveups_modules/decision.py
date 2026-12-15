@@ -43,7 +43,7 @@ def evaluate(c, history, addr, r, now):
         return False, "not on battery"
     last = h.get("last_battery")
     if h.get("battery_since") is None or now < h["battery_since"] or (last is not None and now - last > 2 * c.get("poll", 5) + 10):
-        h["battery_since"] = now
+        h.update(battery_since=now, battery_count=0, threshold_count=0, confirmed=False)
     h["battery_count"] += 1
     h["last_battery"] = now
     if h["battery_count"] >= 2:
@@ -79,7 +79,7 @@ def recovery_step(c, state, restored, now):
     return state["recovery"] >= 2 and now - state["recovery_since"] >= c.get("recovery_seconds", 0)
 
 
-def incident_step(c, state, readings, now, mode, recovery_blocked=False):
+def incident_step(c, state, readings, now, mode, recovery_blocked=False, allow_latched=False):
     # Shared by the monitor and isolated tests. Never performs network I/O.
     if mode != "cluster":
         return []
@@ -93,7 +93,7 @@ def incident_step(c, state, readings, now, mode, recovery_blocked=False):
         state["sent"] = None
     if c.get("ups_policy", "any") == "all" and len(reasons) != len(readings):
         return []
-    return reasons if state["sent"] is None else []
+    return reasons if state["sent"] is None or allow_latched else []
 
 
 def initialize_decision_clock(state, boot_id):
