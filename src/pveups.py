@@ -1363,7 +1363,8 @@ def live_dispatch(c, deliver_one=deliver):
                                      c.get("_sample_started"), 0)
             current = latest_battery_cutoff(c, [n], 0)
             retained = c.get("_retained_battery_cutoffs", {}).get(n["ip"])
-            for cutoff in (initial, current, retained):
+            stage_cutoff_retained = c.get("_retained_stage_cutoffs", {}).get(n["ip"])
+            for cutoff in (initial, current, retained, stage_cutoff_retained):
                 if cutoff is not None:
                     deadline = min(deadline, cutoff)
         if deliver_one is not deliver:
@@ -1553,6 +1554,10 @@ def coordinated_dispatch(c, name, nodes, readings=()):
         if cutoff is not None:
             end = min(end, cutoff - POWEROFF_WINDOW)
     stage_end = c.get("_stage_deadline")
+    for n in nodes:
+        retained_stage = c.get("_retained_stage_cutoffs", {}).get(n["ip"])
+        if retained_stage is not None:
+            stage_end = retained_stage if stage_end is None else min(stage_end, retained_stage)
     if stage_end is not None:
         end = min(end, stage_end - POWEROFF_WINDOW)
         if not time_for_request(stage_end, start, 2 * SSH_WINDOW):
@@ -3469,7 +3474,8 @@ def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked):
                 rec = records[address] = dict(cutoff=cutoff, feeds=sorted(feeds),
                                               recovery=0)
             else:
-                rec["cutoff"] = min(rec["cutoff"], cutoff)
+                previous = rec.get("cutoff")
+                rec["cutoff"] = cutoff if previous is None else min(previous, cutoff)
         if rec is None:
             continue
         rec["feeds"] = sorted(feeds)
@@ -3480,8 +3486,37 @@ def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked):
         if recovery_step(c, rec, restored and address not in blocked, clock):
             del records[address]
         else:
-            result[address] = rec["cutoff"]
+            if rec.get("cutoff") is not None:
+                result[address] = rec["cutoff"]
     return result
+
+
+def retain_stage_cutoffs(c, state, targets, clock, sample_started):
+    """Allocate once per eligible target/outage, before nonblocking admission.
+
+    Stage windows are cumulative within the initial eligible batch. A later
+    independent target gets its own first eligibility time, not a deadline
+    inherited from unrelated incidents. Recovery uses the same feed evidence
+    and boot identity as retained battery estimates.
+    """
+    if sample_started is None or not state.get("clock_boot_id"):
+        return {}
+    if state.get("battery_cutoff_boot") != state["clock_boot_id"]:
+        return {}
+    records = state["battery_cutoffs"]
+    allocated = 0
+    for stage, members in stage_batches(c, targets):
+        window = stage_window(c, members, cluster_mode, cluster_settings)
+        for n in members:
+            address = n["ip"]
+            name = n.get("cluster", "")
+            own_window = window if name and cluster_mode(c, name) == "coordinated" else POWEROFF_WINDOW
+            rec = records.setdefault(address, dict(cutoff=None, feeds=coordinator_feeds(c, n), recovery=0))
+            # Never replace an already allocated window, including after a
+            # partial admission or a definite pre-send failure.
+            rec.setdefault("stage_cutoff", clock + allocated + own_window)
+        allocated += window
+    return {n["ip"]: records[n["ip"]]["stage_cutoff"] for n in targets}
 
 
 def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, sample_started=None):
@@ -3492,10 +3527,11 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
     targets, reasons, attempts, selected_groups, readings = scoped_plan(c, state, readings, clock, recovery_blocked)
     scopes, cluster_scopes = state["node_scopes"], state["cluster_scopes"]
     retained = retain_battery_cutoffs(c, state, readings, clock, sample_started, recovery_blocked)
-    # Persist estimates before admission, including when every target is deferred.
+    targets = coordinator_available(c, targets)
+    retained_stages = retain_stage_cutoffs(c, state, targets, clock, sample_started)
+    # Persist both limits before admission, even if every target is deferred.
     if sample_started is not None:
         save_state(state)
-    targets = coordinator_available(c, targets)
     groups = {n.get("cluster") for n in targets}
     selected_groups = [name for name in selected_groups if name in groups]
     attempts = {n["ip"]: attempts[n["ip"]] for n in targets if n["ip"] in attempts}
@@ -3516,7 +3552,8 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
                 cluster_scopes[name]["sent"] = True
     snapshot = dict(c, nodes=list(c["nodes"]), _batch_started=time.monotonic(),
                     _sample_started=sample_started if sample_started is not None else clock,
-                    _retained_battery_cutoffs=retained)
+                    _retained_battery_cutoffs=retained,
+                    _retained_stage_cutoffs=retained_stages)
     return launch_automatic(state, record, targets, mark,
                             lambda journal, admitted: dispatch_scopes(dict(snapshot, _journal=journal), admitted, readings),
                             worker, config=c, busy=recovery_blocked)
