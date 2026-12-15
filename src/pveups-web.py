@@ -35,7 +35,7 @@ LIB = Path("/usr/local/libexec")
 SOCKET = "/run/pveups-web-broker.sock"
 PORT = 8443
 LIMIT = 65536
-POLICY = {"poll": 5, "charge": 30, "runtime": 10, "confirm": 3, "loss_timeout": 0}
+POLICY = {"poll": 5, "charge": 30, "runtime": 10, "confirm": 3, "loss_timeout": 0, "recovery_seconds": 300, "max_battery_seconds": 0}
 CORE = None
 
 
@@ -120,13 +120,15 @@ def label(v):
 def validate_policy(f):
     c = core()
     p = {
-        k: c.number(f[k], lo, hi)
+        k: c.number(f.get(k, 0) if k in ("recovery_seconds", "max_battery_seconds") else f[k], lo, hi)
         for k, lo, hi in [
             ("poll", 5, 60),
             ("charge", 1, 100),
             ("runtime", 1, 120),
             ("confirm", 2, 10),
             ("loss_timeout", 0, 3600),
+            ("recovery_seconds", 0, 3600),
+            ("max_battery_seconds", 0, 86400),
         ]
     }
     if 0 < p["loss_timeout"] < 30:
@@ -301,12 +303,12 @@ def sanitized(d):
             for u in d["ups"]
         ],
         "nodes": [
-            {k: n[k] for k in ("ip", "name", "local", "receiver", "enrollment_id", "cluster", "policy_mode", "ups_ips", "charge", "runtime", "late_guests") if k in n}
+            {k: n[k] for k in ("ip", "name", "local", "receiver", "enrollment_id", "cluster", "policy_mode", "ups_ips", "charge", "runtime", "late_guests", "ups_policy") if k in n}
             | {"pinned": bool(n.get("hostkey"))}
             for n in d["nodes"]
         ],
         "clusters": d.get("clusters", {}),
-        "policy": {k: d[k] for k in POLICY},
+        "policy": {k: d.get(k, 0) if k in ("recovery_seconds", "max_battery_seconds") else d[k] for k in POLICY},
         "protection": d.get("protection") is True,
         "monitor_enabled": d.get("monitor_enabled", True),
         "revision": d.get("revision", ""),
@@ -561,7 +563,7 @@ def manual_shutdown(d, f):
     d["revision"] = secrets.token_hex(16)
     write_config(d)
     try:
-        result = monitor_command("manual-internal", a, timeout=25)
+        result = monitor_command("manual-internal", a, timeout=45)
     except (ValueError, OSError, sp.SubprocessError):
         result = "DELIVERY UNCONFIRMED — inspect host before any further attempt."
     return testing_save(
@@ -970,6 +972,8 @@ def perform(action, f):
             checks = json.loads(monitor_command("verify-clusters", timeout=45))
             if not checks or not all(checks.values()):
                 fail("Coordinated cluster preflight failed. Verify full membership, quorum, receiver upgrade, no HA and controller placement.")
+        # Fresh SNMP success is mandatory before automatic protection is authorized.
+        monitor_command("web-test-all-ups", timeout=45)
         d.update(protection=True, authorization=secrets.token_hex(16))
         save_config(d, arming=True)
         if not active("pveups.service"):
@@ -1080,6 +1084,7 @@ def perform(action, f):
         n["cluster"] = ensure_cluster(d, f.get("cluster", old.get("cluster", "")))
         n["late_guests"] = f.get("late_guests") == "yes" if "policy_mode" in f else old.get("late_guests", False)
         n["policy_mode"] = f.get("policy_mode", old.get("policy_mode", "global"))
+        n["ups_policy"] = f.get("ups_policy", old.get("ups_policy", "any"))
         if "ups_assignment" in f:
             scope = "all" if f.get("all_ups") == "yes" else f["ups_assignment"]
             available = {u["ip"] for u in d["ups"]}
@@ -1153,7 +1158,7 @@ def perform(action, f):
             "A shutdown was already in flight. Verify power state independently." if busy else ""
         )
     if action == "policy":
-        d.update(validate_policy(f))
+        d.update(validate_policy(dict(d, **f)))
         save_config(d)
         return "Policy saved. Review and enable protection when ready."
     if action == "test_ups":
@@ -2126,14 +2131,14 @@ def ups_assignment_fields(n, s, compact=False):
     if not s.get("ups"):
         out += '<p class="muted">No UPS devices configured. Add a UPS first.</p>'
     if not compact:
-        out += '<p class="muted">Any attached UPS can trigger the node policy; coordinated clusters shut down as a group.</p>'
+        out += '<p class="muted">The node dependency setting determines whether any or all attached UPS feeds must trigger; coordinated clusters shut down as a group.</p>'
     return out + '</fieldset>'
 
 
 def ups_assignment_label(n, s):
     selected = n.get("ups_ips", [])
     if not selected:
-        return "All UPS devices (ANY)"
+        return "All UPS devices (" + n.get("ups_policy", "any").upper() + ")"
     names = {u["ip"]: u["name"] for u in s.get("ups", [])}
     return ", ".join(names.get(ip, ip) + " (" + ip + ")" for ip in selected)
 
@@ -2151,6 +2156,7 @@ def node_form(csrf, n=None, s=None):
         + field("cluster", "Cluster ID / Name", n.get("cluster", ""), required=False, placeholder="Blank = standalone").replace('<input name="cluster"', '<input list="cluster-suggestions" maxlength="40" name="cluster"', 1)
         + '<p class="muted">Enter any valid ID/name or choose a suggestion. New groups start in independent mode.</p>'
         + select("policy_mode", "Automatic policy", [("global", "Global thresholds"), ("custom", "Node thresholds"), ("disabled", "Monitor only")], n.get("policy_mode", "global"))
+        + select("ups_policy", "UPS dependency", [("any", "OR — any feed triggers"), ("all", "AND — all feeds trigger (redundant)")], n.get("ups_policy", "any"))
         + field("charge", "Node battery threshold (%)", n.get("charge", p["charge"]), "number")
         + field("runtime", "Node runtime threshold (minutes)", n.get("runtime", p["runtime"]), "number")
         + "</div>" + ups_assignment_fields(n, s)
@@ -2205,11 +2211,14 @@ def ui_policy(csrf, s, monitor=False):
         ("runtime", "Runtime threshold (minutes)"),
         ("confirm", "Consecutive critical readings"),
         ("loss_timeout", "Communication-loss timeout (0 = disabled)"),
+        ("recovery_seconds", "Stable utility recovery (seconds; 0 = legacy two polls)"),
+        ("max_battery_seconds", "Maximum time on battery (seconds; 0 = disabled)"),
     ]
     inside = '<div class="grid">'
     for k, label in fields:
         visible = (k == "poll") if monitor else (k != "poll")
-        inside += field(k, label, p[k], "number") if visible else hidden(k, p[k])
+        value = p.get(k, 0)
+        inside += field(k, label, value, "number") if visible else hidden(k, value)
     inside += "</div>"
     return form(csrf, "policy", inside, "Save settings" if monitor else "Save policy")
 

@@ -46,7 +46,7 @@ class Release(unittest.TestCase):
         self.addCleanup(stack.close)
         self.tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         self.d = w.default_config()
-        self.d.update(ups=[ups.copy()], nodes=[node.copy()])
+        self.d.update(ups=[ups.copy()], nodes=[node.copy()], recovery_seconds=0)
         self.stub = lambda obj, name, **kwargs: stack.enter_context(patch.object(obj, name, **kwargs))
         self.stub(c, "STATE", new=self.tmp)
         self.stub(c, "CFG", new=self.tmp)
@@ -195,7 +195,7 @@ class Release(unittest.TestCase):
         self.assertIn("UNCONFIRMED", str(w.perform("manual_shutdown", f)))
         with self.assertRaises(ValueError):
             w.perform("manual_shutdown", f)
-        w.monitor_command.assert_called_once_with("manual-internal", node["ip"], timeout=25)
+        w.monitor_command.assert_called_once_with("manual-internal", node["ip"], timeout=45)
         w.check_password.assert_not_called()
 
     def test_manual_numbered_cluster_authorization(self):
@@ -653,6 +653,59 @@ class Release(unittest.TestCase):
         c.automatic_step(self.d, c.read_state(), low, 2)
         c.live_dispatch.assert_called_once()
         self.assertIn("unconfirmed", c.read_state()["sent"]["results"])
+
+    def test_dependency_all_requires_every_feed(self):
+        cfg = dict(self.d, ups_policy="all")
+        state = dict(history={}, sent=None)
+        low = dict(battery, battery_status=3)
+        self.assertFalse(c.incident_step(cfg, state, [("a", low), ("b", None)], 1, "cluster"))
+        self.assertFalse(c.incident_step(cfg, state, [("a", low), ("b", utility)], 2, "cluster"))
+        self.assertEqual(len(c.incident_step(cfg, state, [("a", low), ("b", low)], 3, "cluster")), 2)
+
+    def test_stable_recovery_resets_on_unknown_and_gap(self):
+        cfg = dict(self.d, recovery_seconds=10)
+        state = dict(history={}, sent={"at": 1})
+        for tick, reading in [(1, utility), (6, utility), (11, None), (16, utility), (21, utility)]:
+            c.incident_step(cfg, state, [("a", reading)], tick, "cluster")
+            self.assertIsNotNone(state["sent"])
+        c.incident_step(cfg, state, [("a", utility)], 26, "cluster")
+        self.assertIsNone(state["sent"])
+        state["sent"] = True
+        c.incident_step(cfg, state, [("a", utility)], 100, "cluster")
+        self.assertTrue(state["sent"])
+
+    def test_elapsed_battery_requires_fresh_continuous_samples(self):
+        cfg = dict(self.d, max_battery_seconds=10)
+        high = dict(battery, charge=90, runtime=60)
+        history = {}
+        for tick, reading in [(0, high), (5, high), (6, None), (10, high), (15, high)]:
+            self.assertFalse(c.evaluate(cfg, history, "a", reading, tick)[0])
+        self.assertTrue(c.evaluate(cfg, history, "a", high, 20)[0])
+        self.assertFalse(c.evaluate(cfg, history, "a", high, 100)[0])
+
+    def test_readiness_retries_then_only_one_power_request(self):
+        self.stub(c, "guarded_power", return_value=(0, "PVEUPS_ACCEPTED_V1"))
+        sleep = self.stub(c.time, "sleep")
+        c.ssh.side_effect = [(255, ""), (255, ""), (0, c.CAPABILITY)]
+        self.assertIn("ACCEPTED", c.deliver(node))
+        self.assertEqual(c.ssh.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+        c.guarded_power.assert_called_once()
+
+    def test_readiness_failure_sends_no_power(self):
+        power = self.stub(c, "guarded_power")
+        self.stub(c.time, "sleep")
+        c.ssh.side_effect = [(255, "")] * 3
+        self.assertIn("NOT SENT", c.deliver(node))
+        self.assertEqual(c.ssh.call_count, 3)
+        power.assert_not_called()
+
+    def test_clock_migration_keeps_delivery_latches(self):
+        state = dict(sent=True, history={"a": {"last_battery": 123}}, node_scopes={"n": dict(sent=True, history={})})
+        c.initialize_decision_clock(state, "boot")
+        self.assertTrue(state["sent"])
+        self.assertTrue(state["node_scopes"]["n"]["sent"])
+        self.assertEqual(state["history"], {})
 
     def test_no_ambiguous_replay(self):
         self.stub(c, "guarded_power", side_effect=lambda n, a: c.ssh(n, c.POWER))

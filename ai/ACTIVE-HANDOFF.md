@@ -61,3 +61,8 @@ Browser suite needs Playwright and Chromium/Chrome as in the workflow. Do not co
 ## Deferred architecture
 
 One active controller remains the supported deployment model (dedicated Debian 13 PC or VM). Multi-controller pairing, synchronization, shared incident state and multi-receiver authorization are deferred until the single-controller candidate is stable and physically accepted. Do not configure multiple active controllers or change receiver/quorum behavior in this UI iteration.
+
+
+## v1.0.3 reliability development (draft)
+
+Branch `dev/v1.0.3-reliability`: first tranche adds three read-only capability attempts (2 s spacing), per-node AND/OR feeds, configurable recovery delay (fresh installs 300 s; absent legacy field retains two polls), optional maximum elapsed battery time (disabled), monotonic decisions with boot-aware timing reset, and a fresh all-UPS test before arming. No receiver protocol or security permission change. Existing production channel/version is intentionally unchanged. Pending: persistent per-node dispatch outcomes and later safe retry, explicit send-anyway workflow, hard shared deadlines, scheduled health checks, all P1 work, independent regression and physical acceptance. No ntfy/HA/Ceph in scope.

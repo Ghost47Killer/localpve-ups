@@ -310,6 +310,8 @@ def validate_scopes(c):
             fail("Invalid guest dependency setting.")
         if cluster and cluster_mode(c, cluster) == "coordinated" and n.get("local"):
             fail("Coordinated mode requires the active controller outside the protected cluster.")
+        if n.get("ups_policy", "any") not in ("any", "all"):
+            fail("Invalid UPS dependency policy.")
         mode = n.get("policy_mode", "global")
         if mode not in ("global", "custom", "disabled"):
             fail("Invalid node policy mode.")
@@ -334,14 +336,14 @@ def protection_targets(c):
 
 def scoped_config(c):
     return bool(c.get("clusters")) or any(
-        n.get("policy_mode", "global") != "global" or n.get("ups_ips")
+        n.get("policy_mode", "global") != "global" or n.get("ups_ips") or n.get("ups_policy", "any") != "any"
         for n in c["nodes"]
     )
 
 
 def node_policy(c, n):
     selected = set(n.get("ups_ips", []))
-    policy = dict(c)
+    policy = dict(c, ups_policy=n.get("ups_policy", "any"))
     if n.get("policy_mode") == "custom":
         policy.update(charge=n["charge"], runtime=n["runtime"])
     return policy, selected
@@ -365,6 +367,8 @@ def validate(c):
     number(c["runtime"], 1, 120)
     number(c["confirm"], 2, 10)
     number(c["loss_timeout"], 0, 3600)
+    number(c.get("recovery_seconds", 0), 0, 3600)
+    number(c.get("max_battery_seconds", 0), 0, 86400)
     if 0 < c["loss_timeout"] < 30:
         fail("Loss timeout must be zero or at least 30 s.")
     for u in c["ups"]:
@@ -1087,18 +1091,25 @@ def guarded_power(n, authorization):
     return guarded_request(n, authorization, POWER)
 
 
+def receiver_ready(n, attempts=3):
+    """Read-only capability retries. Never send POWER from this loop."""
+    if n.get("receiver") != "live" or not n.get("hostkey"):
+        return False
+    for attempt in range(attempts):
+        try:
+            if ssh(n, "capabilities-v1") == (0, CAPABILITY):
+                return True
+        except Exception:
+            pass
+        if attempt + 1 < attempts:
+            time.sleep(2)
+    return False
+
+
 def deliver(n, authorization=None):
-    # First recheck capability over pinned SSH, even after successful enrollment.
-    # The last step is deliberately outside every retry loop.
-    try:
-        if (
-            n.get("receiver") != "live"
-            or not n.get("hostkey")
-            or ssh(n, "capabilities-v1") != (0, CAPABILITY)
-        ):
-            return "NOT SENT — capability or SSH unavailable"
-    except Exception:
-        return "NOT SENT — preflight failed"
+    # POWER is deliberately outside every retry loop. An absent ACK is ambiguous.
+    if not receiver_ready(n):
+        return "NOT SENT — capability or SSH unavailable"
     try:
         result = guarded_power(n, authorization)
         if result is None:
@@ -1408,11 +1419,12 @@ def evaluate(c, history, addr, r, now):
         try:
             validate_reading(r)
         except RuntimeError:
-            h.update(threshold_count=0, battery_count=0)
+            h.update(threshold_count=0, battery_count=0, battery_since=None)
             return False, "invalid reading"
     if r is None:
         h["threshold_count"] = 0
         h["battery_count"] = 0
+        h["battery_since"] = None
         last = h["last_battery"]
         elapsed = now - last if last is not None else -1
         return (
@@ -1422,14 +1434,20 @@ def evaluate(c, history, addr, r, now):
     on = r["source"] == 5
     if not on:
         # Other sources (bypass, booster, reducer, off) do not establish battery outage.
-        h.update(battery_count=0, threshold_count=0, last_battery=None, confirmed=False)
+        h.update(battery_count=0, threshold_count=0, last_battery=None, confirmed=False, battery_since=None)
         return False, "not on battery"
+    last = h.get("last_battery")
+    if h.get("battery_since") is None or now < h["battery_since"] or (last is not None and now - last > 2 * c.get("poll", 5) + 10):
+        h["battery_since"] = now
     h["battery_count"] += 1
     h["last_battery"] = now
     if h["battery_count"] >= 2:
         h["confirmed"] = True
     if r["battery_status"] in (3, 4):
         return True, "UPS reports low/depleted battery while on battery"
+    limit = c.get("max_battery_seconds", 0)
+    if limit and h["battery_count"] >= 2 and now - h["battery_since"] >= limit:
+        return True, "maximum time on battery reached"
     critical = r["charge"] <= c["charge"] or r["runtime"] <= c["runtime"]
     h["threshold_count"] = h["threshold_count"] + 1 if critical else 0
     return h["threshold_count"] >= c["confirm"], "battery charge/runtime threshold"
@@ -1464,7 +1482,28 @@ def save_state(s, filename="incident.json"):
             os.unlink(tmp)
 
 
-def incident_step(c, state, readings, now, mode):
+def utility_reading(r):
+    try:
+        return validate_reading(r)["source"] == 3
+    except (RuntimeError, TypeError, KeyError):
+        return False
+
+
+def recovery_step(c, state, restored, now):
+    """Require continuous fresh utility samples; zero retains legacy two-poll behavior."""
+    last = state.get("recovery_last")
+    if not restored or (last is not None and (now < last or now - last > 2 * c.get("poll", 5) + 10)):
+        state.update(recovery=0, recovery_since=None, recovery_last=None)
+    if not restored:
+        return False
+    if state.get("recovery_since") is None:
+        state["recovery_since"] = now
+    state["recovery_last"] = now
+    state["recovery"] = min(2, state.get("recovery", 0) + 1)
+    return state["recovery"] >= 2 and now - state["recovery_since"] >= c.get("recovery_seconds", 0)
+
+
+def incident_step(c, state, readings, now, mode, recovery_blocked=False):
     # Shared by the monitor and isolated tests. Never performs network I/O.
     if mode != "cluster":
         return []
@@ -1473,10 +1512,11 @@ def incident_step(c, state, readings, now, mode):
         trip, reason = evaluate(c, state["history"], address, r, now)
         if trip:
             reasons.append(address + " " + reason)
-    restored = bool(readings) and all(r is not None and r["source"] == 3 for _, r in readings)
-    state["recovery"] = min(2, state.get("recovery", 0) + 1) if restored else 0
-    if state["recovery"] >= 2:
+    restored = bool(readings) and all(utility_reading(r) for _, r in readings)
+    if recovery_step(c, state, restored and not recovery_blocked, now):
         state["sent"] = None
+    if c.get("ups_policy", "any") == "all" and len(reasons) != len(readings):
+        return []
     return reasons if state["sent"] is None else []
 
 
@@ -1577,9 +1617,13 @@ def simulation_report(policy, scenario, charge=25, runtime=8):
     return {"scenario": scenario, "status": "PASS" if ok else "FAIL", "events": events}
 
 
-def scoped_automatic_step(c, state, readings, now, worker=None):
+def scoped_automatic_step(c, state, readings, now, worker=None, clock=None):
     # Independent durable intent per address; prior global intent is inherited
     # conservatively. Reconfiguration/restart never clears an unrecovered latch.
+    clock = now if clock is None else clock
+    recovery_blocked = bool(worker and worker.pending)
+    by_address = dict(readings)
+    readings = [(u["ip"], by_address.get(u["ip"])) for u in c["ups"]]
     scopes = state.setdefault("node_scopes", {})
     previous = state.get("sent")
     authorization = c["authorization"]
@@ -1590,10 +1634,10 @@ def scoped_automatic_step(c, state, readings, now, worker=None):
         address = n["ip"]
         ns = scopes.setdefault(address, dict(history={}, sent=previous, recovery=0))
         if ns.get("authorization") != authorization:
-            ns.update(history={}, recovery=0, authorization=authorization)
+            ns.update(history={}, recovery=0, recovery_since=None, recovery_last=None, authorization=authorization)
         policy, selected = node_policy(c, n)
         relevant = [(a, r) for a, r in readings if not selected or a in selected]
-        trips = incident_step(policy, ns, relevant, now, "cluster")
+        trips = incident_step(policy, ns, relevant, clock, "cluster", recovery_blocked)
         if trips and n.get("policy_mode", "global") != "disabled":
             name = n.get("cluster", "")
             if name and cluster_mode(c, name) == "coordinated":
@@ -1613,9 +1657,8 @@ def scoped_automatic_step(c, state, readings, now, worker=None):
             group_state["sent"] = True
         selected = [node_policy(c, n)[1] for n in members]
         relevant = [r for a, r in readings if any(not ips or a in ips for ips in selected)]
-        restored = bool(relevant) and all(r is not None and r["source"] == 3 for r in relevant)
-        group_state["recovery"] = min(2, group_state.get("recovery", 0) + 1) if restored else 0
-        if group_state["recovery"] >= 2:
+        restored = bool(relevant) and all(utility_reading(r) for r in relevant)
+        if recovery_step(c, group_state, restored and not recovery_blocked, clock):
             group_state["sent"] = None
         if name in triggered_groups and group_state["sent"] is None:
             targets.extend(members)
@@ -1640,14 +1683,16 @@ def scoped_automatic_step(c, state, readings, now, worker=None):
                             lambda: dispatch_scopes(snapshot, targets, readings), worker)
 
 
-def automatic_step(c, state, readings, now, worker=None):
+def automatic_step(c, state, readings, now, worker=None, clock=None):
     if c.get("protection") is not True or not c.get("authorization"):
         return
     if scoped_config(c) or "node_scopes" in state:
-        return scoped_automatic_step(c, state, readings, now, worker)
+        return scoped_automatic_step(c, state, readings, now, worker, clock)
     if state.get("authorization") != c["authorization"]:
-        state.update(history={}, recovery=0, authorization=c["authorization"])
-    reasons = incident_step(c, state, readings, now, "cluster")
+        state.update(history={}, recovery=0, recovery_since=None, recovery_last=None, authorization=c["authorization"])
+    by_address = dict(readings)
+    readings = [(u["ip"], by_address.get(u["ip"])) for u in c["ups"]]
+    reasons = incident_step(c, state, readings, now if clock is None else clock, "cluster", bool(worker and worker.pending))
     if not reasons:
         save_state(state)
         return
@@ -1676,8 +1721,24 @@ def monitor():
         monitor_loop(c, armed)
 
 
+def initialize_decision_clock(state, boot_id):
+    # Keep durable delivery latches; reset timing evidence on reboot/legacy migration.
+    scopes = [state, *state.get("node_scopes", {}).values(), *state.get("cluster_scopes", {}).values()]
+    for scope in scopes:
+        scope.update(recovery=0, recovery_since=None, recovery_last=None)
+        if state.get("clock_boot_id") != boot_id:
+            scope["history"] = {}
+        else:
+            for history in scope.get("history", {}).values():
+                # Require fresh readings after a service restart.
+                history.update(battery_count=0, threshold_count=0, confirmed=False)
+    state["clock_boot_id"] = boot_id
+
+
 def monitor_loop(c, armed):
     state = read_state() if armed else None
+    if state is not None:
+        initialize_decision_clock(state, Path("/proc/sys/kernel/random/boot_id").read_text().strip())
     worker = AutomaticDispatchWorker() if armed else None
     LOG.info("PVEUPS %s started. Automatic protection enabled: %s", VERSION, armed)
     import threading
@@ -1711,7 +1772,7 @@ def monitor_loop(c, armed):
             if not armed:
                 c["nodes"] = []
         if armed:
-            automatic_step(c, state, readings, now, worker)
+            automatic_step(c, state, readings, now, worker, time.monotonic())
         time.sleep(max(0, c["poll"] - (time.monotonic() - start)))
 
 
