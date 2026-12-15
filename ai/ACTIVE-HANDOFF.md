@@ -209,3 +209,15 @@ Initial signed trust provisioning now has a durable exact-identity/file plan, ex
 V2 lifecycle: legacy cleanup now refuses the entire operation when v2/migration artifacts exist; embedded browser payload regenerated and protected by parity test. New console-only retirement candidate revokes exact authorized key under ledger lock with durable identity-bound resume, no deletion of ledger/retired IDs, no power operation. Retains helper/account/rule and all migration evidence, no automatic re-enrollment or full uninstall. Installed acceptance pending.
 
 Final configuration recovery integration: reusable redacted policy rollback through plan/apply, older private rollback copies read only through allowlist, full current config digest binds review, missing legacy history defaults to 14 days. Consolidated installed acceptance matrix in docs/VALIDATION.md. Previous exact checkpoint e98da56b push/PR green; this checkpoint requires exact-head CI. Production unchanged.
+
+UI milestone started on dev/v1.0.3-ui from merged main 9ca06fe9. Responsive dashboard primary columns, 14-day history device tiles and range navigation, two-column graph view. Existing authenticated endpoints, confirmation forms and dispatch engine unchanged. Full regression and installed visual acceptance pending. Production channel unchanged.
+
+UI tranche 2: operation cards with per-state counts and conservative result labels; grouped dependency nodes with exact feed chips reflecting existing live observations, stage/assignment policy and controller-last labels; ordered stage preview. No new authorization, backend changes or power actions. Existing browser and release checks remain required; physical state is never inferred from delivery.
+
+UI tranche 3: synchronized horizontal history zoom and pan, fixed axes, UTC viewport labels and reset. No extra history reads or interpolation. Authenticated script route follows existing session checks. Browser verification pending.
+
+UI tranche 4: settings section jump buttons, focused keyboard-accessible card navigation, maintenance separation and explicit backup/restore guidance. No management action or existing form authority changed. Installed visual and exact-head regression verification pending.
+
+UI regression remediation: synchronized history_view authoring module with bundled runtime, updated browser selector to renamed range link and added authenticated zoom/reset/pan, no-extra-query, mobile-width, dependency-status and settings-focus checks. Previous regression failed on old label and stale module; new exact-head CI required. No tests suppressed.
+
+UI follow-up: regression reached new zoom assertions successfully, then timed out on feed status after returning from a different page. Immediate refresh on dashboard/UPS navigation and tab visibility restoration, with a bounded 15-second browser assertion. No power action or polling authorization change. Exact-head verification pending.
