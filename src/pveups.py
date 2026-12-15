@@ -4757,7 +4757,9 @@ def firewall_apply():
     firewall_apply_config(c)
 
 
-def workflow(source):
+def workflow(source, ssh_connection="", revision=None):
+    if revision is not None and not re.fullmatch(r"[0-9a-f]{40}", revision):
+        fail("Invalid verified installation revision.")
     root()
     vm_only()
     administrator()
@@ -4788,8 +4790,13 @@ def workflow(source):
     }
     try:
         vm_init(source)
+        if revision is not None:
+            # The reviewed launcher verified immutable payload bytes before
+            # entering this privileged workflow; this is provenance, not a
+            # signed trust anchor or authorization to publish a release.
+            put(CFG / ".revision", revision + "\n", 0o600)
         run(
-            ["/usr/bin/python3", "-I", Path(source).with_name("pveups-web.py"), "install", *sys.argv[2:]]
+            ["/usr/bin/python3", "-I", Path(source).with_name("pveups-web.py"), "install", ssh_connection]
         )
     except BaseException:
         rollback_install(files, units, [CFG, web, STATE], forwarding)
@@ -5356,7 +5363,9 @@ def main():
     if cmd == "self-test":
         selftest()
     elif cmd == "install":
-        workflow(__file__)
+        if len(args) > 2:
+            fail("Unexpected installation arguments.")
+        workflow(__file__, args[0] if args else "", (args[1] or None) if len(args) == 2 else None)
     elif cmd == "reset-web-password":
         root()
         vm_only()

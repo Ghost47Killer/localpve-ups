@@ -129,3 +129,5 @@ ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
 ```
 
 Review all remaining nodes and re-enable automatic protection explicitly when ready. Retire obsolete downloaded enrollment scripts securely. Do not reinstall an old authorization from a backup.
+
+A fresh installation using the immutable `PVEUPS_COMMIT` launcher records that revision atomically during installation, before web setup. Local source-only installs without an immutable revision do not invent a provenance marker; establish the exact reviewed revision by the existing verified synchronization workflow before provisioning signed maintenance. This provenance marker is not an owner signature.

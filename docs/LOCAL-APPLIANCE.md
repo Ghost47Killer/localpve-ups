@@ -132,3 +132,13 @@ From the matching independently reviewed checkout on the controller console, dis
 This is policy rollback for the same inventory, not bare-metal or full VM disaster recovery. Keep independent encrypted VM backups and reconcile receiver identities and outstanding jobs before restoring a VM snapshot. Never restore old incident state over newer evidence. No live use until the candidate has passed installed acceptance.
 
 The v1.0.3 migration preserves explicit history preferences and defaults missing legacy history to 14 days. Before updating, change any coordinated guest deadline below 100 seconds from the existing management UI and verify disarmed utility operation. The candidate refuses incompatible configuration before modifying services. The approved channel is unchanged; draft PR builds are not an authorization for production deployment.
+
+## Owner release preparation (candidate)
+
+After independent acceptance and an explicitly approved merge, obtain the exact **main push** regression receipt through trusted GitHub HTTPS on the signing workstation. Do not use a receipt supplied inside an untrusted bundle. Use a normal account, reviewed checkout, Git object database containing the immutable main commit, and a new private output directory:
+
+```bash
+python3 -I tools/prepare-signed-release.py --commit REVIEWED_MAIN_SHA --run-id PASSING_RUN_ID --sequence NEXT_OWNER_SEQUENCE --channel production --ci-record /private/ci-receipt.json --output /private/new-release-bundle
+````
+
+The tool reads the immutable Git blobs rather than the working tree, validates the exact-main CI identity and checks every signed payload against the commit's checksum inventory, derives its application version and writes the unsigned manifest. It never accesses a signing key or promotes a channel. Independently review the manifest and use the existing owner-controlled Ed25519 signing procedure on the trusted workstation to create `release-manifest.sig`; transfer only the signed bundle, public key and independently fetched receipt to the controller for console staging. Use the existing browser Update button only after verified staging and disarmed utility preflight. Preserve the production channel until the owner approves release; no signing or staging was performed during development.

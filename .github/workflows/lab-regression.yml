@@ -41,6 +41,7 @@ jobs:
       - name: Verify owner-signed release primitives
         run: |
           python3 tools/test-signed-release.py
+          python3 tools/test-prepare-signed-release.py
           python3 tools/test-browser-update.py
           python3 tools/test-signed-update-recovery.py
           python3 tools/test-controller-effective.py

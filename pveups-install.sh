@@ -34,7 +34,7 @@ fi
 cat > "$work/pins" <<'PINS'
 bd60033a67b924a2873edd7d65dd5e534d7b389c3d2fa0c627ff235da6914af1  pveups-update.sh
 fc836e0ed3dfbe4bac69b0f8f12645f4b36d9b1ad5d1a026a49a822b87808118  src/pveups-web.py
-8907105a5f3c0e94e285ac488a0349c1e35565629a08dcccd8f79cc7a740066c  src/pveups.py
+e90e92fd3aa2934233d71feaeec10f33b898933bc571012b51458b0ccd628c91  src/pveups.py
 PINS
 if [[ -n ${PVEUPS_COMMIT:-} ]]; then
     [[ $PVEUPS_COMMIT =~ ^[a-f0-9]{40}$ ]]
@@ -103,7 +103,7 @@ if ! sudo test -x /usr/sbin/sshd || ! command -v ip; then
     sudo apt-get update
     sudo apt-get install -y --no-install-recommends openssh-server iproute2
 fi
-sudo -- /usr/bin/python3 -I "$src/src/pveups.py" install "${SSH_CONNECTION:-}"
+sudo -- /usr/bin/python3 -I "$src/src/pveups.py" install "${SSH_CONNECTION:-}" "${PVEUPS_COMMIT:-}"
 configure_update_home "$HOME" "$src/pveups-update.sh"
 echo 'Installation complete. Verified development channel selected.'
 echo 'Future updates use bash ~/pveups-update.sh'
