@@ -436,6 +436,74 @@ class Release(unittest.TestCase):
         self.assertIn("NOT SENT",str(c.coordinated_dispatch(self.d,"lab",self.d["nodes"])))
         self.assertEqual(c.live_dispatch.call_count,1)
 
+    def test_final_barrier_negative_responses_and_policy(self):
+        # Exercise the actual coordinated dispatch path, including the
+        # second all-node verification, without SSH or physical power.
+        nodes = [dict(node, cluster="lab"),
+                 dict(node, ip="192.0.2.31", cluster="lab", late_guests=True)]
+        for case in ("restarted", "exception", "missing", "late", "tightened", "non_boolean"):
+            for fallback in ("hold", "native"):
+                with self.subTest(case=case, fallback=fallback):
+                    cfg = dict(self.d, nodes=nodes, clusters={"lab": dict(
+                        mode="coordinated", deadline=180, reserve=60,
+                        fallback=fallback, outside=True)})
+                    now = [100.0]
+                    events = []
+                    final = [False]
+                    journal = Mock()
+                    cfg["_journal"] = journal
+                    def request(n, auth, command, **kw):
+                        events.append(("request", n["ip"]))
+                        return (0, "PVEUPS_GUEST_STOP_ACCEPTED_V1")
+                    def status(n):
+                        events.append(("verify", n["ip"]))
+                        return True
+                    def parallel(items, fn):
+                        if fn is status and len(items) == len(nodes):
+                            final[0] = True
+                            events.append(("final",))
+                            if case == "exception":
+                                raise OSError("simulated transport failure")
+                            if case == "missing":
+                                return [True]
+                            if case == "late":
+                                now[0] = 281.0
+                            if case == "restarted":
+                                return [False, True]
+                            if case == "non_boolean":
+                                return [1, True]
+                        return [fn(n) for n in items]
+                    def cutoff(*args):
+                        return 130.0 if case == "tightened" and final[0] else None
+                    def power(config):
+                        events.append(("power",))
+                        return [(n["ip"], "SENT — ACCEPTED") for n in config["nodes"]]
+                    with patch.object(c, "cluster_preflight", return_value=True), \
+                         patch.object(c, "guarded_request", side_effect=request), \
+                         patch.object(c, "guests_stopped", new=status), \
+                         patch.object(c, "parallel", side_effect=parallel), \
+                         patch.object(c, "latest_battery_cutoff", side_effect=cutoff), \
+                         patch.object(c.time, "monotonic", side_effect=lambda: now[0]), \
+                         patch.object(c, "live_dispatch", side_effect=power) as send:
+                        result = c.coordinated_dispatch(cfg, "lab", nodes)
+                    self.assertEqual(events[:4], [
+                        ("request", nodes[0]["ip"]), ("verify", nodes[0]["ip"]),
+                        ("request", nodes[1]["ip"]), ("verify", nodes[1]["ip"])])
+                    self.assertEqual(events.count(("final",)), 1)
+                    for n in nodes:
+                        journal.update.assert_any_call(n["ip"], "final_barrier_check")
+                        journal.update.assert_any_call(n["ip"], "final_barrier_failed")
+                        self.assertNotIn(unittest.mock.call(n["ip"], "final_barrier_verified"),
+                                         journal.update.call_args_list)
+                    if fallback == "hold":
+                        send.assert_not_called()
+                        self.assertTrue(all("NOT SENT" in value for _, value in result))
+                    else:
+                        send.assert_called_once()
+                        self.assertEqual(events[-1], ("power",))
+                        self.assertTrue(all(value.startswith("NATIVE DEADLINE FALLBACK")
+                                            for _, value in result))
+
     def test_guarded_guest_request_expired_or_busy_key_never_sends(self):
         import fcntl
         target = self.d["nodes"][0]

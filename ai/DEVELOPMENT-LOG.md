@@ -201,3 +201,6 @@ Battery deadline tranche (#58 candidate): automatic native per-node deadlines ar
 
 
 #64 deadline module consolidation: move battery_cutoff, latest_battery_cutoff, retain_battery_cutoffs and retain_stage_cutoffs unchanged into existing deadlines.py authoring module; deterministic bundled runtime retains the same functions and signatures. No change to delivery or timing semantics. #63 push/PR CI still in progress at observation. Exact-head CI pending; no live actions.
+
+
+#65 M-03 acceptance coverage: add twelve offline negative-policy subcases for restarted guest, transport exception, missing response, late response, tightened battery limit, and non-boolean response, each under Hold and Native fallback. Assert distinct final verification, failed journal phase, absence of verified phase and correct dispatch policy. Production runtime unchanged. M-03 implementation and coverage candidate complete pending CI and independent Codex verification; #63/#64 workflows still running at observation. No live actions.
