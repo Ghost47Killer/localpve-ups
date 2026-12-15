@@ -14,7 +14,9 @@ jobs:
       - name: Verify installer and source checksums
         run: sha256sum -c SHA256SUMS
       - name: Verify notification queue and TLS transport contracts
-        run: python3 tools/test-notifications.py
+        run: |
+          python3 tools/test-notifications.py
+          python3 tools/test-notification-worker.py
       - name: Verify owner-signed release primitives
         run: python3 tools/test-signed-release.py
       - name: Verify release updater launcher
