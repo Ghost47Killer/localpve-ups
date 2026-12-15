@@ -27,6 +27,7 @@ jobs:
           python3 tools/test-receiver-transaction.py
           python3 tools/test-receiver-migration-files.py
           python3 tools/test-receiver-v2-policy.py
+          python3 tools/test-controller-maintenance.py
       - name: Verify bounded historical telemetry storage
         run: python3 tools/test-history.py
       - name: Verify owner-signed release primitives

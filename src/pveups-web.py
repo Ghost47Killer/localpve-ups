@@ -1461,6 +1461,8 @@ def run_manual_worker():
                 if time.monotonic()>=end:
                     fail("Manual worker could not acquire management lock.")
                 time.sleep(.1)
+        if c.receiver_maintenance_active() is True:
+            fail("Receiver maintenance active; manual worker blocked.")
         c.finish_removal()
         job=read_manual_job()
         if not job or job["state"]!="queued":
@@ -1483,8 +1485,11 @@ def perform(action, f):
         fail("Change the initial password before using management functions.")
     c = core()
     d = draft()
+    if c.receiver_maintenance_active() is True and action not in ("status", "telemetry", "history", "history_events"):
+        fail("Receiver maintenance active; configuration and power actions blocked.")
     if action == "status":
         out = sanitized(d)
+        out["receiver_maintenance"] = c.receiver_maintenance_active() is True
         out["browser_update"] = browser_update_info()
         out["notifications"] = notification_info(d)
         out["manual_job"] = manual_job_status() if manual_worker_available() else {"state":"disabled"}
@@ -1845,7 +1850,11 @@ def broker():
                         fail("Another operation is running; retry when it finishes.")
                     manual = marker.startswith(("cluster:", "cluster-native:")) or marker == addr(req["fields"]["ip"])
                     fcntl.flock(lock, fcntl.LOCK_EX)
-                c.finish_removal()
+                if c.receiver_maintenance_active() is True:
+                    if req["action"] not in ("status", "telemetry", "history", "history_events"):
+                        fail("Receiver maintenance active; configuration and power actions blocked.")
+                else:
+                    c.finish_removal()
                 if manual_worker_available() and req["action"] not in ("status","telemetry","manual_shutdown"):
                     pending = manual_job_status()["state"]
                     if pending in ("queued","running"):

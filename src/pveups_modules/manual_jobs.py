@@ -174,6 +174,8 @@ def run_manual_worker():
                 if time.monotonic()>=end:
                     fail("Manual worker could not acquire management lock.")
                 time.sleep(.1)
+        if c.receiver_maintenance_active() is True:
+            fail("Receiver maintenance active; manual worker blocked.")
         c.finish_removal()
         job=read_manual_job()
         if not job or job["state"]!="queued":
