@@ -1577,10 +1577,20 @@ def coordinated_dispatch(c, name, nodes, readings=()):
             break
     if complete:
         refresh_deadline()
-        complete = (time_for_request(end, time.monotonic(), FINAL_BARRIER_WINDOW)
-                    and all(parallel(nodes, guests_stopped)))
-        # Never claim a completed barrier if the final check overran its budget.
-        complete = complete and time.monotonic() <= end
+        if journal:
+            for n in nodes:
+                journal.update(n["ip"], "final_barrier_check")
+        verified = []
+        if time_for_request(end, time.monotonic(), FINAL_BARRIER_WINDOW):
+            try:
+                verified = parallel(nodes, guests_stopped)
+            except Exception:
+                LOG.warning("Cluster %s final barrier verification unavailable",name)
+        complete = (len(verified)==len(nodes) and all(v is True for v in verified)
+                    and time.monotonic() <= end)
+        if journal:
+            for n in nodes:
+                journal.update(n["ip"], "final_barrier_verified" if complete else "final_barrier_failed")
     if not complete and spec.get("fallback", "hold") != "native":
         LOG.warning("Cluster %s guest shutdown incomplete at deadline; host poweroff held", name)
         return outcome("HOST POWEROFF NOT SENT — guest shutdown incomplete at deadline; inspect before retry")
@@ -1961,7 +1971,20 @@ def coordinator_archive_previous(node, record):
         persist_json(STATE,record,filename)
 
 
+def incident_capacity_available(nodes):
+    """Conservative pre-intent free-space check; no automatic evidence deletion.
+
+    Reserve room for journal, per-target evidence and atomic replacements.
+    This is a headroom check, not a guarantee against external disk consumers.
+    """
+    v=os.statvfs(STATE)
+    return (v.f_bavail*v.f_frsize >= 4*1024*1024 + len(nodes)*256*1024
+            and (v.f_files==0 or v.f_favail>=64+len(nodes)*8))
+
+
 def coordinator_reserve(config, nodes, operation_id, mode):
+    if not incident_capacity_available(nodes):
+        fail("Insufficient incident storage headroom; no shutdown sent. Preserve evidence and free space.")
     # Check all members under their target leases before publishing any intent.
     for n in nodes:
         coordinator_import_legacy(config,n)
@@ -2616,6 +2639,9 @@ def prune_automatic_journals(state, worker):
 
 
 def launch_automatic(state, record, targets, mark, dispatch, worker=None, *, config, busy=()):
+    if not incident_capacity_available(targets):
+        LOG.error("Incident storage headroom exhausted; automatic shutdown deferred before intent. Administrative action required.")
+        return
     planned = len(targets)
     targets, locks = acquire_automatic_batch(config, targets, busy, worker)
     if len(targets) != planned:
@@ -3460,7 +3486,7 @@ class HistoryStore:
         self.db.close()
 
 
-def history_read(path, address, hours, now):
+def history_read(path, address, hours, now, retention=None, dropped=None):
     address = str(ipaddress.IPv4Address(address))
     if type(hours) is not int or hours not in HISTORY_WINDOWS:
         raise ValueError("Invalid history window.")
@@ -3469,7 +3495,9 @@ def history_read(path, address, hours, now):
     width = max(1, (end-start+HISTORY_POINTS-1)//HISTORY_POINTS)
     empty = dict(address=address, start=start, end=end, bucket_seconds=width, rows=[])
     if not path.exists():
-        return empty
+        return dict(empty, diagnostics=dict(total_rows=0,max_rows=HISTORY_MAX_ROWS, oldest=None,
+                    newest=None, address_oldest=None, address_newest=None, estimated_days=None,
+                    configured_days=retention, dropped_session=dropped))
     # Only the monitor identity opens its own database. Read-only SQL and a
     # progress budget bound this diagnostic independently of the writer.
     if path.is_symlink() or not path.is_file():
@@ -3482,14 +3510,28 @@ def history_read(path, address, hours, now):
         db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
         # Keep the latest actual sample in each bucket; never interpolate a
         # missing reading or invent a utility interval.
-        rows = db.execute("""SELECT s.at,s.source,s.charge,s.runtime,s.load,s.voltage
-            FROM samples s JOIN (
-              SELECT max(at) AS at FROM samples
+        rows = db.execute("""SELECT at,source,charge,runtime,load,voltage
+            FROM samples WHERE address=? AND at IN (
+              SELECT max(at) FROM samples
               WHERE address=? AND at>=? AND at<=?
               GROUP BY (at-?)/?
-            ) b ON s.at=b.at WHERE s.address=? ORDER BY s.at LIMIT ?""",
-            (address,start,end,start,width,address,HISTORY_POINTS+1)).fetchall()
-        return dict(empty, rows=[list(row) for row in rows])
+            ) ORDER BY at LIMIT ?""",
+            (address,address,start,end,start,width,HISTORY_POINTS+1)).fetchall()
+        # Shared capacity, actual retained extent, and recent observed rate.
+        total, oldest, newest = db.execute("SELECT count(*),min(at),max(at) FROM samples").fetchone()
+        first,last = db.execute("SELECT min(at),max(at) FROM samples WHERE address=?", (address,)).fetchone()
+        recent, recent_first, recent_last = db.execute(
+            "SELECT count(*),min(at),max(at) FROM samples WHERE at>=? AND at<=?",
+            (max(0,end-86400),end)).fetchone()
+        estimate = None
+        if recent_first is not None and recent_last-recent_first >= 3600 and recent > 0:
+            estimate = round(HISTORY_MAX_ROWS*(recent_last-recent_first)/recent/86400,2)
+            if retention is not None:
+                estimate = min(retention,estimate)
+        return dict(empty, rows=[list(row) for row in rows], diagnostics=dict(
+            total_rows=total,max_rows=HISTORY_MAX_ROWS,oldest=oldest,newest=newest,
+            address_oldest=first,address_newest=last,estimated_days=estimate,
+            configured_days=retention,dropped_session=dropped))
     finally:
         db.close()
 
@@ -3603,6 +3645,7 @@ def monitor_loop(c, armed):
     health_revision = None
     notification_history = {}
     history_writer = None
+    history_status_due = 0
     try:
         days = number(c.get("history_days", 0), 0, 90)
         if days:
@@ -3665,6 +3708,9 @@ def monitor_loop(c, armed):
                 metrics = {}
             try:
                 history_writer.submit(readings, now, metrics)
+                if time.monotonic() >= history_status_due:
+                    save_state(dict(generation=c.get("generation"),at=now,dropped_session=history_writer.dropped), "history-status.json")
+                    history_status_due = time.monotonic()+60
             except Exception:
                 LOG.warning("Optional history sample unavailable.")
         # Receiver checks never block polling or send power-changing commands.
@@ -4565,8 +4611,21 @@ def main():
         if not d.get("history_days", 0) or address not in {u["ip"] for u in d["ups"]}:
             fail("History is disabled or UPS is not configured.")
         try:
-            read = history_events if cmd == "web-history-events" else history_read
-            say(json.dumps(read(STATE / "history.sqlite3", address, int(args[1]), time.time())))
+            if cmd == "web-history-events":
+                result=history_events(STATE / "history.sqlite3", address, int(args[1]), time.time())
+            else:
+                dropped=None
+                try:
+                    status=json.loads((STATE/"history-status.json").read_text())
+                    if (status.get("generation")==d.get("generation")
+                            and 0<=time.time()-status["at"]<120
+                            and type(status["dropped_session"]) is int and status["dropped_session"]>=0):
+                        dropped=status["dropped_session"]
+                except (OSError,ValueError,TypeError,KeyError):
+                    pass
+                result=history_read(STATE / "history.sqlite3", address, int(args[1]), time.time(),
+                                    retention=d["history_days"],dropped=dropped)
+            say(json.dumps(result))
         except sqlite3.Error:
             fail("History storage unavailable.")
     elif cmd == "web-telemetry":

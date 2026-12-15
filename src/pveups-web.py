@@ -1184,7 +1184,21 @@ def checked_history(data, address):
             raise ValueError("Invalid history value.")
         clean.append(row)
         prior = at
-    return dict(address=address,start=start,end=end,bucket_seconds=width,rows=clean)
+    result=dict(address=address,start=start,end=end,bucket_seconds=width,rows=clean)
+    diag=data.get("diagnostics")
+    if diag is not None:
+        fields={"total_rows","max_rows","oldest","newest","address_oldest","address_newest",
+                "estimated_days","configured_days","dropped_session"}
+        if (not isinstance(diag,dict) or set(diag)!=fields
+                or type(diag["total_rows"]) is not int or not 0<=diag["total_rows"]<=250000
+                or diag["max_rows"]!=250000
+                or any(v is not None and (type(v) is not int or not 0<=v<2**53)
+                       for v in (diag["oldest"],diag["newest"],diag["address_oldest"],diag["address_newest"],diag["dropped_session"]))
+                or diag["configured_days"] is not None and (type(diag["configured_days"]) is not int or not 1<=diag["configured_days"]<=90)
+                or diag["estimated_days"] is not None and (type(diag["estimated_days"]) not in (int,float) or not 0<=diag["estimated_days"]<=250000)):
+            raise ValueError("Invalid history diagnostics.")
+        result["diagnostics"]=diag
+    return result
 
 
 def history_csv(data):
@@ -3137,6 +3151,15 @@ def history_page(data, hours):
     query = urllib.parse.urlencode(dict(ip=data["address"],hours=hours))
     out = '<div class="toolbar"><h1>UPS history · '+esc(data["address"])+'</h1><div class="actions"><a href="/#history">Back to history</a> <a href="/pveups-history?'+esc(query)+'">Export CSV</a> <a href="/pveups-history-events?'+esc(query)+'">Recorded timeline</a></div></div>'
     out += '<section><p>'+esc(utc(data["start"]))+' — '+esc(utc(data["end"]))+'</p><p class="muted">Observed samples only. Amber markers = on battery; grey = unknown. Blank sections are missing data, not utility power. Longer windows are downsampled.</p>'
+    diag=data.get("diagnostics")
+    if diag:
+        oldest=utc(diag["address_oldest"]) if diag["address_oldest"] is not None else "None"
+        shared_oldest=utc(diag["oldest"]) if diag["oldest"] is not None else "None"
+        estimate=("{:.2f} days".format(diag["estimated_days"]) if diag["estimated_days"] is not None else "Insufficient recent samples")
+        dropped=str(diag["dropped_session"]) if diag["dropped_session"] is not None else "Unavailable"
+        out += '<p>Configured retention: '+esc(str(diag["configured_days"]))+' days · Shared sample utilization: '+esc(str(diag["total_rows"]))+' / 250,000</p>'
+        out += '<p>Oldest retained sample for this UPS: '+esc(oldest)+' · Oldest across all UPS devices: '+esc(shared_oldest)+'</p>'
+        out += '<p>Estimated retention at recent observed rate: '+esc(estimate)+' · Dropped samples (current monitor session): '+esc(dropped)+'</p>'
     if not data["rows"]:
         return wrap(out+'<p>No samples in this window.</p></section>',"UPS history")
     out += '</section>'

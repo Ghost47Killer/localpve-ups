@@ -59,7 +59,7 @@ class HistoryStore:
         self.db.close()
 
 
-def history_read(path, address, hours, now):
+def history_read(path, address, hours, now, retention=None, dropped=None):
     address = str(ipaddress.IPv4Address(address))
     if type(hours) is not int or hours not in HISTORY_WINDOWS:
         raise ValueError("Invalid history window.")
@@ -68,7 +68,9 @@ def history_read(path, address, hours, now):
     width = max(1, (end-start+HISTORY_POINTS-1)//HISTORY_POINTS)
     empty = dict(address=address, start=start, end=end, bucket_seconds=width, rows=[])
     if not path.exists():
-        return empty
+        return dict(empty, diagnostics=dict(total_rows=0,max_rows=HISTORY_MAX_ROWS, oldest=None,
+                    newest=None, address_oldest=None, address_newest=None, estimated_days=None,
+                    configured_days=retention, dropped_session=dropped))
     # Only the monitor identity opens its own database. Read-only SQL and a
     # progress budget bound this diagnostic independently of the writer.
     if path.is_symlink() or not path.is_file():
@@ -81,14 +83,28 @@ def history_read(path, address, hours, now):
         db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
         # Keep the latest actual sample in each bucket; never interpolate a
         # missing reading or invent a utility interval.
-        rows = db.execute("""SELECT s.at,s.source,s.charge,s.runtime,s.load,s.voltage
-            FROM samples s JOIN (
-              SELECT max(at) AS at FROM samples
+        rows = db.execute("""SELECT at,source,charge,runtime,load,voltage
+            FROM samples WHERE address=? AND at IN (
+              SELECT max(at) FROM samples
               WHERE address=? AND at>=? AND at<=?
               GROUP BY (at-?)/?
-            ) b ON s.at=b.at WHERE s.address=? ORDER BY s.at LIMIT ?""",
-            (address,start,end,start,width,address,HISTORY_POINTS+1)).fetchall()
-        return dict(empty, rows=[list(row) for row in rows])
+            ) ORDER BY at LIMIT ?""",
+            (address,address,start,end,start,width,HISTORY_POINTS+1)).fetchall()
+        # Shared capacity, actual retained extent, and recent observed rate.
+        total, oldest, newest = db.execute("SELECT count(*),min(at),max(at) FROM samples").fetchone()
+        first,last = db.execute("SELECT min(at),max(at) FROM samples WHERE address=?", (address,)).fetchone()
+        recent, recent_first, recent_last = db.execute(
+            "SELECT count(*),min(at),max(at) FROM samples WHERE at>=? AND at<=?",
+            (max(0,end-86400),end)).fetchone()
+        estimate = None
+        if recent_first is not None and recent_last-recent_first >= 3600 and recent > 0:
+            estimate = round(HISTORY_MAX_ROWS*(recent_last-recent_first)/recent/86400,2)
+            if retention is not None:
+                estimate = min(retention,estimate)
+        return dict(empty, rows=[list(row) for row in rows], diagnostics=dict(
+            total_rows=total,max_rows=HISTORY_MAX_ROWS,oldest=oldest,newest=newest,
+            address_oldest=first,address_newest=last,estimated_days=estimate,
+            configured_days=retention,dropped_session=dropped))
     finally:
         db.close()
 

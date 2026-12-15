@@ -130,7 +130,20 @@ def coordinator_archive_previous(node, record):
         persist_json(STATE,record,filename)
 
 
+def incident_capacity_available(nodes):
+    """Conservative pre-intent free-space check; no automatic evidence deletion.
+
+    Reserve room for journal, per-target evidence and atomic replacements.
+    This is a headroom check, not a guarantee against external disk consumers.
+    """
+    v=os.statvfs(STATE)
+    return (v.f_bavail*v.f_frsize >= 4*1024*1024 + len(nodes)*256*1024
+            and (v.f_files==0 or v.f_favail>=64+len(nodes)*8))
+
+
 def coordinator_reserve(config, nodes, operation_id, mode):
+    if not incident_capacity_available(nodes):
+        fail("Insufficient incident storage headroom; no shutdown sent. Preserve evidence and free space.")
     # Check all members under their target leases before publishing any intent.
     for n in nodes:
         coordinator_import_legacy(config,n)

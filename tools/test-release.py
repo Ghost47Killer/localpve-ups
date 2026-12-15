@@ -429,6 +429,9 @@ class Release(unittest.TestCase):
         self.assertLess(events.index(("verify",n1["ip"])),events.index(("request",n2["ip"],"guest-stop-v1")))
         self.assertEqual(events[-1],("power",))
         self.assertEqual(sum(e[0]=="request" for e in events),2)
+        self.assertEqual(events.count(("verify",n1["ip"])),2)
+        self.assertEqual(events.count(("verify",n2["ip"])),2)
+        self.assertCountEqual(events[-3:-1],[("verify",n1["ip"]),("verify",n2["ip"])])
         c.cluster_preflight.return_value=False
         self.assertIn("NOT SENT",str(c.coordinated_dispatch(self.d,"lab",self.d["nodes"])))
         self.assertEqual(c.live_dispatch.call_count,1)
