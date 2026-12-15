@@ -1642,7 +1642,7 @@ def launch_automatic(state, record, targets, mark, dispatch, worker=None):
         prune_automatic_journals(state, worker)
         def execute():
             journal = OperationJournal(targets, "automatic",
-                lambda data: save_state(data, automatic_journal_name(record["incident_id"])),
+                lambda data: publish_operation(data, automatic_journal_name(record["incident_id"])),
                 operation_id=record["incident_id"])
             try:
                 results = dispatch(journal)
@@ -1661,6 +1661,186 @@ def launch_automatic(state, record, targets, mark, dispatch, worker=None):
         if locks is not None:
             release_targets(locks)
 
+# BEGIN MODULE notifications.py
+"""Pure notification events and a bounded, per-destination retry queue.
+
+No socket, process, credential, shutdown, or configuration mutation occurs
+here. The eventual isolated sender owns its queue and egress privileges.
+"""
+import hashlib
+import json
+
+MAX_QUEUE = 128
+MAX_ATTEMPTS = 5
+MAX_DESTINATIONS = 8
+SEVERITIES = {"info": 0, "warning": 1, "critical": 2}
+EVENTS = {
+    "utility_lost": "warning", "utility_restored": "info",
+    "ups_unreachable": "warning", "ups_reachable": "info",
+    "receiver_failed": "warning", "receiver_restored": "info",
+    "shutdown_started": "critical", "shutdown_accepted": "info",
+    "shutdown_failed": "critical", "shutdown_uncertain": "critical",
+    "protection_disabled": "warning", "update_completed": "info",
+    "update_failed": "critical",
+}
+
+
+def make_event(kind, subject, occurrence, at):
+    if kind not in EVENTS or not isinstance(subject, str) or not 1 <= len(subject) <= 128:
+        raise ValueError("Invalid notification event.")
+    if not isinstance(occurrence, str) or not 1 <= len(occurrence) <= 128:
+        raise ValueError("Invalid event occurrence.")
+    if type(at) not in (int, float) or not 0 <= at < 2**53:
+        raise ValueError("Invalid event timestamp.")
+    # No arbitrary diagnostic text, SNMP profile, host key or credentials.
+    digest = hashlib.sha256(json.dumps([kind, subject, occurrence], separators=(",", ":")).encode()).hexdigest()
+    return dict(id=digest, kind=kind, severity=EVENTS[kind], subject=subject, at=at)
+
+
+def power_transitions(previous, current, at, occurrence):
+    """Return power events without interpreting an invalid reading as restoration.
+
+    Reachability and last known power are distinct. The caller provides only
+    validated source states: utility, battery, other or unknown.
+    """
+    history = dict(previous)
+    events = []
+    for address, state in current.items():
+        if state not in ("utility", "battery", "other", "unknown"):
+            state = "unknown"
+        old = previous.get(address, {})
+        known = old.get("known")
+        reachable = state != "unknown"
+        if old and reachable != old.get("reachable"):
+            events.append(make_event("ups_reachable" if reachable else "ups_unreachable", address, occurrence, at))
+        elif not old and not reachable:
+            events.append(make_event("ups_unreachable", address, occurrence, at))
+        if state == "battery" and known != "battery":
+            events.append(make_event("utility_lost", address, occurrence, at))
+        elif state == "utility" and known == "battery":
+            events.append(make_event("utility_restored", address, occurrence, at))
+        history[address] = dict(reachable=reachable, known=state if state in ("utility", "battery") else known)
+    return {a: history[a] for a in current}, events
+
+
+def delivery_events(operation, at):
+    """Build stable events from persisted operation phases; no raw result text."""
+    events = []
+    incident = operation["id"]
+    for address, node in operation["nodes"].items():
+        state = node.get("state")
+        kind = {"accepted": "shutdown_accepted", "readiness_failed": "shutdown_failed",
+                "not_sent": "shutdown_failed", "guest_barrier_failed": "shutdown_failed",
+                "preflight_failed": "shutdown_failed", "uncertain": "shutdown_uncertain"}.get(state)
+        if kind:
+            events.append(make_event(kind, address, incident, at))
+        elif state == "dispatching":
+            events.append(make_event("shutdown_started", address, incident, at))
+    return events
+
+
+def enqueue(queue, events, destinations, now):
+    """Return a new bounded queue and explicit count of dropped jobs.
+
+    Destinations contain public IDs, enabled flags and severity filters only.
+    Secrets belong exclusively to the sender's root-provisioned config.
+    """
+    if len(destinations) > MAX_DESTINATIONS:
+        raise ValueError("Too many notification destinations.")
+    result = list(queue)
+    existing = {(job["destination"], job["event"]["id"]) for job in result}
+    dropped = 0
+    for event in events:
+        for dest in destinations:
+            if not dest.get("enabled") or SEVERITIES[event["severity"]] < SEVERITIES[dest.get("minimum", "info")]:
+                continue
+            key = (dest["id"], event["id"])
+            if key in existing:
+                continue
+            if len(result) >= MAX_QUEUE:
+                # Never silently evict an in-flight or more severe message.
+                dropped += 1
+                continue
+            result.append(dict(destination=dest["id"], event=event, status="queued", attempts=0, due=now))
+            existing.add(key)
+    return result, dropped
+
+
+def next_due(queue, now):
+    return next((j for j in queue if j["status"] in ("queued", "retry") and j["due"] <= now), None)
+
+
+def begin_attempt(job, now):
+    if job["status"] not in ("queued", "retry") or job["due"] > now or job["attempts"] >= MAX_ATTEMPTS:
+        raise ValueError("Notification attempt unavailable.")
+    return dict(job, status="sending", attempts=job["attempts"]+1, started=now)
+
+
+def finish_attempt(job, result, now):
+    if job["status"] != "sending":
+        raise ValueError("No notification attempt in progress.")
+    if result == "accepted":
+        return dict(job, status="accepted", finished=now)
+    if result == "uncertain":
+        # SMTP and HTTPS can have accepted a message before disconnecting.
+        return dict(job, status="uncertain", finished=now)
+    if result == "permanent" or job["attempts"] >= MAX_ATTEMPTS:
+        return dict(job, status="failed", finished=now)
+    if result != "retryable":
+        raise ValueError("Invalid notification result.")
+    return dict(job, status="retry", due=now + min(3600, 30 * 2**(job["attempts"]-1)))
+
+
+def recover_queue(queue, now):
+    """Interrupted sends are uncertain and never blindly replayed."""
+    return [finish_attempt(j, "uncertain", now) if j["status"] == "sending" else j for j in queue]
+# END MODULE notifications.py
+
+# BEGIN MODULE notification_events.py
+import socket
+
+
+NOTIFICATION_SOCKET = "/run/pveups-notify.sock"
+
+
+def emit_notifications(events, socket_factory=socket.socket):
+    """Best-effort local datagrams only, with no waits or network egress."""
+    if not events:
+        return
+    try:
+        with socket_factory(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as sock:
+            for event in events:
+                try:
+                    sock.sendto(json.dumps(event, allow_nan=False, separators=(",", ":")).encode(),
+                                NOTIFICATION_SOCKET)
+                except (OSError, ValueError, TypeError):
+                    # A missing/full notification socket must never inhibit poweroff.
+                    continue
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def notification_power_states(readings, validate):
+    states = {}
+    for address, reading in readings:
+        try:
+            source = validate(reading)["source"]
+            states[address] = "utility" if source == 3 else "battery" if source == 5 else "other"
+        except (RuntimeError, TypeError, KeyError, ValueError):
+            states[address] = "unknown"
+    return states
+# END MODULE notification_events.py
+
+
+def publish_operation(data, filename):
+    save_state(data, filename)
+    # Notification failure must never alter persisted delivery state.
+    try:
+        emit_notifications(delivery_events(data, data["updated"]))
+    except Exception:
+        LOG.warning("Local notification event unavailable")
+
+
 def run_manual_operation(config, nodes, kind, execute):
     # A single fixed manual journal is protected by the existing target leases
     # and a separate exclusive manual lock; never overwrite an active journal.
@@ -1668,7 +1848,7 @@ def run_manual_operation(config, nodes, kind, execute):
     with open(STATE / "manual-operation.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         def run():
-            journal = OperationJournal(nodes, kind, lambda data: save_state(data, "manual-operation.json"))
+            journal = OperationJournal(nodes, kind, lambda data: publish_operation(data, "manual-operation.json"))
             try:
                 results = execute(dict(config, _journal=journal), journal)
                 journal.finish(results, delivery_status)
@@ -2115,6 +2295,8 @@ def monitor_loop(c, armed):
     health_future = None
     health_due = 0
     health_revision = None
+    notification_history = {}
+    import secrets
 
     def poll(u):
         try:
@@ -2144,6 +2326,12 @@ def monitor_loop(c, armed):
                 c["nodes"] = []
         if armed:
             automatic_step(c, state, readings, now, worker, time.monotonic())
+        try:
+            notification_history, events = power_transitions(notification_history,
+                notification_power_states(readings, validate_reading), now, secrets.token_hex(16))
+            emit_notifications(events)
+        except Exception:
+            LOG.warning("Local power notification unavailable")
         # Receiver checks never block polling or send power-changing commands.
         # Do not start new scheduled checks while an outage or dispatch is active.
         try:

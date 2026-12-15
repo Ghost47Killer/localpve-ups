@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CORE = ROOT / "src/pveups.py"
 WEB = ROOT / "src/pveups-web.py"
 MODULES = ROOT / "src/pveups_modules"
-NAMES = ("configuration.py", "decision.py", "delivery.py", "health.py", "state.py", "cluster.py", "operations.py", "stages.py", "deadlines.py")
+NAMES = ("configuration.py", "decision.py", "delivery.py", "health.py", "state.py", "cluster.py", "operations.py", "stages.py", "deadlines.py", "notifications.py", "notification_events.py")
 WEB_NAMES = ("topology.py", "stages.py")
 
 

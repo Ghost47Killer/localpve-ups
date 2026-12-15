@@ -17,6 +17,7 @@ jobs:
         run: |
           python3 tools/test-notifications.py
           python3 tools/test-notification-worker.py
+          python3 tools/test-notification-agent.py
       - name: Verify owner-signed release primitives
         run: python3 tools/test-signed-release.py
       - name: Verify release updater launcher

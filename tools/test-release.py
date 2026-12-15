@@ -718,6 +718,22 @@ class Release(unittest.TestCase):
         c.live_dispatch.assert_called_once()
         self.assertIn("unconfirmed", c.read_state()["sent"]["results"])
 
+    def test_notification_socket_is_nonblocking_and_optional(self):
+        sock = Mock()
+        context = Mock()
+        context.__enter__ = Mock(return_value=sock)
+        context.__exit__ = Mock(return_value=False)
+        factory = Mock(return_value=context)
+        event = c.make_event("utility_lost", ups["ip"], "fixture", 100)
+        c.emit_notifications([event], factory)
+        sock.sendto.assert_called_once()
+        self.assertEqual(sock.sendto.call_args.args[1], "/run/pveups-notify.sock")
+        self.assertEqual(json.loads(sock.sendto.call_args.args[0]), event)
+        sock.sendto.side_effect = BlockingIOError()
+        c.emit_notifications([event], factory)
+        self.assertEqual(c.notification_power_states([(ups["ip"], None)], c.validate_reading),
+                         {ups["ip"]: "unknown"})
+
     def test_module_bundle_matches_authoring_sources(self):
         import runpy
         builder = runpy.run_path("tools/build-modules.py")
@@ -725,7 +741,7 @@ class Release(unittest.TestCase):
         self.assertEqual(builder["bundled"](source), source)
         web_source = Path("src/pveups-web.py").read_text()
         self.assertEqual(builder["bundled"](web_source, builder["WEB_NAMES"]), web_source)
-        for name in ("configuration", "decision", "delivery", "health", "state", "cluster", "topology", "operations", "stages", "deadlines"):
+        for name in ("configuration", "decision", "delivery", "health", "state", "cluster", "topology", "operations", "stages", "deadlines", "notifications", "notification_events"):
             module("src/pveups_modules/" + name)
 
     def test_configurable_stages_keep_cluster_together_and_controller_last(self):
