@@ -38,3 +38,48 @@ def history_csv(data):
     writer.writerow(("timestamp_utc_epoch","source","charge_percent","runtime_minutes","load_percent","input_voltage"))
     writer.writerows(data["rows"])
     return out.getvalue()
+
+
+def history_segments(data, metric):
+    """Plot only observed readings; break at missing values and sampling gaps."""
+    if metric not in (2,3,4,5):
+        raise ValueError("Invalid history metric.")
+    gap = max(120, 2*data["bucket_seconds"])
+    segments, current = [], []
+    for row in data["rows"]:
+        at, value = row[0], row[metric]
+        if row[1] == "unknown" or value is None or (current and at-current[-1][0] > gap):
+            if current:
+                segments.append(current)
+                current = []
+        if row[1] != "unknown" and value is not None:
+            current.append((at,value))
+    if current:
+        segments.append(current)
+    return segments
+
+
+def history_svg(data, metric, maximum, label):
+    """Numeric SVG only; caller provides a fixed trusted label and axis maximum."""
+    start, end = data["start"], data["end"]
+    def x(at):
+        return 56 + 648*(at-start)/max(1,end-start)
+    def y(value):
+        return 12 + 148*(1-value/maximum)
+    out = '<svg viewBox="0 0 720 183" width="100%" role="img" aria-label="' + label + '">'
+    for ratio in (0, .25, .5, .75, 1):
+        yy = y(ratio*maximum)
+        out += f'<path d="M56 {yy:.2f} H704" stroke="currentColor" opacity=".16"/><text x="49" y="{yy+4:.2f}" text-anchor="end" font-size="10" fill="currentColor">{ratio*maximum:g}</text>'
+    for row in data["rows"]:
+        if row[1] in ("battery","unknown"):
+            color = "#d97706" if row[1]=="battery" else "#94a3b8"
+            out += f'<path d="M{x(row[0]):.2f} 12 V160" stroke="{color}" opacity=".22"/>'
+    for segment in history_segments(data,metric):
+        if len(segment)==1:
+            at,val=segment[0]
+            out += f'<circle cx="{x(at):.2f}" cy="{y(val):.2f}" r="2.5" fill="#36c5ad"/>'
+        else:
+            points = " ".join(f"{x(at):.2f},{y(val):.2f}" for at,val in segment)
+            out += '<polyline points="'+points+'" fill="none" stroke="#36c5ad" stroke-width="2" stroke-linejoin="round"/>'
+    out += '<text x="56" y="177" font-size="11" fill="currentColor">Start</text><text x="704" y="177" text-anchor="end" font-size="11" fill="currentColor">End</text></svg>'
+    return out

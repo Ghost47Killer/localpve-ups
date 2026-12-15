@@ -1156,6 +1156,51 @@ def history_csv(data):
     writer.writerow(("timestamp_utc_epoch","source","charge_percent","runtime_minutes","load_percent","input_voltage"))
     writer.writerows(data["rows"])
     return out.getvalue()
+
+
+def history_segments(data, metric):
+    """Plot only observed readings; break at missing values and sampling gaps."""
+    if metric not in (2,3,4,5):
+        raise ValueError("Invalid history metric.")
+    gap = max(120, 2*data["bucket_seconds"])
+    segments, current = [], []
+    for row in data["rows"]:
+        at, value = row[0], row[metric]
+        if row[1] == "unknown" or value is None or (current and at-current[-1][0] > gap):
+            if current:
+                segments.append(current)
+                current = []
+        if row[1] != "unknown" and value is not None:
+            current.append((at,value))
+    if current:
+        segments.append(current)
+    return segments
+
+
+def history_svg(data, metric, maximum, label):
+    """Numeric SVG only; caller provides a fixed trusted label and axis maximum."""
+    start, end = data["start"], data["end"]
+    def x(at):
+        return 56 + 648*(at-start)/max(1,end-start)
+    def y(value):
+        return 12 + 148*(1-value/maximum)
+    out = '<svg viewBox="0 0 720 183" width="100%" role="img" aria-label="' + label + '">'
+    for ratio in (0, .25, .5, .75, 1):
+        yy = y(ratio*maximum)
+        out += f'<path d="M56 {yy:.2f} H704" stroke="currentColor" opacity=".16"/><text x="49" y="{yy+4:.2f}" text-anchor="end" font-size="10" fill="currentColor">{ratio*maximum:g}</text>'
+    for row in data["rows"]:
+        if row[1] in ("battery","unknown"):
+            color = "#d97706" if row[1]=="battery" else "#94a3b8"
+            out += f'<path d="M{x(row[0]):.2f} 12 V160" stroke="{color}" opacity=".22"/>'
+    for segment in history_segments(data,metric):
+        if len(segment)==1:
+            at,val=segment[0]
+            out += f'<circle cx="{x(at):.2f}" cy="{y(val):.2f}" r="2.5" fill="#36c5ad"/>'
+        else:
+            points = " ".join(f"{x(at):.2f},{y(val):.2f}" for at,val in segment)
+            out += '<polyline points="'+points+'" fill="none" stroke="#36c5ad" stroke-width="2" stroke-linejoin="round"/>'
+    out += '<text x="56" y="177" font-size="11" fill="currentColor">Start</text><text x="704" y="177" text-anchor="end" font-size="11" fill="currentColor">End</text></svg>'
+    return out
 # END MODULE history_view.py
 
 
@@ -2772,6 +2817,21 @@ def browser_update_panel(csrf, s):
     return out + '<p class="muted">Signed update not available. The trusted console must provision the maintenance service, owner public key and staged release.</p><button disabled type="button">Update UPS Control</button>'
 
 
+def history_page(data, hours):
+    import datetime
+    def utc(at):
+        return datetime.datetime.fromtimestamp(at, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    query = urllib.parse.urlencode(dict(ip=data["address"],hours=hours))
+    out = '<div class="toolbar"><h1>UPS history · '+esc(data["address"])+'</h1><div class="actions"><a href="/#history">Back to history</a> <a href="/pveups-history?'+esc(query)+'">Export CSV</a></div></div>'
+    out += '<section><p>'+esc(utc(data["start"]))+' — '+esc(utc(data["end"]))+'</p><p class="muted">Observed samples only. Amber markers = on battery; grey = unknown. Blank sections are missing data, not utility power. Longer windows are downsampled.</p>'
+    if not data["rows"]:
+        return wrap(out+'<p>No samples in this window.</p></section>',"UPS history")
+    out += '</section>'
+    for index,title,maximum in ((2,"Battery charge (%)",100),(3,"Runtime (minutes)",max(10,max((r[3] or 0 for r in data["rows"]),default=0))),(4,"Load (%)",max(100,max((r[4] or 0 for r in data["rows"]),default=0))),(5,"Input voltage (V)",max(250,max((r[5] or 0 for r in data["rows"]),default=0)))):
+        out += '<section><h2>'+title+'</h2>'+history_svg(data,index,maximum,title)+'</section>'
+    return wrap(out,"UPS history")
+
+
 def history_panel(s):
     out = '<div data-page="history" id="history"><div class="toolbar"><h1>UPS history</h1></div><section>'
     if not s.get("policy", {}).get("history_days"):
@@ -2781,7 +2841,7 @@ def history_panel(s):
         out += '<h3>' + esc(u["name"]) + '</h3><div class="actions">'
         for hours,label in ((1,"1 hour"),(6,"6 hours"),(24,"24 hours"),(168,"7 days"),(720,"30 days"),(2160,"90 days")):
             query = urllib.parse.urlencode({"ip":u["ip"],"hours":hours})
-            out += '<a href="/pveups-history?' + esc(query) + '" target="_blank" rel="noopener">' + label + ' CSV</a> '
+            out += '<a href="/pveups-history-view?' + esc(query) + '">' + label + ' graph</a> '
         out += '</div>'
     return out + "</section></div>"
 
@@ -3885,13 +3945,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path in ("/", "/action"):
                 return self.send(initial_password_page(csrf))
             return self.send("Password change required", 403)
-        if path == "/pveups-history":
+        if path in ("/pveups-history", "/pveups-history-view"):
             try:
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=2, strict_parsing=True)
                 if set(query) != {"ip", "hours"} or any(len(v) != 1 for v in query.values()):
                     return self.send("Invalid history request", 400)
                 fields = {k: v[0] for k,v in query.items()}
                 data = checked_history(ui_rpc("history", fields), addr(fields["ip"]))
+                if path == "/pveups-history-view":
+                    return self.send(history_page(data, int(fields["hours"])))
                 return self.send(history_csv(data), attachment="ups-history.csv", plain=True)
             except (ValueError, OSError, KeyError, TypeError):
                 return self.send("History unavailable or request invalid", 503)

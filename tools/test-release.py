@@ -422,7 +422,7 @@ class Release(unittest.TestCase):
         self.d.update(nodes=[n1,n2], clusters={"lab": dict(mode="coordinated", deadline=180, reserve=60, fallback="hold", outside=True)})
         self.stub(c, "cluster_preflight", return_value=True)
         events = []
-        self.stub(c, "guarded_request", side_effect=lambda n,a,command: (events.append(("request",n["ip"],command)) or (0,"PVEUPS_GUEST_STOP_ACCEPTED_V1")))
+        self.stub(c, "guarded_request", side_effect=lambda n,a,command,**kw: (events.append(("request",n["ip"],command)) or (0,"PVEUPS_GUEST_STOP_ACCEPTED_V1")))
         self.stub(c, "guests_stopped", side_effect=lambda n: (events.append(("verify",n["ip"])) or True))
         self.stub(c, "live_dispatch", side_effect=lambda cfg: (events.append(("power",)) or []))
         c.coordinated_dispatch(self.d, "lab", self.d["nodes"])
@@ -845,6 +845,16 @@ class Release(unittest.TestCase):
         with self.assertRaises(ValueError):
             w.checked_history(dict(reply, rows=[[10,"=formula",20,5,11,119]]), ups["ip"])
         self.assertIn("battery,20,5,11,119", w.history_csv(reply))
+
+    def test_history_graph_does_not_bridge_unknown_or_missing_readings(self):
+        data = dict(address=ups["ip"],start=0,end=600,bucket_seconds=60,rows=[
+            [1,"utility",100,60,10,119],[60,"battery",80,40,10,119],
+            [120,"unknown",None,None,None,None],[180,"battery",50,20,10,119],
+            [500,"utility",100,60,10,119]])
+        self.assertEqual(w.history_segments(data,2),[[(1,100),(60,80)],[(180,50)],[(500,100)]])
+        self.assertEqual(w.history_svg(data,2,100,"Charge").count("<polyline"),1)
+        self.assertIn("Export CSV",w.history_page(data,24))
+        self.assertIn("No samples",w.history_page(dict(data,rows=[]),24))
 
     def test_module_bundle_matches_authoring_sources(self):
         import runpy
