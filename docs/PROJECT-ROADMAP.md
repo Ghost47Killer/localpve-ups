@@ -123,11 +123,11 @@ Final gates: exact-head regression (checksums, bundle parity, receiver negative 
 
 ## Known unresolved risks and decisions
 
-- V2 generated artifacts and preflight are not a transactional installer. Old receiver remains v1. V2 readiness override intentionally unavailable. Controller-side deadline cannot revoke OS-accepted power request.
+- V2 console transaction adapters now exist; actual installed migration and interrupted rollback remain unaccepted (R-03). Existing hosts retain v1 until explicitly migrated. V2 readiness override intentionally unavailable. Controller-side deadline cannot revoke OS-accepted power request.
 - Native fallback and independent stages do not yet implement a full shared hard budget. Acknowledgments are not physical evidence; stage completion is delivery, not guaranteed host off.
 - Optional worker holds existing broker mutation lock; only narrow read-only actions continue during work. Live systemd lifecycle and unresolved job recovery need testing.
 - Notification socket ingress is best-effort; queued events durable, ambiguous transmissions not blindly retried. Optional service config console-only.
-- Signed maintenance uses independently supplied CI receipt, not automatic fetching; key rotation/recovery and crash-safe full transaction remain open. No production key generated.
+- Signed maintenance uses independently supplied CI receipt, not automatic fetching. Candidate durable replacement, rollback and pre-plan recovery are implemented; live crash/reboot, bootstrap compatibility and key lifecycle remain open (R-04). No production key generated.
 - History sampled/downsampled, bounded retention; observation timeline not full historical replay. Simulator assumes instant accepted intent. No actual outage/receiver timing prediction.
 - Prior CI encountered deadline mock mismatch, mobile sticky-header overlap, intermittent confirmation cancellation request-count failure, standalone async import error. Fixes committed; rerun exact head and do not dismiss recurring failures.
 - Main was previously observed unprotected; verify current rules and obtain owner approval for changes. Never expose lab IPs/credentials/private keys in public source or handoff.

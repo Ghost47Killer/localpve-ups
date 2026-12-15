@@ -262,13 +262,13 @@ def check_inventory(plan, version=None):
 
 def invalidate_pending_indexes(c):
     """Stopped services and admission locks required; retain pending evidence."""
-    owner = pwd.getpwnam(c.MON).pw_uid
     for mode in ("automatic", "manual"):
         directory = c.STATE / (mode + "-pending")
         try:
             st = directory.lstat()
         except FileNotFoundError:
             continue
+        owner = pwd.getpwnam(c.MON).pw_uid
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != owner or stat.S_IMODE(st.st_mode) != 0o700:
             raise MaintenanceBlocked("Unsafe pending operation index.")
         ready = directory / "ready.json"

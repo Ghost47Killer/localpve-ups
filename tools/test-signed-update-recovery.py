@@ -94,6 +94,27 @@ class Recovery(unittest.TestCase):
         self.assertEqual(json.loads(self.operation.read_text())["state"],"completed")
         self.services.assert_not_called()
 
+    def test_index_invalidation_absent_and_existing_stamp(self):
+        spec = importlib.util.spec_from_file_location("index_upgrade", "updates/pveups-upgrade.py")
+        real = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(real)
+        state = self.root / "state"
+        state.mkdir(mode=0o700)
+        c = SimpleNamespace(STATE=state, MON="fixture-monitor")
+        with patch.object(real.pwd, "getpwnam", side_effect=KeyError):
+            real.invalidate_pending_indexes(c)
+        directory = state/"automatic-pending"
+        directory.mkdir(mode=0o700)
+        ready = directory/"ready.json"
+        pending = directory/("a"*32+".json")
+        for path in (ready,pending):
+            path.write_text("fixture")
+            path.chmod(0o600)
+        with patch.object(real.pwd, "getpwnam", return_value=SimpleNamespace(pw_uid=os.geteuid())):
+            real.invalidate_pending_indexes(c)
+        self.assertFalse(ready.exists())
+        self.assertTrue(pending.exists())
+
     def test_unresolved_manual_job_blocks_signed_maintenance(self):
         for state in ("queued", "running", "uncertain"):
             with self.subTest(state=state):
