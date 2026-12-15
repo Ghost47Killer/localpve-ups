@@ -36,6 +36,20 @@ LIB = Path("/usr/local/libexec")
 SOCKET = "/run/pveups-web-broker.sock"
 PORT = 8443
 LIMIT = 65536
+
+
+def parse_action_form(raw, path):
+    # Three phases x (20 feeds + 4 parameters), CSRF/action and page hint.
+    # Keep the historical 32-field ceiling for every other action.
+    values = urllib.parse.parse_qs(raw.decode(), keep_blank_values=True,
+                                   max_num_fields=80 if path == '/action' else 32,
+                                   strict_parsing=True)
+    if any(len(v) != 1 for v in values.values()):
+        raise ValueError('Invalid form')
+    fields = {k: v[0] for k, v in values.items()}
+    if len(fields) > 32 and not (path == '/action' and fields.get('action') == 'topology_simulation'):
+        raise ValueError('Too many form fields')
+    return fields
 POLICY = {"poll": 5, "charge": 30, "runtime": 10, "confirm": 3, "loss_timeout": 0, "recovery_seconds": 300, "max_battery_seconds": 0, "health_interval": 3600, "history_days": 14}
 CORE = None
 
@@ -1602,6 +1616,11 @@ def perform(action, f):
         save_config(d)
         return "Automatic protection disabled. Monitoring preference preserved."
     if action == "topology_simulation":
+        required = {prefix+str(i) for i in range(3) for prefix in ("duration","charge","runtime")}
+        required.update("feed"+str(i)+"_"+u["ip"] for i in range(3) for u in d["ups"])
+        optional = {"fault"+str(i) for i in range(3)}
+        if not required.issubset(f) or set(f) - required - optional:
+            fail("Simulation fields do not match the current UPS inventory.")
         phases = []
         for index in range(3):
             k = str(index)
@@ -4767,12 +4786,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.headers.get("Content-Type", "").split(";")[0] != "application/x-www-form-urlencoded":
             return self.send("Unsupported form encoding", 415)
         try:
-            f = urllib.parse.parse_qs(
-                raw.decode(), keep_blank_values=True, max_num_fields=32, strict_parsing=True
-            )
-            if any(len(v) != 1 for v in f.values()):
-                raise ValueError()
-            f = {k: v[0] for k, v in f.items()}
+            f = parse_action_form(raw, self.path)
         except (ValueError, UnicodeError):
             return self.send("Invalid form", 400)
         if self.path == "/login":

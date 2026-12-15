@@ -1204,6 +1204,31 @@ class Release(unittest.TestCase):
         c.ssh.assert_not_called()
         c.sp.run.assert_not_called()
 
+    def test_full_scale_simulation_form(self):
+        import urllib.parse
+        fields = dict(action='topology_simulation', csrf='token', _ui_page='testing')
+        self.d['ups'] = [dict(ups, ip='192.0.2.'+str(i)) for i in range(10,30)]
+        for i in range(3):
+            for key, value in (('duration','20'),('charge','40'),('runtime','10'),('fault','accepted')):
+                fields[key+str(i)] = value
+            for u in self.d['ups']:
+                fields['feed'+str(i)+'_'+u['ip']] = 'utility'
+        encode = lambda f: urllib.parse.urlencode(f).encode()
+        self.assertEqual(len(fields),75)
+        self.assertEqual(w.parse_action_form(encode(fields),'/action'),fields)
+        with self.assertRaises(ValueError):
+            w.parse_action_form(encode(dict(fields,action='save_node')),'/action')
+        with self.assertRaises(ValueError):
+            w.parse_action_form(encode(fields),'/probe')
+        with self.assertRaises(ValueError):
+            w.parse_action_form(encode(fields)+b'&action=logout','/action')
+        with self.assertRaises(ValueError):
+            w.parse_action_form(encode(dict(fields,**{'extra'+str(i):'1' for i in range(6)})),'/action')
+        payload = {k:v for k,v in fields.items() if k not in ('action','csrf','_ui_page')}
+        with self.assertRaises(ValueError):
+            w.perform('topology_simulation',dict(payload,unknown='1'))
+        c.ssh.assert_not_called()
+
     def test_simulation_injected_outcomes_and_recovery(self):
         self.d.update(recovery_seconds=0)
         def phase(source,outcome):
