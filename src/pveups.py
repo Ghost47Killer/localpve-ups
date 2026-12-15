@@ -1324,55 +1324,98 @@ def receiver_ready(n, attempts=3, *, deadline=None):
     return check_receiver(n, ssh, CAPABILITY, time.sleep, attempts, can_probe=can_probe)
 
 
-def deliver(n, authorization=None, *, deadline=None):
+def bounded_delivery(n, authorization, deadline, progress=None, refresh=None, override=False):
+    """Tighten the final request limit after readiness, never extend it."""
+    def current():
+        nonlocal deadline
+        if refresh is not None:
+            deadline = min(deadline, refresh())
+        return deadline
+    if not time_for_request(current(), time.monotonic(), 2 * SSH_WINDOW):
+        return "NOT SENT — shutdown request deadline expired"
+    def ready(node):
+        return override or receiver_ready(node, deadline=current())
+    def power(node, auth):
+        final = current()
+        if not time_for_request(final, time.monotonic()):
+            return "deadline"
+        return guarded_power(node, auth, deadline=final)
+    result = deliver_once(n, authorization, ready, power, progress)
+    if result.startswith("NOT SENT — capability") and not time_for_request(current(), time.monotonic(), 2 * SSH_WINDOW):
+        return "NOT SENT — shutdown request deadline expired"
+    return result
+
+
+def deliver(n, authorization=None, *, deadline=None, refresh=None):
     if deadline is None:
         return deliver_once(n, authorization, receiver_ready, guarded_power)
-    if not time_for_request(deadline, time.monotonic(), 2 * SSH_WINDOW):
-        return "NOT SENT — shutdown request deadline expired"
-    result = deliver_once(n, authorization, lambda node: receiver_ready(node, deadline=deadline),
-                          lambda node, auth: guarded_power(node, auth, deadline=deadline))
-    if result.startswith("NOT SENT — capability") and not time_for_request(deadline, time.monotonic(), 2 * SSH_WINDOW):
-        return "NOT SENT — shutdown request deadline expired"
-    return result
+    return bounded_delivery(n, authorization, deadline, refresh=refresh)
 
 
-def journal_delivery(n, authorization, journal, override=False, *, deadline=None):
+def journal_delivery(n, authorization, journal, override=False, *, deadline=None, refresh=None):
     if override and (not n.get("hostkey") or n.get("receiver") != "live" or receiver_protocol(n) == 2):
         result = "NOT SENT — inventory changed"
-    elif deadline is not None and not time_for_request(deadline, time.monotonic(), 2 * SSH_WINDOW):
-        result = "NOT SENT — shutdown request deadline expired"
+    elif deadline is not None:
+        result = bounded_delivery(n, authorization, deadline, journal.update, refresh, override)
     else:
         ready = (lambda node: True) if override else receiver_ready
-        power = guarded_power
-        if deadline is not None:
-            ready = lambda node: receiver_ready(node, deadline=deadline)
-            power = lambda node, auth: guarded_power(node, auth, deadline=deadline)
-        result = deliver_once(n, authorization, ready, power, journal.update)
-        if deadline is not None and result.startswith("NOT SENT — capability") and not time_for_request(deadline, time.monotonic(), 2 * SSH_WINDOW):
-            result = "NOT SENT — shutdown request deadline expired"
+        result = deliver_once(n, authorization, ready, guarded_power, journal.update)
     journal.update(n["ip"], delivery_status(result), result)
     return result
+
+
+def native_runtime_deadline(c, n, stage_end):
+    """Zero-minute UPS telemetry permits best effort, not renewed authority.
+
+    Only a fresh valid zero estimate can omit that estimate as a hard bound.
+    The stage cap and all previously established positive limits still apply.
+    Missing/stale telemetry never creates a new emergency window.
+    """
+    address = n["ip"]
+    deadline = stage_end
+    for cutoff in (c.get("_retained_stage_cutoffs", {}).get(address),
+                   c.get("_retained_positive_cutoffs", {}).get(address)):
+        if cutoff is not None:
+            deadline = min(deadline, cutoff)
+    started = c.get("_sample_started")
+    initial = battery_cutoff(c, [n], c.get("_initial_readings", ()), started, 0)
+    zero = (initial is not None and initial == started
+            and 0 <= time.monotonic() - started <= max(25, c["poll"] * 3 + 10))
+    retained = c.get("_retained_battery_cutoffs", {}).get(address)
+    if not zero:
+        for cutoff in (initial, retained):
+            if cutoff is not None:
+                deadline = min(deadline, cutoff)
+    else:
+        LOG.warning("Native shutdown %s: fresh zero-minute runtime, bounded emergency opportunity", address)
+    def refresh():
+        nonlocal deadline
+        readings, sampled = latest_runtime_sample(c)
+        cutoff = battery_cutoff(c, [n], readings, sampled, 0)
+        if cutoff is not None:
+            if cutoff == sampled:
+                # Zero is minute-resolution evidence, not permission to reset
+                # any earlier hard limit or dispatch beyond the stage cap.
+                pass
+            else:
+                deadline = min(deadline, cutoff)
+        return deadline
+    return refresh(), refresh
 
 
 def live_dispatch(c, deliver_one=deliver):
     def target(n):
         journal = c.get("_journal")
         deadline = c.get("_poweroff_deadline")
+        refresh = None
         if c.get("_native_battery_limit") and deadline is not None:
-            initial = battery_cutoff(c, [n], c.get("_initial_readings", ()),
-                                     c.get("_sample_started"), 0)
-            current = latest_battery_cutoff(c, [n], 0)
-            retained = c.get("_retained_battery_cutoffs", {}).get(n["ip"])
-            stage_cutoff_retained = c.get("_retained_stage_cutoffs", {}).get(n["ip"])
-            for cutoff in (initial, current, retained, stage_cutoff_retained):
-                if cutoff is not None:
-                    deadline = min(deadline, cutoff)
+            deadline, refresh = native_runtime_deadline(c, n, deadline)
         if deliver_one is not deliver:
             outcome = deliver_one(n)
         elif deadline is None:
             outcome = journal_delivery(n, c.get("authorization"), journal) if journal else deliver(n, c.get("authorization"))
         else:
-            outcome = journal_delivery(n, c.get("authorization"), journal, deadline=deadline) if journal else deliver(n, c.get("authorization"), deadline=deadline)
+            outcome = journal_delivery(n, c.get("authorization"), journal, deadline=deadline, refresh=refresh) if journal else deliver(n, c.get("authorization"), deadline=deadline, refresh=refresh)
         if deliver_one is deliver:
             LOG.warning("Shutdown %s %s", n["ip"], outcome)
         return n["ip"], outcome
@@ -1427,17 +1470,33 @@ def cluster_ready(c, name, nodes, settings, identify, parallel):
 
 
 def cluster_budget(c, nodes, readings, reserve, policy, validate):
-    assigned = [policy(c, n)[1] for n in nodes]
-    known = []
-    for a, r in readings:
-        if r is None or not any(not selected or a in selected for selected in assigned):
-            continue
-        try:
-            if validate(r)["source"] == 5:
+    """Earliest affected node limit; ALL means any surviving feed can power it.
+
+    Missing or invalid feeds never supply a new runtime estimate. Utility on
+    an ALL-policy feed means battery exhaustion on another feed does not yet
+    establish a power-loss deadline. ANY remains conservative.
+    """
+    readings = list(readings)
+    limits = []
+    for node in nodes:
+        rules, selected = policy(c, node)
+        known = []
+        utility = False
+        for address, reading in readings:
+            if selected and address not in selected:
+                continue
+            try:
+                r = validate(reading)
+            except RuntimeError:
+                continue
+            if r["source"] == 5:
                 known.append(r["runtime"] * 60)
-        except RuntimeError:
-            continue
-    return max(0, min(known) - reserve) if known else None
+            elif r["source"] == 3:
+                utility = True
+        redundant = rules.get("ups_policy", "any") == "all"
+        if known and not (redundant and utility):
+            limits.append(max(known) if redundant else min(known))
+    return max(0, min(limits) - reserve) if limits else None
 # END MODULE cluster.py
 
 
@@ -1541,57 +1600,105 @@ def latest_battery_cutoff(c, nodes, reserve):
 
 
 def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked):
-    """Monitor-owned outage estimates; never grant delivery authority.
+    """Keep per-feed estimates and a nonrenewable limit after eligibility.
 
-    Retain the earliest known expiry across polls and same-boot restarts.
-    Only continuous utility on all old/current feeds releases the estimate.
+    ALL-policy targets can use the last confirmed surviving battery path;
+    an exhausted earlier feed cannot consume a different feed's runtime.
+    Historical dependencies are still required for outage recovery.
     """
-    if sample_started is None:
-        return {}
     boot = state.get("clock_boot_id")
-    if not boot or not 0 <= sample_started <= clock:
+    if not boot:
         return {}
     if state.get("battery_cutoff_boot") != boot:
         state["battery_cutoff_boot"] = boot
         state["battery_cutoffs"] = {}
     records = state.setdefault("battery_cutoffs", {})
+    if (sample_started is None or not 0 <= sample_started <= clock
+            or clock - sample_started > max(25, c["poll"] * 3 + 10)):
+        return {a: r["cutoff"] for a, r in records.items()
+                if r.get("cutoff") is not None}
     by_address = dict(readings)
     result = {}
-    # Keep records for configured inventory only; delivery evidence is separate.
     active = {n["ip"] for n in c["nodes"]}
     for address in list(records):
         if address not in active:
             del records[address]
     for n in c["nodes"]:
         address = n["ip"]
+        rules, selected = node_policy(c, n)
+        assigned = selected or {u["ip"] for u in c["ups"]}
         feeds = set(coordinator_feeds(c, n))
         rec = records.get(address)
         if rec is not None:
             feeds.update(rec["feeds"])
-        relevant = [(a, by_address.get(a)) for a in feeds]
-        # Explicit historical dependencies remain relevant until recovery.
-        candidate = cluster_budget(dict(c), [dict(n, ups_ips=sorted(feeds))],
-                                   relevant, 0, node_policy, validate_reading)
-        if candidate is not None:
-            cutoff = sample_started + candidate
-            if rec is None:
-                rec = records[address] = dict(cutoff=cutoff, feeds=sorted(feeds),
-                                              recovery=0)
-            else:
-                previous = rec.get("cutoff")
-                rec["cutoff"] = cutoff if previous is None else min(previous, cutoff)
+        valid = {}
+        for feed in assigned:
+            try:
+                valid[feed] = validate_reading(by_address.get(feed))
+            except RuntimeError:
+                pass
+        battery = {feed: r for feed, r in valid.items() if r["source"] == 5}
         if rec is None:
-            continue
+            if not battery:
+                continue
+            rec = records[address] = dict(cutoff=None, feeds=sorted(feeds), recovery=0)
+        previous = rec.get("cutoff")
+        eligible = "stage_cutoff" in rec
+        # Old scalar records lack per-feed provenance. Keep an already
+        # allocated limit; before first ALL eligibility a scalar from a
+        # partial outage cannot establish the redundant target's cutoff.
+        legacy = "feed_cutoffs" not in rec
+        if legacy and eligible and previous is not None:
+            rec.setdefault("positive_cutoff", previous)
+        estimates = rec.setdefault("feed_cutoffs", {})
+        epoch = state.get("coordinator_epoch")
+        for feed in assigned:
+            estimate = estimates.get(feed)
+            r = battery.get(feed)
+            if r is not None:
+                cutoff = sample_started + r["runtime"] * 60
+                if estimate is None:
+                    estimate = estimates[feed] = dict(cutoff=cutoff, recovery=0)
+                else:
+                    estimate["cutoff"] = min(estimate["cutoff"], cutoff)
+            if estimate is None:
+                continue
+            if estimate.get("recovery_epoch") != epoch:
+                estimate.update(recovery=0, recovery_since=None, recovery_last=None,
+                                recovery_epoch=epoch)
+            if recovery_step(c, estimate, utility_reading(valid.get(feed))
+                             and address not in blocked, clock):
+                del estimates[feed]
+        redundant = rules.get("ups_policy", "any") == "all"
+        if redundant:
+            utility = any(utility_reading(r) for r in valid.values())
+            candidates = [estimates[feed]["cutoff"] for feed in battery]
+            candidate = max(candidates) if candidates and not utility else None
+            if not eligible and utility:
+                rec["cutoff"] = None
+            elif candidate is not None:
+                rec["cutoff"] = min(previous, candidate) if eligible and previous is not None else candidate
+        else:
+            candidates = [estimates[feed]["cutoff"] for feed in assigned if feed in estimates]
+            candidate = min(candidates) if candidates else None
+            if candidate is not None:
+                rec["cutoff"] = min(previous, candidate) if previous is not None and (eligible or legacy) else candidate
+        # A positive estimate bound after eligibility is a real hard limit.
+        # A zero-minute sample is instead eligible for bounded native emergency
+        # handling; it cannot extend a previously allocated positive limit.
+        positive = candidate is not None and candidate > sample_started
+        rec["positive_estimate"] = positive
+        if eligible and positive:
+            current = rec.get("positive_cutoff")
+            rec["positive_cutoff"] = candidate if current is None else min(current, candidate)
         rec["feeds"] = sorted(feeds)
-        restored = bool(feeds) and all(utility_reading(by_address.get(a)) for a in feeds)
-        if rec.get("recovery_epoch") != state.get("coordinator_epoch"):
-            rec.update(recovery=0, recovery_since=None, recovery_last=None,
-                       recovery_epoch=state.get("coordinator_epoch"))
+        restored = bool(feeds) and all(utility_reading(by_address.get(feed)) for feed in feeds)
+        if rec.get("recovery_epoch") != epoch:
+            rec.update(recovery=0, recovery_since=None, recovery_last=None, recovery_epoch=epoch)
         if recovery_step(c, rec, restored and address not in blocked, clock):
             del records[address]
-        else:
-            if rec.get("cutoff") is not None:
-                result[address] = rec["cutoff"]
+        elif rec.get("cutoff") is not None:
+            result[address] = rec["cutoff"]
     return result
 
 
@@ -1621,6 +1728,8 @@ def retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts=None
             # separately authorize exactly one native readiness retry, with
             # matching enrollment, definite non-send and fresh battery evidence.
             rec.setdefault("stage_cutoff", clock + allocated + own_window)
+            if rec.get("positive_estimate") and rec.get("cutoff") is not None:
+                rec.setdefault("positive_cutoff", rec["cutoff"])
             if attempts.get(address) == 2 and own_window == POWEROFF_WINDOW:
                 rec.setdefault("retry_stage_cutoff", clock + allocated + POWEROFF_WINDOW)
         allocated += window
@@ -2652,6 +2761,9 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
     clock = now if clock is None else clock
     coordinator_import_missing(c)
     recovery_blocked = coordinator_busy_scopes(c, worker)
+    if sample_started is not None and not 0 <= clock - sample_started <= max(25, c["poll"] * 3 + 10):
+        # Stale collection intervals cannot establish fresh outage evidence.
+        readings = [(address, None) for address, _ in readings]
     coordinator_recover(c, readings, clock, state.get("coordinator_epoch", "legacy"), sample_started, recovery_blocked)
     targets, reasons, attempts, selected_groups, readings = scoped_plan(c, state, readings, clock, recovery_blocked)
     scopes, cluster_scopes = state["node_scopes"], state["cluster_scopes"]
@@ -2682,6 +2794,9 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
     snapshot = dict(c, nodes=list(c["nodes"]), _batch_started=time.monotonic(),
                     _sample_started=sample_started if sample_started is not None else clock,
                     _retained_battery_cutoffs=retained,
+                    _retained_positive_cutoffs={a: r["positive_cutoff"]
+                        for a, r in state.get("battery_cutoffs", {}).items()
+                        if r.get("positive_cutoff") is not None},
                     _retained_stage_cutoffs=retained_stages)
     return launch_automatic(state, record, targets, mark,
                             lambda journal, admitted: dispatch_scopes(dict(snapshot, _journal=journal), admitted, readings),

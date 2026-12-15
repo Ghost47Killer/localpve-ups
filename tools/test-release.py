@@ -302,6 +302,60 @@ class Release(unittest.TestCase):
                     with patch.object(c.time, "monotonic", return_value=epoch), patch.object(c.time, "time", return_value=100.0):
                         self.assertEqual(c.latest_runtime_sample(self.d)[1], started if valid else None)
 
+    def test_all_policy_first_feed_expires_before_second_feed_fails(self):
+        n = dict(node, enrollment_id="enrolled", ups_policy="all",
+                 ups_ips=[ups["ip"], "192.0.2.11"])
+        self.d.update(protection=True, authorization="test", poll=5,
+                      nodes=[n], ups=[ups, dict(ups, ip="192.0.2.11")])
+        self.stub(c, "receiver_ready", return_value=True)
+        self.stub(c, "guarded_power", return_value=(0, "PVEUPS_ACCEPTED_V1"))
+        self.stub(c, "latest_runtime_sample", return_value=([], None))
+        state = c.read_state()
+        state["clock_boot_id"] = c.coordinator_boot()
+        for clock in range(100, 171, 5):
+            readings = [(ups["ip"], dict(battery, battery_status=3, runtime=1)),
+                        ("192.0.2.11", utility if clock < 170 else
+                         dict(battery, battery_status=3, runtime=10))]
+            with patch.object(c.time, "monotonic", return_value=clock):
+                c.automatic_step(self.d, state, readings, clock, clock=clock, sample_started=clock)
+            if clock < 170:
+                c.guarded_power.assert_not_called()
+        c.guarded_power.assert_called_once()
+        self.assertEqual(c.guarded_power.call_args.kwargs["deadline"], 206)
+
+    def test_zero_runtime_depleted_native_emergency_policy(self):
+        n = dict(node, enrollment_id="enrolled")
+        self.d.update(protection=True, authorization="test", nodes=[n])
+        self.stub(c, "receiver_ready", return_value=True)
+        self.stub(c, "guarded_power", return_value=(0, "PVEUPS_ACCEPTED_V1"))
+        self.stub(c, "latest_runtime_sample", return_value=([], None))
+        state = c.read_state()
+        state["clock_boot_id"] = c.coordinator_boot()
+        readings = [(ups["ip"], dict(battery, battery_status=4, runtime=0))]
+        for clock in (100, 105):
+            with patch.object(c.time, "monotonic", return_value=clock):
+                c.automatic_step(self.d, state, readings, clock, clock=clock, sample_started=clock)
+        c.guarded_power.assert_called_once()
+        self.assertEqual(c.guarded_power.call_args.kwargs["deadline"], 136)
+
+    def test_native_deadline_tightens_during_readiness(self):
+        now = [100]
+        initial = [(ups["ip"], dict(battery, runtime=10))]
+        # New estimate is anchored to its original sample start, not readiness completion.
+        samples = [initial, 100]
+        def ready(*args, **kwargs):
+            now[0] = 109
+            samples[:] = [[(ups["ip"], dict(battery, runtime=1))], 70]
+            return True
+        self.stub(c, "receiver_ready", side_effect=ready)
+        self.stub(c, "guarded_power", return_value=(0, "PVEUPS_ACCEPTED_V1"))
+        self.stub(c, "latest_runtime_sample", side_effect=lambda cfg: tuple(samples))
+        cfg = dict(self.d, authorization="test", _native_battery_limit=True,
+                   _poweroff_deadline=136, _sample_started=100, _initial_readings=initial)
+        with patch.object(c.time, "monotonic", side_effect=lambda: now[0]):
+            c.live_dispatch(cfg)
+        self.assertEqual(c.guarded_power.call_args.kwargs["deadline"], 130)
+
     def test_manual_numbered_cluster_authorization(self):
         self.d["clusters"] = {"7": dict(mode="independent")}
         self.d["nodes"][0]["cluster"] = "7"

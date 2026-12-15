@@ -64,57 +64,105 @@ def latest_battery_cutoff(c, nodes, reserve):
 
 
 def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked):
-    """Monitor-owned outage estimates; never grant delivery authority.
+    """Keep per-feed estimates and a nonrenewable limit after eligibility.
 
-    Retain the earliest known expiry across polls and same-boot restarts.
-    Only continuous utility on all old/current feeds releases the estimate.
+    ALL-policy targets can use the last confirmed surviving battery path;
+    an exhausted earlier feed cannot consume a different feed's runtime.
+    Historical dependencies are still required for outage recovery.
     """
-    if sample_started is None:
-        return {}
     boot = state.get("clock_boot_id")
-    if not boot or not 0 <= sample_started <= clock:
+    if not boot:
         return {}
     if state.get("battery_cutoff_boot") != boot:
         state["battery_cutoff_boot"] = boot
         state["battery_cutoffs"] = {}
     records = state.setdefault("battery_cutoffs", {})
+    if (sample_started is None or not 0 <= sample_started <= clock
+            or clock - sample_started > max(25, c["poll"] * 3 + 10)):
+        return {a: r["cutoff"] for a, r in records.items()
+                if r.get("cutoff") is not None}
     by_address = dict(readings)
     result = {}
-    # Keep records for configured inventory only; delivery evidence is separate.
     active = {n["ip"] for n in c["nodes"]}
     for address in list(records):
         if address not in active:
             del records[address]
     for n in c["nodes"]:
         address = n["ip"]
+        rules, selected = node_policy(c, n)
+        assigned = selected or {u["ip"] for u in c["ups"]}
         feeds = set(coordinator_feeds(c, n))
         rec = records.get(address)
         if rec is not None:
             feeds.update(rec["feeds"])
-        relevant = [(a, by_address.get(a)) for a in feeds]
-        # Explicit historical dependencies remain relevant until recovery.
-        candidate = cluster_budget(dict(c), [dict(n, ups_ips=sorted(feeds))],
-                                   relevant, 0, node_policy, validate_reading)
-        if candidate is not None:
-            cutoff = sample_started + candidate
-            if rec is None:
-                rec = records[address] = dict(cutoff=cutoff, feeds=sorted(feeds),
-                                              recovery=0)
-            else:
-                previous = rec.get("cutoff")
-                rec["cutoff"] = cutoff if previous is None else min(previous, cutoff)
+        valid = {}
+        for feed in assigned:
+            try:
+                valid[feed] = validate_reading(by_address.get(feed))
+            except RuntimeError:
+                pass
+        battery = {feed: r for feed, r in valid.items() if r["source"] == 5}
         if rec is None:
-            continue
+            if not battery:
+                continue
+            rec = records[address] = dict(cutoff=None, feeds=sorted(feeds), recovery=0)
+        previous = rec.get("cutoff")
+        eligible = "stage_cutoff" in rec
+        # Old scalar records lack per-feed provenance. Keep an already
+        # allocated limit; before first ALL eligibility a scalar from a
+        # partial outage cannot establish the redundant target's cutoff.
+        legacy = "feed_cutoffs" not in rec
+        if legacy and eligible and previous is not None:
+            rec.setdefault("positive_cutoff", previous)
+        estimates = rec.setdefault("feed_cutoffs", {})
+        epoch = state.get("coordinator_epoch")
+        for feed in assigned:
+            estimate = estimates.get(feed)
+            r = battery.get(feed)
+            if r is not None:
+                cutoff = sample_started + r["runtime"] * 60
+                if estimate is None:
+                    estimate = estimates[feed] = dict(cutoff=cutoff, recovery=0)
+                else:
+                    estimate["cutoff"] = min(estimate["cutoff"], cutoff)
+            if estimate is None:
+                continue
+            if estimate.get("recovery_epoch") != epoch:
+                estimate.update(recovery=0, recovery_since=None, recovery_last=None,
+                                recovery_epoch=epoch)
+            if recovery_step(c, estimate, utility_reading(valid.get(feed))
+                             and address not in blocked, clock):
+                del estimates[feed]
+        redundant = rules.get("ups_policy", "any") == "all"
+        if redundant:
+            utility = any(utility_reading(r) for r in valid.values())
+            candidates = [estimates[feed]["cutoff"] for feed in battery]
+            candidate = max(candidates) if candidates and not utility else None
+            if not eligible and utility:
+                rec["cutoff"] = None
+            elif candidate is not None:
+                rec["cutoff"] = min(previous, candidate) if eligible and previous is not None else candidate
+        else:
+            candidates = [estimates[feed]["cutoff"] for feed in assigned if feed in estimates]
+            candidate = min(candidates) if candidates else None
+            if candidate is not None:
+                rec["cutoff"] = min(previous, candidate) if previous is not None and (eligible or legacy) else candidate
+        # A positive estimate bound after eligibility is a real hard limit.
+        # A zero-minute sample is instead eligible for bounded native emergency
+        # handling; it cannot extend a previously allocated positive limit.
+        positive = candidate is not None and candidate > sample_started
+        rec["positive_estimate"] = positive
+        if eligible and positive:
+            current = rec.get("positive_cutoff")
+            rec["positive_cutoff"] = candidate if current is None else min(current, candidate)
         rec["feeds"] = sorted(feeds)
-        restored = bool(feeds) and all(utility_reading(by_address.get(a)) for a in feeds)
-        if rec.get("recovery_epoch") != state.get("coordinator_epoch"):
-            rec.update(recovery=0, recovery_since=None, recovery_last=None,
-                       recovery_epoch=state.get("coordinator_epoch"))
+        restored = bool(feeds) and all(utility_reading(by_address.get(feed)) for feed in feeds)
+        if rec.get("recovery_epoch") != epoch:
+            rec.update(recovery=0, recovery_since=None, recovery_last=None, recovery_epoch=epoch)
         if recovery_step(c, rec, restored and address not in blocked, clock):
             del records[address]
-        else:
-            if rec.get("cutoff") is not None:
-                result[address] = rec["cutoff"]
+        elif rec.get("cutoff") is not None:
+            result[address] = rec["cutoff"]
     return result
 
 
@@ -144,6 +192,8 @@ def retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts=None
             # separately authorize exactly one native readiness retry, with
             # matching enrollment, definite non-send and fresh battery evidence.
             rec.setdefault("stage_cutoff", clock + allocated + own_window)
+            if rec.get("positive_estimate") and rec.get("cutoff") is not None:
+                rec.setdefault("positive_cutoff", rec["cutoff"])
             if attempts.get(address) == 2 and own_window == POWEROFF_WINDOW:
                 rec.setdefault("retry_stage_cutoff", clock + allocated + POWEROFF_WINDOW)
         allocated += window

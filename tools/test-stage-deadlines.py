@@ -45,6 +45,18 @@ class Tests(unittest.TestCase):
             c.dispatch_stage(cfg,nodes,[])
         self.assertEqual(native.call_args.args[0]["_poweroff_deadline"],136)
 
+    def test_redundant_budget_uses_last_confirmed_power_path(self):
+        a, b = "192.0.2.10", "192.0.2.11"
+        n = dict(node("192.0.2.2"), ups_ips=[a,b], ups_policy="all")
+        c1 = dict(ups=[dict(ip=a),dict(ip=b)], nodes=[n])
+        def r(runtime, source=5):
+            return dict(source=source, seconds=0, runtime=runtime, charge=20, battery_status=3)
+        self.assertEqual(c.runtime_budget(c1,[n],[(a,r(0)),(b,r(10))],0),600)
+        self.assertIsNone(c.runtime_budget(c1,[n],[(a,r(0)),(b,r(10,3))],0))
+        self.assertEqual(c.runtime_budget(c1,[n],[(a,None),(b,r(10))],0),600)
+        self.assertEqual(c.runtime_budget(c1,[dict(n,ups_policy="any")],[(a,r(0)),(b,r(10))],0),0)
+        self.assertEqual(c.runtime_budget(c1,[n,dict(n,ups_policy="any")],[(a,r(0)),(b,r(10))],0),0)
+
     def test_native_manual_uses_bounded_window(self):
         nodes=[node("192.0.2.2",cluster="lab")]
         with patch.object(c.time,"monotonic",return_value=100),patch.object(c,"live_dispatch",return_value=[]) as native:

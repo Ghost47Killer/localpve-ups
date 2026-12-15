@@ -665,6 +665,9 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
     clock = now if clock is None else clock
     coordinator_import_missing(c)
     recovery_blocked = coordinator_busy_scopes(c, worker)
+    if sample_started is not None and not 0 <= clock - sample_started <= max(25, c["poll"] * 3 + 10):
+        # Stale collection intervals cannot establish fresh outage evidence.
+        readings = [(address, None) for address, _ in readings]
     coordinator_recover(c, readings, clock, state.get("coordinator_epoch", "legacy"), sample_started, recovery_blocked)
     targets, reasons, attempts, selected_groups, readings = scoped_plan(c, state, readings, clock, recovery_blocked)
     scopes, cluster_scopes = state["node_scopes"], state["cluster_scopes"]
@@ -695,6 +698,9 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
     snapshot = dict(c, nodes=list(c["nodes"]), _batch_started=time.monotonic(),
                     _sample_started=sample_started if sample_started is not None else clock,
                     _retained_battery_cutoffs=retained,
+                    _retained_positive_cutoffs={a: r["positive_cutoff"]
+                        for a, r in state.get("battery_cutoffs", {}).items()
+                        if r.get("positive_cutoff") is not None},
                     _retained_stage_cutoffs=retained_stages)
     return launch_automatic(state, record, targets, mark,
                             lambda journal, admitted: dispatch_scopes(dict(snapshot, _journal=journal), admitted, readings),

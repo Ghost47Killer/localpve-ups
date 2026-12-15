@@ -11,14 +11,30 @@ def cluster_ready(c, name, nodes, settings, identify, parallel):
 
 
 def cluster_budget(c, nodes, readings, reserve, policy, validate):
-    assigned = [policy(c, n)[1] for n in nodes]
-    known = []
-    for a, r in readings:
-        if r is None or not any(not selected or a in selected for selected in assigned):
-            continue
-        try:
-            if validate(r)["source"] == 5:
+    """Earliest affected node limit; ALL means any surviving feed can power it.
+
+    Missing or invalid feeds never supply a new runtime estimate. Utility on
+    an ALL-policy feed means battery exhaustion on another feed does not yet
+    establish a power-loss deadline. ANY remains conservative.
+    """
+    readings = list(readings)
+    limits = []
+    for node in nodes:
+        rules, selected = policy(c, node)
+        known = []
+        utility = False
+        for address, reading in readings:
+            if selected and address not in selected:
+                continue
+            try:
+                r = validate(reading)
+            except RuntimeError:
+                continue
+            if r["source"] == 5:
                 known.append(r["runtime"] * 60)
-        except RuntimeError:
-            continue
-    return max(0, min(known) - reserve) if known else None
+            elif r["source"] == 3:
+                utility = True
+        redundant = rules.get("ups_policy", "any") == "all"
+        if known and not (redundant and utility):
+            limits.append(max(known) if redundant else min(known))
+    return max(0, min(limits) - reserve) if limits else None
