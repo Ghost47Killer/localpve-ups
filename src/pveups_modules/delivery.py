@@ -1,0 +1,61 @@
+def check_receiver(n, ssh, capability, sleep, attempts=3):
+    """Read-only capability retries. Never send a power-changing request."""
+    if n.get("receiver") != "live" or not n.get("hostkey"):
+        return False
+    for attempt in range(attempts):
+        try:
+            if ssh(n, "capabilities-v1") == (0, capability):
+                return True
+        except Exception:
+            pass
+        if attempt + 1 < attempts:
+            sleep(2)
+    return False
+
+
+def deliver_once(n, authorization, ready, power):
+    """No retry after an ambiguous power-changing request."""
+    if not ready(n):
+        return "NOT SENT — capability or SSH unavailable"
+    try:
+        result = power(n, authorization)
+        if result is None:
+            return "NOT SENT — inventory changed"
+        if result == (0, "PVEUPS_ACCEPTED_V1"):
+            return "SENT — ACCEPTED — physical poweroff unverified"
+    except Exception:
+        pass
+    return "SEND ATTEMPTED — DELIVERY UNCONFIRMED — verify independently, no automatic retry"
+
+
+def delivery_status(message):
+    """Closed classification: unknown results are never eligible for automatic replay."""
+    if not isinstance(message, str):
+        return "uncertain"
+    if message.startswith("NATIVE DEADLINE FALLBACK — "):
+        message = message.removeprefix("NATIVE DEADLINE FALLBACK — ")
+    if message.startswith("SENT — ACCEPTED"):
+        return "accepted"
+    if message.startswith("NOT SENT — capability or SSH unavailable"):
+        return "readiness_failed"
+    if message.startswith("NOT SENT — inventory changed"):
+        return "not_sent"
+    if message.startswith("NOT SENT — coordinated preflight failed") or message.startswith("NOT SENT — cluster receiver preflight failed"):
+        return "preflight_failed"
+    if message.startswith("HOST POWEROFF NOT SENT"):
+        return "guest_barrier_failed"
+    return "uncertain"
+
+
+def record_delivery_results(record, results):
+    """Record exact per-node results; missing or duplicate answers stay uncertain."""
+    record["results"] = results
+    answers = {}
+    if isinstance(results, (list, tuple)):
+        for item in results:
+            if isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[0], str):
+                answers.setdefault(item[0], []).append(item[1])
+    for address, target in record.get("delivery", {}).items():
+        messages = answers.get(address, [])
+        result = messages[0] if len(messages) == 1 else None
+        target.update(state=delivery_status(result), result=result)

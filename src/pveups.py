@@ -970,22 +970,6 @@ def read_ups(u):
     return validate_reading(r)
 
 
-def validate_reading(r):
-    if not isinstance(r, dict) or any(type(r.get(k)) is not int for k in OIDS):
-        fail("Invalid UPS reading.")
-    if (
-        r["battery_status"] not in (2, 3, 4)
-        or r["source"] not in (1, 2, 3, 4, 5, 6, 7)
-        or not 0 <= r["charge"] <= 100
-        or not 0 <= r["runtime"] <= 10080
-        or r["seconds"] < 0
-    ):
-        fail("Invalid UPS reading.")
-    if r["source"] == 1:
-        fail("Unknown UPS output source.")
-    if r["source"] == 3 and r["seconds"] > 0:
-        fail("Inconsistent utility-power reading.")
-    return r
 
 
 def ssh(n, command):
@@ -1091,27 +1075,28 @@ def guarded_power(n, authorization):
     return guarded_request(n, authorization, POWER)
 
 
-def receiver_ready(n, attempts=3):
-    """Read-only capability retries. Never send POWER from this loop."""
+# BEGIN MODULE delivery.py
+def check_receiver(n, ssh, capability, sleep, attempts=3):
+    """Read-only capability retries. Never send a power-changing request."""
     if n.get("receiver") != "live" or not n.get("hostkey"):
         return False
     for attempt in range(attempts):
         try:
-            if ssh(n, "capabilities-v1") == (0, CAPABILITY):
+            if ssh(n, "capabilities-v1") == (0, capability):
                 return True
         except Exception:
             pass
         if attempt + 1 < attempts:
-            time.sleep(2)
+            sleep(2)
     return False
 
 
-def deliver(n, authorization=None):
-    # POWER is deliberately outside every retry loop. An absent ACK is ambiguous.
-    if not receiver_ready(n):
+def deliver_once(n, authorization, ready, power):
+    """No retry after an ambiguous power-changing request."""
+    if not ready(n):
         return "NOT SENT — capability or SSH unavailable"
     try:
-        result = guarded_power(n, authorization)
+        result = power(n, authorization)
         if result is None:
             return "NOT SENT — inventory changed"
         if result == (0, "PVEUPS_ACCEPTED_V1"):
@@ -1119,6 +1104,48 @@ def deliver(n, authorization=None):
     except Exception:
         pass
     return "SEND ATTEMPTED — DELIVERY UNCONFIRMED — verify independently, no automatic retry"
+
+
+def delivery_status(message):
+    """Closed classification: unknown results are never eligible for automatic replay."""
+    if not isinstance(message, str):
+        return "uncertain"
+    if message.startswith("NATIVE DEADLINE FALLBACK — "):
+        message = message.removeprefix("NATIVE DEADLINE FALLBACK — ")
+    if message.startswith("SENT — ACCEPTED"):
+        return "accepted"
+    if message.startswith("NOT SENT — capability or SSH unavailable"):
+        return "readiness_failed"
+    if message.startswith("NOT SENT — inventory changed"):
+        return "not_sent"
+    if message.startswith("NOT SENT — coordinated preflight failed") or message.startswith("NOT SENT — cluster receiver preflight failed"):
+        return "preflight_failed"
+    if message.startswith("HOST POWEROFF NOT SENT"):
+        return "guest_barrier_failed"
+    return "uncertain"
+
+
+def record_delivery_results(record, results):
+    """Record exact per-node results; missing or duplicate answers stay uncertain."""
+    record["results"] = results
+    answers = {}
+    if isinstance(results, (list, tuple)):
+        for item in results:
+            if isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[0], str):
+                answers.setdefault(item[0], []).append(item[1])
+    for address, target in record.get("delivery", {}).items():
+        messages = answers.get(address, [])
+        result = messages[0] if len(messages) == 1 else None
+        target.update(state=delivery_status(result), result=result)
+# END MODULE delivery.py
+
+
+def receiver_ready(n, attempts=3):
+    return check_receiver(n, ssh, CAPABILITY, time.sleep, attempts)
+
+
+def deliver(n, authorization=None):
+    return deliver_once(n, authorization, receiver_ready, guarded_power)
 
 
 def live_dispatch(c, deliver_one=deliver):
@@ -1357,9 +1384,9 @@ class AutomaticDispatchWorker:
                 active.append((future, record, local))
                 continue
             try:
-                record["results"] = future.result()
+                record_delivery_results(record, future.result())
             except Exception:
-                record["results"] = "DELIVERY UNCONFIRMED — worker interrupted; no automatic retry"
+                record_delivery_results(record, "DELIVERY UNCONFIRMED — worker interrupted; no automatic retry")
                 LOG.warning("Shutdown worker interrupted; verify independently")
             changed = True
         self.pending = active
@@ -1377,6 +1404,7 @@ def launch_automatic(state, record, targets, mark, dispatch, worker=None):
         save_state(state)
         return
     try:
+        record["delivery"] = {n["ip"]: dict(state="dispatching", enrollment_id=n.get("enrollment_id"), result=None) for n in targets}
         mark()
         state["sent"] = record
         state["incidents"] = (state.get("incidents", []) + [record])[-20:]
@@ -1386,7 +1414,7 @@ def launch_automatic(state, record, targets, mark, dispatch, worker=None):
             worker.start(record, dispatch, locks, targets)
             locks = None
         else:
-            record["results"] = dispatch()
+            record_delivery_results(record, dispatch())
             save_state(state)
     finally:
         if locks is not None:
@@ -1409,6 +1437,25 @@ def manual_cluster(c, name, native=False):
     if cluster_mode(c, name) == "coordinated":
         return coordinated_dispatch(manual, name, nodes)
     return live_dispatch(manual)
+
+
+# BEGIN MODULE decision.py
+def validate_reading(r):
+    if not isinstance(r, dict) or any(type(r.get(k)) is not int for k in ("battery_status", "seconds", "runtime", "charge", "source")):
+        raise RuntimeError("Invalid UPS reading.")
+    if (
+        r["battery_status"] not in (2, 3, 4)
+        or r["source"] not in (1, 2, 3, 4, 5, 6, 7)
+        or not 0 <= r["charge"] <= 100
+        or not 0 <= r["runtime"] <= 10080
+        or r["seconds"] < 0
+    ):
+        raise RuntimeError("Invalid UPS reading.")
+    if r["source"] == 1:
+        raise RuntimeError("Unknown UPS output source.")
+    if r["source"] == 3 and r["seconds"] > 0:
+        raise RuntimeError("Inconsistent utility-power reading.")
+    return r
 
 
 def evaluate(c, history, addr, r, now):
@@ -1453,35 +1500,6 @@ def evaluate(c, history, addr, r, now):
     return h["threshold_count"] >= c["confirm"], "battery charge/runtime threshold"
 
 
-def read_state():
-    p = STATE / "incident.json"
-    if not p.exists():
-        return {"history": {}, "sent": None}
-    s = json.loads(p.read_text())
-    if not isinstance(s.get("history"), dict) or "sent" not in s:
-        fail("Invalid incident state; inspect before restarting.")
-    return s
-
-
-def save_state(s, filename="incident.json"):
-    p = STATE / filename
-    fd, tmp = tempfile.mkstemp(dir=STATE, prefix=".incident-")
-    try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(s, f)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, p)
-        dirfd = os.open(STATE, os.O_DIRECTORY)
-        try:
-            os.fsync(dirfd)
-        finally:
-            os.close(dirfd)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-
-
 def utility_reading(r):
     try:
         return validate_reading(r)["source"] == 3
@@ -1518,6 +1536,52 @@ def incident_step(c, state, readings, now, mode, recovery_blocked=False):
     if c.get("ups_policy", "any") == "all" and len(reasons) != len(readings):
         return []
     return reasons if state["sent"] is None else []
+
+
+def initialize_decision_clock(state, boot_id):
+    # Keep durable delivery latches; reset timing evidence on reboot/legacy migration.
+    scopes = [state, *state.get("node_scopes", {}).values(), *state.get("cluster_scopes", {}).values()]
+    for scope in scopes:
+        scope.update(recovery=0, recovery_since=None, recovery_last=None)
+        if state.get("clock_boot_id") != boot_id:
+            scope["history"] = {}
+        else:
+            for history in scope.get("history", {}).values():
+                # Require fresh readings after a service restart.
+                history.update(battery_count=0, threshold_count=0, confirmed=False)
+    state["clock_boot_id"] = boot_id
+# END MODULE decision.py
+
+
+def read_state():
+    p = STATE / "incident.json"
+    if not p.exists():
+        return {"history": {}, "sent": None}
+    s = json.loads(p.read_text())
+    if not isinstance(s.get("history"), dict) or "sent" not in s:
+        fail("Invalid incident state; inspect before restarting.")
+    return s
+
+
+def save_state(s, filename="incident.json"):
+    p = STATE / filename
+    fd, tmp = tempfile.mkstemp(dir=STATE, prefix=".incident-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(s, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, p)
+        dirfd = os.open(STATE, os.O_DIRECTORY)
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
 
 
 def simulation_report(policy, scenario, charge=25, runtime=8):
@@ -1721,18 +1785,6 @@ def monitor():
         monitor_loop(c, armed)
 
 
-def initialize_decision_clock(state, boot_id):
-    # Keep durable delivery latches; reset timing evidence on reboot/legacy migration.
-    scopes = [state, *state.get("node_scopes", {}).values(), *state.get("cluster_scopes", {}).values()]
-    for scope in scopes:
-        scope.update(recovery=0, recovery_since=None, recovery_last=None)
-        if state.get("clock_boot_id") != boot_id:
-            scope["history"] = {}
-        else:
-            for history in scope.get("history", {}).values():
-                # Require fresh readings after a service restart.
-                history.update(battery_count=0, threshold_count=0, confirmed=False)
-    state["clock_boot_id"] = boot_id
 
 
 def monitor_loop(c, armed):

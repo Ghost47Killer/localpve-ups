@@ -2,6 +2,11 @@
 
 from pathlib import Path
 from hashlib import sha256
+import runpy
+
+builder = runpy.run_path("tools/build-modules.py")
+core = Path("src/pveups.py")
+core.write_text(builder["bundled"](core.read_text()))
 
 
 def hashes(files):

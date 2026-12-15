@@ -654,6 +654,22 @@ class Release(unittest.TestCase):
         c.live_dispatch.assert_called_once()
         self.assertIn("unconfirmed", c.read_state()["sent"]["results"])
 
+    def test_module_bundle_matches_authoring_sources(self):
+        import runpy
+        builder = runpy.run_path("tools/build-modules.py")
+        source = Path("src/pveups.py").read_text()
+        self.assertEqual(builder["bundled"](source), source)
+        for name in ("decision", "delivery"):
+            module("src/pveups_modules/" + name)
+
+    def test_delivery_classification_is_conservative(self):
+        record = dict(delivery={"a": {}, "b": {}, "c": {}, "d": {}})
+        c.record_delivery_results(record, [("a", "NOT SENT — capability or SSH unavailable"),
+            ("b", "SENT — ACCEPTED — physical poweroff unverified"),
+            ("c", "SENT — ACCEPTED"), ("c", "NOT SENT — inventory changed")])
+        self.assertEqual([record["delivery"][a]["state"] for a in "abcd"],
+                         ["readiness_failed", "accepted", "uncertain", "uncertain"])
+
     def test_dependency_all_requires_every_feed(self):
         cfg = dict(self.d, ups_policy="all")
         state = dict(history={}, sent=None)
