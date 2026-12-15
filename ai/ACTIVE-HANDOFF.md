@@ -215,3 +215,5 @@ UI milestone started on dev/v1.0.3-ui from merged main 9ca06fe9. Responsive dash
 UI tranche 2: operation cards with per-state counts and conservative result labels; grouped dependency nodes with exact feed chips reflecting existing live observations, stage/assignment policy and controller-last labels; ordered stage preview. No new authorization, backend changes or power actions. Existing browser and release checks remain required; physical state is never inferred from delivery.
 
 UI tranche 3: synchronized horizontal history zoom and pan, fixed axes, UTC viewport labels and reset. No extra history reads or interpolation. Authenticated script route follows existing session checks. Browser verification pending.
+
+UI tranche 4: settings section jump buttons, focused keyboard-accessible card navigation, maintenance separation and explicit backup/restore guidance. No management action or existing form authority changed. Installed visual and exact-head regression verification pending.

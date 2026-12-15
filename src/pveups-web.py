@@ -2404,6 +2404,11 @@ main{padding:12px}
 .settings-grid .settingsrow span{min-width:0}
 
 .settings-grid .settings-caption{margin-bottom:8px}
+.settings-jump{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 12px}
+.settings-jump button{font-size:12px}
+.settings-grid>div>section:focus{outline:2px solid var(--accent);outline-offset:2px}
+.settings-grid .settings-note{font-size:12px;color:var(--mut);margin:8px 0}
+.settings-grid .maintenance-block{border-top:1px solid var(--line);padding-top:10px;margin-top:10px}
 
 @media(max-width:760px){.settings-grid{grid-template-columns:minmax(0,1fr)}
 }
@@ -3648,7 +3653,11 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + form(csrf, "testing_history", "", "Manual test history", "secondary", True),
     )
     out += history_panel(s)
-    out += '<div data-page="settings" id="settings"><div class="toolbar"><h1>Settings</h1></div><div class="settings-grid">'
+    out += '<div data-page="settings" id="settings"><div class="toolbar"><h1>Settings</h1></div>'
+    out += '<p class="muted">Local appliance configuration. Changes to monitoring preferences and inventory may disarm protection; review status after saving.</p><div class="settings-jump" aria-label="Settings sections">'
+    for target,label in (("network","Network"),("security","Security"),("monitoring","Monitoring"),("notifications","Notifications"),("backups","Backup &amp; updates")):
+        out += '<button type="button" class="secondary" data-settings-jump="' + target + '">' + label + '</button>'
+    out += '</div><div class="settings-grid">'
     out += '<div data-settings-tile="network">'
     st = s["settings"]
     selected = st["interface"] + "|" + st["bind"]
@@ -3732,10 +3741,10 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out += (
         '<div data-settings-tile="backups" id="backups"><section><h2>Backup &amp; updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.3</strong></div><div class="settingsrow"><span>Update source</span><strong>Verified signed staging / console</strong></div>'
         + browser_update_panel(csrf, s)
-        + '<h3>Private local backups</h3>'
+        + '<div class="maintenance-block"><h3>Private local backups</h3><p class="settings-note">Root-only backups contain private configuration. Export and reviewed policy restore require the trusted VM console. Never restore power authorization from a backup.</p>'
         + form(csrf, "backup", "", "Create backup", "", True)
         + form(csrf, "backups", "", "List backups", "secondary", True)
-        + "</section></div></div></div>"
+        + "</div></section></div></div></div>"
     )
     out += '<dialog id="ui-dialog" aria-labelledby="ui-dialog-title"><div class="panelhead"><h2 id="ui-dialog-title">Settings</h2><button class="dialog-close" id="ui-dialog-close" type="button" aria-label="Close dialog">Close</button></div><div id="ui-dialog-slot"></div></dialog>'
     out += (
@@ -4023,6 +4032,12 @@ async function refresh(force=false){
  finally{refreshPending=null;if(refreshButton)refreshButton.disabled=false;if(live)refreshTimer=setTimeout(refresh,5000);}
 }
 document.addEventListener('click',e=>{
+ const jump=e.target.closest('[data-settings-jump]');
+ if(jump){
+  const tile=Array.from(document.querySelectorAll('[data-settings-tile]')).find(x=>x.dataset.settingsTile===jump.dataset.settingsJump);
+  const section=tile?.querySelector('section');
+  if(section){section.tabIndex=-1;section.focus({preventScroll:true});section.scrollIntoView({block:'start'});}
+ }
  const b=e.target.closest('#ups-refresh,[data-dialog^="details-"]');
  if(b)refresh(true);
 });
