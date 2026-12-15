@@ -116,7 +116,12 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.a._get("shell"), new["shell"])
 
     def test_unrecognized_original_refused(self):
-        self.a._path("rule").write_bytes(b"unknown")
+        path = self.a._path("rule")
+        # Replace the fixture inode as an unprivileged directory owner;
+        # keep the exact read-only sudoers mode for the byte-mismatch test.
+        path.unlink()
+        path.write_bytes(b"unknown")
+        path.chmod(f["MODES"]["rule"])
         with self.assertRaises(f["FileMigrationRefused"]):
             self.migrate()
         self.assertEqual(self.a._get("key"), old["key"])
