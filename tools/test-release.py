@@ -940,8 +940,8 @@ class Release(unittest.TestCase):
         ]
         for name in files:
             (self.tmp / name).write_text("original")
-        for lineage in ("local-patched", "fresh", "earlier-v1", "previous-v1", "same-version"):
-            previous = {"earlier-v1": "1.0.0", "previous-v1": "1.0.1", "same-version": c.VERSION}.get(lineage, m.PREVIOUS)
+        for lineage in ("local-patched", "fresh", "earlier-v1", "previous-v1", "v1.0.2", "same-version"):
+            previous = {"earlier-v1": "1.0.0", "previous-v1": "1.0.1", "v1.0.2": "1.0.2", "same-version": c.VERSION}.get(lineage, m.PREVIOUS)
             (self.tmp / ".managed").write_text(previous)
             (self.tmp / "config.json").write_text(json.dumps(old))
             (self.tmp / "known_hosts").write_text("")
@@ -1404,6 +1404,12 @@ class Release(unittest.TestCase):
             c.monitor()
         self.assertIsNone(json.loads((self.tmp / "telemetry.json").read_text())["readings"][ups["ip"]])
         c.ssh.assert_not_called()
+
+    def test_migration_history_default_and_explicit_preference(self):
+        base = dict(ups=[ups.copy()], nodes=[node.copy()])
+        self.assertEqual(m.migrate(base, True)["history_days"], 14)
+        for days in (0, 7, 14, 90):
+            self.assertEqual(m.migrate(dict(base, history_days=days), True)["history_days"], days)
 
     def test_update_preflight_requires_disarmed_fresh_utility(self):
         config = dict(self.d, generation="fixture", protection=False)

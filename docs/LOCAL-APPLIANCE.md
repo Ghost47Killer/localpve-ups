@@ -9,13 +9,13 @@ clear
 bash ~/pveups-update.sh
 ```
 
-The production channel remains at **0.5.4** until physical acceptance. To explicitly opt into development synchronization on a v1 controller, run `bash ~/pveups-update.sh --development`. Successful selection is saved for subsequent normal runs. Use `--production` to select the approved channel (downgrades are refused). `--check` compares without installing; `--repair` uses the normal verified synchronization path. Development requires the exact current main commit to have a successful push regression; pending or failed CI blocks updates. Same-version code and unit changes are refreshed transactionally; application and launcher bytes are verified after deployment. Configuration and secrets are not synchronized from GitHub. A real migration disables protection and requires explicit re-enablement. A missing/unsafe firewall or configuration requires console recovery. The root-owned revision marker prevents older or divergent revisions once established. The v1.0.0 and v1.0.1 development launchers hardcode their target version and cannot install v1.0.2. Replace the launcher once using the verified bootstrap below. A v1 installation ahead of that channel will refuse to downgrade. Older historical launchers may restrict versions to 0.x; use the direct deployment path below. The updater requires direct IPv4 DNS and GitHub HTTPS. It temporarily permits the invoking UID to use configured DNS servers and two resolved GitHub destinations. A timer reapplies the managed firewall after abnormal termination. Verify cleanup from the console if interrupted. Local DNS proxies that need separate outbound access can require administrator configuration.
+The production channel remains at **0.5.4** until physical acceptance. To explicitly opt into development synchronization on a v1 controller, run `bash ~/pveups-update.sh --development`. Successful selection is saved for subsequent normal runs. Use `--production` to select the approved channel (downgrades are refused). `--check` compares without installing; `--repair` uses the normal verified synchronization path. Development requires the exact current main commit to have a successful push regression; pending or failed CI blocks updates. Same-version code and unit changes are refreshed transactionally; application and launcher bytes are verified after deployment. Configuration and secrets are not synchronized from GitHub. A real migration disables protection and requires explicit re-enablement. A missing/unsafe firewall or configuration requires console recovery. The root-owned revision marker prevents older or divergent revisions once established. The v1.0.0–1.0.2 development launchers hardcode their target version and cannot install v1.0.3. Replace the launcher once using the verified bootstrap below. A v1 installation ahead of that channel will refuse to downgrade. Older historical launchers may restrict versions to 0.x; use the direct deployment path below. The updater requires direct IPv4 DNS and GitHub HTTPS. It temporarily permits the invoking UID to use configured DNS servers and two resolved GitHub destinations. A timer reapplies the managed firewall after abnormal termination. Verify cleanup from the console if interrupted. Local DNS proxies that need separate outbound access can require administrator configuration.
 
-The launcher validates ordered version history, a 40-character commit, successful push workflow and checksums from that commit. It closes download access before migration. Historical migrations in [updates](../updates/) remain available for local versions from 0.3.2 through 0.5.4. Upgrade and verify the old appliance at 0.5.4 before moving to 1.0.2. Future production releases must include a complete payload and a migration that explicitly supports their incoming versions.
+The launcher validates ordered version history, a 40-character commit, successful push workflow and checksums from that commit. It closes download access before migration. Historical migrations in [updates](../updates/) remain available for local versions from 0.3.2 through 0.5.4. Upgrade and verify the old appliance at 0.5.4 before moving to 1.0.3. Future production releases must include a complete payload and a migration that explicitly supports their incoming versions.
 
 ## One-time v1.0.0 / v1.0.1 launcher bootstrap
 
-The launcher below is fetched from the exact current passing main commit and checked against its manifest. It supports v1.0.2 and same-version synchronization. Existing v1.0.0/1.0.1 launchers and the initial v1.0.2 launcher (commit 0c7768a, which rejected target index 22) must be replaced first; do not run their older version-selection logic against the new main payload. Fresh installs from the corrected candidate already select the development channel.
+The launcher below is fetched from the exact current passing main commit and checked against its manifest. It supports v1.0.3 and same-version synchronization. All existing v1.0.0–1.0.2 launchers must be replaced first; do not run their older version-selection logic against the new main payload. Fresh installs from the corrected candidate already select the development channel.
 
 Use a maintenance window, take a private VM snapshot, disable automatic protection, and keep independent console access. From a trusted Windows workstation with authorized SSH access and OpenSSH client installed, paste the following into PowerShell. Verify the VM's SSH host key independently before accepting it. The launcher is fetched from an immutable passing application commit resolved from main. Its SHA-256 is checked against that commit's manifest before transfer and again on the controller. This trusts GitHub and repository maintainers, not an independent signature. The managed firewall is not relaxed for this transfer.
 
@@ -61,7 +61,7 @@ printf '%s  %s\n' DIGEST "$f" | sha256sum --strict -c -
 bash -n "$f"
 bash "$f" --self-test
 sudo -v
-case "$(sudo cat /etc/pveups/.managed)" in 0.5.4-local-lab-web|1.0.0|1.0.1|1.0.2) ;; *) echo 'Unexpected installed version.' >&2; exit 1;; esac
+case "$(sudo cat /etc/pveups/.managed)" in 0.5.4-local-lab-web|1.0.0|1.0.1|1.0.2|1.0.3) ;; *) echo 'Unexpected installed version.' >&2; exit 1;; esac
 if [ -f "$HOME/pveups-update.sh" ] && [ ! -L "$HOME/pveups-update.sh" ]; then
     cp --backup=numbered "$HOME/pveups-update.sh" "$HOME/pveups-update.sh.previous"
 fi
@@ -81,7 +81,7 @@ bash "$HOME/pveups-update.sh" --development
 
 If the current main workflow is pending or failed, the bootstrap refuses to transfer the launcher. After a successful run, repeat the bootstrap. If SSH transfer is unavailable, use a trusted SFTP or console transfer of the exact launcher and verify the same SHA-256 before replacing it. Never disable the firewall to obtain the launcher.
 
-After the first successful update, run the normal updater as the same administrator. Same-version changes, including subsequent launcher revisions, synchronize automatically from passing main. A future version beyond v1.0.2 is not supported by this launcher until an appropriate migration-aware launcher is published. The approved production channel stays unchanged.
+After the first successful update, run the normal updater as the same administrator. Same-version changes, including subsequent launcher revisions, synchronize automatically from passing main. A future version beyond v1.0.3 is not supported by this launcher until an appropriate migration-aware launcher is published. The approved production channel stays unchanged.
 
 ## Direct deployment from v0.5.4 or earlier v1 releases
 
@@ -102,7 +102,7 @@ clear
     sha256sum --strict -c SHA256SUMS
     bash pveups-install.sh --self-test
     previous=$(sudo cat /etc/pveups/.managed)
-    sudo -- /usr/bin/python3 -I updates/pveups-upgrade.py "$previous" 1.0.2
+    sudo -- /usr/bin/python3 -I updates/pveups-upgrade.py "$previous" 1.0.3
     if [[ -f ~/pveups-update.sh && ! -L ~/pveups-update.sh ]]; then
         cp --backup=numbered ~/pveups-update.sh ~/pveups-update.sh.previous
     fi
@@ -130,3 +130,5 @@ From the matching independently reviewed checkout on the controller console, dis
 - `sudo python3 -I tools/restore-configuration.py apply BACKUP_FILENAME --digest REVIEW_DIGEST --confirm-disarmed` revalidates the same revision and backup bytes, preserves current credentials and receiver trust, writes a private pre-restore configuration copy and atomically replaces only config.json with a new disarmed revision/generation. It never restores keys, TLS, user passwords, firewall settings, incident state, historical telemetry or an armed state. Restart monitoring through normal management, verify utility readings and every receiver, review dependencies and explicitly rearm.
 
 This is policy rollback for the same inventory, not bare-metal or full VM disaster recovery. Keep independent encrypted VM backups and reconcile receiver identities and outstanding jobs before restoring a VM snapshot. Never restore old incident state over newer evidence. No live use until the candidate has passed installed acceptance.
+
+The v1.0.3 migration preserves explicit history preferences and defaults missing legacy history to 14 days. Before updating, change any coordinated guest deadline below 100 seconds from the existing management UI and verify disarmed utility operation. The candidate refuses incompatible configuration before modifying services. The approved channel is unchanged; draft PR builds are not an authorization for production deployment.

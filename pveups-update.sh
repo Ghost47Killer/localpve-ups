@@ -43,7 +43,7 @@ PY
 }
 # Keep this guard shared between the self-test and the actual update path.
 supports_target(){
-    (( $1 >= 0 && $1 <= 22 ))
+    (( $1 >= 0 && $1 <= 23 ))
 }
 first_migration(){
     local current=$1 target=$2
@@ -73,7 +73,11 @@ if [[ "${1:-}" == --self-test ]]; then
     [[ $(first_migration 21 22) == 22 ]]
     [[ $(first_migration 22 22) == 22 ]]
     supports_target 22 || die '1.0.2 migration unexpectedly blocked'
-    if supports_target 23; then die 'Unsupported future migration accepted'; fi
+    supports_target 23 || die '1.0.3 migration unexpectedly blocked'
+    if supports_target 24; then die 'Unsupported future migration accepted'; fi
+    [[ $(first_migration 19 23) == 20 ]]
+    [[ $(first_migration 22 23) == 23 ]]
+    [[ $(first_migration 23 23) == 23 ]]
     validate_channel <(printf '{"version":"1.0.2","commit":"%040d","run_id":1,"migrations":["0.5.4","1.0.0","1.0.1","1.0.2"]}' 0) >/dev/null
     [[ $(first_migration 18 19) == 19 ]]
     [[ $(first_migration 19 19) == 20 ]]
@@ -209,7 +213,7 @@ if not runs: sys.exit('No regression run for current main; no changes applied.')
 r=max(runs,key=lambda x:x['id'])
 if r.get('status')!='completed' or r.get('conclusion')!='success': sys.exit('Current main regression is not successful; no changes applied.')
 # The complete migration supports previous v1 releases and same-version repair.
-print(json.dumps(dict(version='1.0.2',commit=head,run_id=r['id'],migrations=sys.argv[3:]+['1.0.0','1.0.1','1.0.2'])))
+print(json.dumps(dict(version='1.0.3',commit=head,run_id=r['id'],migrations=sys.argv[3:]+['1.0.0','1.0.1','1.0.2','1.0.3'])))
 PYDEV
 else
     "${CURL[@]}" "https://raw.githubusercontent.com/$REPO/main/release-channel.json" -o "$WORK/channel.json"

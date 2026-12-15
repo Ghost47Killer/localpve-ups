@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.3 — development candidate, not released
+
+- Shared manual/automatic incident reconciliation, independent shutdown scopes, durable evidence retention, bounded receiver deadlines, late cluster verification, signed update recovery and console receiver lifecycle tools.
+- Twenty UPS devices, 32 nodes, 14-day default telemetry history, six-million-row budget, bounded storage headroom and graph/export improvements.
+- Same-inventory offline policy export and restore, receiver-specific diagnostics and legacy evidence scan invalidation.
+- Migration from 0.5.4 and all supported v1 predecessors; existing explicit history preferences remain unchanged. Coordinated settings below 100 seconds must be corrected before migration. All migrations disarm protection.
+- Production channel remains 0.5.4. No release promotion or physical acceptance is implied.
+
 ## 1.0.2 — development candidate, physical acceptance pending
 
 - Single-controller UI refinement: dashboard-only legend removal, clickable UPS/node summary tiles, free-text cluster IDs/names, explicit UPS attachments and atomic table-wide assignments. New inline groups default to independent mode until coordinated prerequisites are explicitly reviewed. Multi-controller synchronization deferred.

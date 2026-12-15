@@ -2644,7 +2644,7 @@ def wrap(body, title="UPS Control", csrf=None):
         + esc(title)
         + '</title><link rel="icon" type="image/svg+xml" href="/favicon.svg"><style>'
         + CSS
-        + '</style><script src="/appearance.js"></script></head><body><header><strong>◈ UPS Control <small>v1.0.2</small></strong>'
+        + '</style><script src="/appearance.js"></script></head><body><header><strong>◈ UPS Control <small>v1.0.3</small></strong>'
         + nav
         + right
         + "</header><main>"
@@ -3609,7 +3609,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     )
     out += notification_panel(csrf, s)
     out += (
-        '<div data-settings-tile="backups" id="backups"><section><h2>Backup &amp; updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.2</strong></div><div class="settingsrow"><span>Update source</span><strong>Verified signed staging / console</strong></div>'
+        '<div data-settings-tile="backups" id="backups"><section><h2>Backup &amp; updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.3</strong></div><div class="settingsrow"><span>Update source</span><strong>Verified signed staging / console</strong></div>'
         + browser_update_panel(csrf, s)
         + '<h3>Private local backups</h3>'
         + form(csrf, "backup", "", "Create backup", "", True)

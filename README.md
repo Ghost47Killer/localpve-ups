@@ -1,4 +1,4 @@
-# UPS Control v1.0.2 (development candidate)
+# UPS Control v1.0.3 (development candidate)
 
 PVEUPS monitors network UPS devices from a dedicated Debian 13 controller and requests graceful shutdown of standalone or clustered Proxmox hosts over restricted, pinned SSH. The website is called UPS Control.
 
@@ -15,7 +15,7 @@ PVEUPS monitors network UPS devices from a dedicated Debian 13 controller and re
 ## Operator controls
 
 - Free-text cluster IDs/names, existing groups preserved, independent or coordinated shutdown; standalone nodes supported. Assign groups and attached UPS devices directly in the node table and save together. One active controller; multi-controller synchronization is deferred.
-- Named UPS attachments per node, global/custom thresholds and monitor-only mode. Any assigned UPS can trigger the policy.
+- Up to 20 UPS devices and 32 Proxmox nodes, named attachments, ANY/ALL feed policies, global/custom thresholds and monitor-only mode. New configurations default to 14 days of telemetry history; existing explicit settings are preserved.
 - Manual individual or group shutdown from Protection or Testing; two confirmations, no password re-entry.
 - Friendly IPv4/CIDR allowlist editing without password re-entry; two confirmations to remove access; current browser must remain allowed.
 - Automatic protection starts off. Enable with explicit confirmation and readiness checks, no password. Explicit disable requires the current password. Shutdown-related saves reset protection; monitoring reloads the new configuration.
@@ -32,7 +32,7 @@ PVEUPS monitors network UPS devices from a dedicated Debian 13 controller and re
 - [Physical acceptance checklist](docs/VALIDATION.md) · [Changelog](CHANGELOG.md)
 - [Current developer/Codex handoff](ai/ACTIVE-HANDOFF.md) · [GitHub Actions](https://github.com/Ghost47Killer/localpve-ups/actions) · [Operator controls PR #2](https://github.com/Ghost47Killer/localpve-ups/pull/2)
 
-The fresh-install and launcher-bootstrap guides select the exact current passing main revision. Existing v1.0.0/1.0.1 launchers hardcode an older target version: replace them once using the verified launcher bootstrap before updating to v1.0.2. Development updates require a successful exact-main push regression. Never bypass this gate; keep real addresses, credentials, keys, enrollment scripts and backups private.
+The fresh-install and launcher-bootstrap guides select the exact current passing main revision. Existing v1.0.0–1.0.2 launchers hardcode older targets: replace them once using the verified launcher bootstrap before updating to v1.0.3. This draft branch is not the approved deployment channel. Development updates require a successful exact-main push regression. Never bypass this gate; keep real addresses, credentials, keys, enrollment scripts and backups private.
 
 ## Repository layout
 

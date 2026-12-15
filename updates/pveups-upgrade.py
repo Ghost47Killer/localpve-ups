@@ -54,6 +54,8 @@ def migrate(data, enabled):
         revision=secrets.token_hex(16),
         generation=secrets.token_hex(16),
     )
+    # Existing explicit settings, including disabled history, are preserved.
+    d.setdefault("history_days", 14)
     for u in d["ups"]:
         u.setdefault("port", 161)
         if u["version"] == "3":
@@ -428,7 +430,7 @@ def upgrade(previous, target, *, signed_release=None):
         if os.path.lexists(c.CFG / ".signed-release.json"):
             raise MaintenanceBlocked("Signed installation must use the verified signed update path.")
     if (
-        previous not in (PREVIOUS, "1.0.0", "1.0.1", "1.0.2")
+        previous not in (PREVIOUS, "1.0.0", "1.0.1", "1.0.2", "1.0.3")
         or target != c.VERSION
         or c.RUN.exists()
         or (c.CFG / ".removal").exists()
@@ -456,6 +458,12 @@ def upgrade(previous, target, *, signed_release=None):
     original = json.loads(config.read_text())
     maintenance_preflight(c, w, original, running)
     d = migrate(original, enabled or running)
+    for name in d.get("clusters", {}):
+        spec = c.cluster_settings(d, name)
+        if spec["mode"] == "coordinated" and spec.get("deadline", 180) < c.COORDINATED_MIN_DEADLINE:
+            raise MaintenanceBlocked("Existing coordinated deadline below candidate minimum. "
+                                     "Review and save at least %d seconds before upgrading." %
+                                     c.COORDINATED_MIN_DEADLINE)
     w.validate_draft(d)
     settings = w.settings()
     pins = ""
