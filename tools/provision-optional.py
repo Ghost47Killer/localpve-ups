@@ -1,0 +1,274 @@
+"""Explicit, trusted-console provisioning of optional UPS Control services.
+
+Run from a reviewed checkout matching the installed core, using sudo from
+a normal administrator. No Internet access, automatic key generation or
+arbitrary web-supplied code. The default appliance installer stays unchanged.
+"""
+import argparse
+import contextlib
+import fcntl
+import importlib.util
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import stat
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+LIB = Path("/usr/local/libexec")
+UNITS = Path("/etc/systemd/system")
+CFG = Path("/etc/pveups")
+NCFG = Path("/etc/pveups-notify")
+MSTATE = Path("/var/lib/pveups-maintenance")
+NOTIFY = "pveups-notify"
+MARK = NCFG / ".managed"
+MAX_CONFIG = 65536
+
+
+def load(path, name):
+    spec = importlib.util.spec_from_file_location(name, path)
+    obj = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(obj)
+    return obj
+
+
+def read_regular(path, *, root=False, limit=4*1024*1024):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        st = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+                or root and (st.st_uid != 0 or st.st_mode & 0o022)):
+            raise RuntimeError("Unsafe provisioning file.")
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise RuntimeError("Provisioning file too large.")
+    return data
+
+
+def private_directory(path, mode=0o700, gid=0):
+    if not path.exists():
+        path.mkdir(mode=mode)
+        os.chown(path, 0, gid)
+        path.chmod(mode)
+    st = path.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_gid != gid or stat.S_IMODE(st.st_mode) != mode:
+        raise RuntimeError("Unexpected optional service directory ownership or mode.")
+
+
+@contextlib.contextmanager
+def locks():
+    with contextlib.ExitStack() as stack:
+        fd = os.open(LIB, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for name in ("/run/pveups-install.lock", "/run/lock/pveups-web-broker.lock", "/run/pveups-web-broker.lock"):
+            fd = os.open(name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            stack.callback(os.close, fd)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid or st.st_mode & 0o022:
+                raise RuntimeError("Unsafe maintenance lock.")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def run(*args, check=True):
+    return subprocess.run(args, check=check, capture_output=True, text=True, timeout=45)
+
+
+def installed_core():
+    path = LIB / "pveups.py"
+    if read_regular(path, root=True) != read_regular(ROOT / "src/pveups.py"):
+        raise RuntimeError("Reviewed checkout must exactly match the installed controller core.")
+    core = load(path, "installed_core")
+    core.root()
+    core.vm_only()
+    core.administrator()
+    if not run("systemctl", "is-active", "--quiet", "pveups-firewall.service", check=False).returncode == 0:
+        raise RuntimeError("Managed firewall must be active.")
+    if (CFG / ".removal").exists():
+        raise RuntimeError("Endpoint removal is incomplete.")
+    return core
+
+
+def current_config():
+    data = json.loads(read_regular(CFG / "config.json", root=True, limit=MAX_CONFIG))
+    if data.get("protection") or data.get("authorization"):
+        raise RuntimeError("Disable automatic shutdown protection before optional service maintenance.")
+    return data
+
+
+def protected_addresses(config, settings):
+    return {n["ip"] for n in config["ups"] + config["nodes"]} | {settings["bind"]}
+
+
+def egress_entries(agent, destinations, protected):
+    agent.firewall_rules(destinations, protected)
+    return [dict(address=a, port=p) for a, p in sorted({
+        (d["address"], d["port"]) for d in destinations.values() if d["enabled"]
+    })]
+
+
+def checked_target(path):
+    if path.is_symlink():
+        raise RuntimeError("Refusing a symlink in optional service installation.")
+    if path.exists():
+        read_regular(path, root=True)
+
+
+def write_source(core, path, source, mode=0o644):
+    checked_target(path)
+    core.put(path, read_regular(source).decode(), mode, 0)
+
+
+def notify_stop():
+    # Stop the ingress first so it cannot reactivate the sender during changes.
+    run("systemctl", "disable", "--now", "pveups-notify.socket", check=False)
+    run("systemctl", "stop", "pveups-notify.service", check=False)
+    for name in ("pveups-notify.socket", "pveups-notify.service"):
+        state = run("systemctl", "show", "-p", "ActiveState", "--value", name, check=False).stdout.strip()
+        if state not in ("inactive", "failed", ""):
+            raise RuntimeError("Notification service did not stop.")
+
+
+def notification_install(core, source):
+    config = current_config()
+    settings = json.loads(read_regular(Path("/etc/pveups-web/settings.json"), root=True))
+    agent = load(ROOT / "src/pveups-notify.py", "candidate_notify")
+    raw = read_regular(source, limit=MAX_CONFIG)
+    raw_config = json.loads(raw)
+    destinations = agent.validate_destinations(raw_config)
+    entries = egress_entries(agent, destinations, protected_addresses(config, settings))
+    # Validate before modifying users, files or network policy.
+    core.notification_pairs(entries)
+    managed = MARK.exists()
+    if managed and read_regular(MARK, root=True) != b"pveups-notify-v1\n":
+        raise RuntimeError("Unrecognized notification installation marker.")
+    files = [LIB / "pveups-notify.py",
+             UNITS / "pveups-notify.socket", UNITS / "pveups-notify.service"]
+    modules = LIB / "pveups_modules"
+    names = ("notifications.py", "notification_transport.py", "notification_worker.py")
+    files.extend(modules / name for name in names)
+    if not managed and (NCFG.exists() or NCFG.is_symlink() or any(p.exists() or p.is_symlink() for p in files)):
+        raise RuntimeError("Unmanaged notification files already exist; inspect before provisioning.")
+    try:
+        user = pwd.getpwnam(NOTIFY)
+        if not managed:
+            raise RuntimeError("Unmanaged notification account already exists.")
+    except KeyError:
+        if managed:
+            raise RuntimeError("Managed notification account is missing.")
+        run("useradd", "--system", "--user-group", "--no-create-home",
+            "--home-dir", "/var/lib/pveups-notify", "--shell", "/usr/sbin/nologin", NOTIFY)
+        user = pwd.getpwnam(NOTIFY)
+    if user.pw_uid == 0 or user.pw_shell != "/usr/sbin/nologin":
+        raise RuntimeError("Unsafe notification service account.")
+    private_directory(NCFG, 0o750, user.pw_gid)
+    if not managed:
+        core.put(MARK, "pveups-notify-v1\n", 0o600)
+    notify_stop()
+    # First revoke old egress. Errors leave notification delivery disabled.
+    core.put(NCFG / "egress.json", "[]\n", 0o600)
+    core.firewall_apply_config(config)
+    try:
+        private_directory(modules, 0o755)
+        write_source(core, LIB / "pveups-notify.py", ROOT / "src/pveups-notify.py")
+        for name in names:
+            write_source(core, modules / name, ROOT / "src/pveups_modules" / name)
+        units = load(ROOT / "src/pveups_modules/notification_service.py", "notify_units")
+        for name, value in (("pveups-notify.socket", units.SOCKET_UNIT), ("pveups-notify.service", units.SERVICE_UNIT)):
+            checked_target(UNITS / name)
+            core.put(UNITS / name, value)
+        core.put(NCFG / "config.json", json.dumps(raw_config, indent=2) + "\n", 0o640, user.pw_gid)
+        core.put(NCFG / "egress.json", json.dumps(entries) + "\n", 0o600)
+        core.firewall_apply_config(config)
+        run("systemctl", "daemon-reload")
+        run("systemctl", "enable", "--now", "pveups-notify.socket")
+    except BaseException:
+        try:
+            notify_stop()
+        finally:
+            core.put(NCFG / "egress.json", "[]\n", 0o600)
+            core.firewall_apply_config(config)
+        raise
+    print("Notification ingress enabled. Delivery requires a valid configured TLS endpoint.")
+
+
+def notification_disable(core):
+    config = current_config()
+    if read_regular(MARK, root=True) != b"pveups-notify-v1\n":
+        raise RuntimeError("No managed notification service.")
+    notify_stop()
+    core.put(NCFG / "egress.json", "[]\n", 0o600)
+    core.firewall_apply_config(config)
+    print("Notifications disabled; private configuration and queue retained.")
+
+
+def trust_state(channel, version, commit, sequence):
+    if channel not in ("development", "production"):
+        raise RuntimeError("Invalid release channel.")
+    if not re.fullmatch(r"[1-9][0-9]{0,3}\.[0-9]{1,4}\.[0-9]{1,4}", version):
+        raise RuntimeError("Browser maintenance requires a supported v1 installation.")
+    if not re.fullmatch(r"[0-9a-f]{40}", commit) or type(sequence) is not int or not 0 <= sequence < 2**63:
+        raise RuntimeError("Invalid installed revision or owner-approved baseline sequence.")
+    return dict(schema=1, channel=channel, version=version, commit=commit, sequence=sequence)
+
+
+def browser_install(core, key_path, channel, sequence):
+    current_config()
+    version = read_regular(CFG / ".managed", root=True).decode().strip()
+    commit = read_regular(CFG / ".revision", root=True).decode().strip()
+    state = trust_state(channel, version, commit, sequence)
+    key = read_regular(key_path, limit=8192)
+    # Parse only a public Ed25519 key; do not accept or generate a private key.
+    check = subprocess.run(["/usr/bin/openssl", "pkey", "-pubin", "-outform", "DER"],
+                           input=key, capture_output=True, timeout=10)
+    prefix = bytes.fromhex("302a300506032b6570032100")
+    if check.returncode or len(check.stdout) != len(prefix)+32 or not check.stdout.startswith(prefix):
+        raise RuntimeError("Expected an independently controlled Ed25519 public key.")
+    key_target = CFG / "update-signing-public.pem"
+    state_target = CFG / ".signed-release.json"
+    paths = (key_target, state_target, LIB / "pveups-verify-release.py",
+             LIB / "pveups-browser-update.py", UNITS / "pveups-browser-update.service")
+    if MSTATE.exists() or MSTATE.is_symlink() or any(p.exists() or p.is_symlink() for p in paths):
+        raise RuntimeError("Existing maintenance trust state; automatic replacement/reset is forbidden.")
+    private_directory(MSTATE)
+    core.put(key_target, key.decode("ascii"), 0o600)
+    core.put(state_target, json.dumps(state, sort_keys=True) + "\n", 0o600)
+    write_source(core, LIB / "pveups-verify-release.py", ROOT / "updates/verify-release.py")
+    write_source(core, LIB / "pveups-browser-update.py", ROOT / "updates/browser-update.py")
+    unit = load(ROOT / "updates/browser-update-unit.py", "browser_unit")
+    core.put(UNITS / "pveups-browser-update.service", unit.SERVICE_UNIT)
+    run("systemctl", "daemon-reload")
+    print("Maintenance trust anchor provisioned. Stage an owner-signed release before using Update.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest="action", required=True)
+    notify = actions.add_parser("notifications")
+    notify.add_argument("config", type=Path)
+    actions.add_parser("disable-notifications")
+    browser = actions.add_parser("browser-update")
+    browser.add_argument("public_key", type=Path)
+    browser.add_argument("--channel", choices=("development", "production"), required=True)
+    browser.add_argument("--sequence", type=int, required=True)
+    args = parser.parse_args()
+    if os.getuid() != 0:
+        parser.exit(1, "Run using sudo from a normal administrator.\n")
+    try:
+        with locks():
+            core = installed_core()
+            if args.action == "notifications":
+                notification_install(core, args.config)
+            elif args.action == "disable-notifications":
+                notification_disable(core)
+            else:
+                browser_install(core, args.public_key, args.channel, args.sequence)
+    except Exception:
+        parser.exit(1, "Optional service provisioning refused or failed. Inspect trusted console and managed files; no credentials are printed.\n")
+
+
+if __name__ == "__main__":
+    main()

@@ -18,6 +18,7 @@ jobs:
           python3 tools/test-notifications.py
           python3 tools/test-notification-worker.py
           python3 tools/test-notification-agent.py
+          python3 tools/test-optional-provision.py
       - name: Verify owner-signed release primitives
         run: |
           python3 tools/test-signed-release.py

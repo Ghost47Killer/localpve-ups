@@ -186,7 +186,7 @@ def maintenance_locks():
         fd = os.open(LIB, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         stack.callback(os.close, fd)
         handles = [fd]
-        for path in ("/run/lock/pveups-web-broker.lock", "/run/pveups-web-broker.lock"):
+        for path in ("/run/pveups-install.lock", "/run/lock/pveups-web-broker.lock", "/run/pveups-web-broker.lock"):
             fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
             stack.callback(os.close, fd)
             st = os.fstat(fd)
