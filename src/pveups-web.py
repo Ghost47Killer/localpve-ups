@@ -1499,7 +1499,7 @@ def perform(action, f):
         fail("Change the initial password before using management functions.")
     c = core()
     d = draft()
-    if c.receiver_maintenance_active() is True and action not in ("status", "telemetry", "history", "history_events"):
+    if c.receiver_maintenance_active() is True and action not in ("status", "telemetry", "history", "history_events", "incident_detail"):
         fail("Receiver maintenance active; configuration and power actions blocked.")
     if action == "status":
         out = sanitized(d)
@@ -1522,6 +1522,16 @@ def perform(action, f):
         except (sp.SubprocessError, OSError, ValueError):
             out["telemetry"] = {}
         return out
+    if action == "incident_detail":
+        if set(f) != {"id"} or not isinstance(f["id"], str) or not re.fullmatch(r"[0-9a-f]{32}", f["id"]):
+            fail("Invalid incident identifier.")
+        result = monitor_command("web-incident-detail", f["id"], timeout=5)
+        if len(result.encode("utf-8")) > 65536:
+            fail("Incident detail exceeds display limit.")
+        data = json.loads(result)
+        if not isinstance(data, dict) or data.get("incident_id") != f["id"]:
+            fail("Invalid incident detail.")
+        return data
     if action in ("history","history_events"):
         if set(f) != {"ip", "hours"} or not d.get("history_days", 0):
             fail("History is disabled or request is invalid.")
@@ -1865,7 +1875,7 @@ def broker():
                     manual = marker.startswith(("cluster:", "cluster-native:")) or marker == addr(req["fields"]["ip"])
                     fcntl.flock(lock, fcntl.LOCK_EX)
                 if c.receiver_maintenance_active() is True:
-                    if req["action"] not in ("status", "telemetry", "history", "history_events"):
+                    if req["action"] not in ("status", "telemetry", "history", "history_events", "incident_detail"):
                         fail("Receiver maintenance active; configuration and power actions blocked.")
                 else:
                     c.finish_removal()
@@ -3186,6 +3196,29 @@ def history_events_page(data,hours):
     return wrap(out+'</tbody></table></div></section>',"Recorded power timeline")
 
 
+def incident_detail_links(s):
+    try:
+        recent = json.loads(s.get("incident", ""))["history"][-20:]
+    except (ValueError, TypeError, KeyError):
+        return ""
+    links = []
+    for record in reversed(recent):
+        identity = record.get("incident_id") if isinstance(record, dict) else None
+        if isinstance(identity, str) and re.fullmatch(r"[0-9a-f]{32}", identity):
+            links.append('<li><a href="/pveups-incident-view?id='+identity+'">Decision '+identity[:12]+'</a></li>')
+    return '<p class="muted">Recent recorded decisions · read-only evidence</p><ul>'+''.join(links)+'</ul>' if links else ""
+
+
+def incident_detail_page(data):
+    detail = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False)
+    notice = ('No decision-time observation was captured for this incident.' if data.get("observation") is None else
+              'Decision-time observations and admitted delivery states. Planned targets may differ from admitted targets. '
+              'Offsets are relative to decision time, not a live countdown. Missing readings are unknown.')
+    return wrap('<div class="toolbar"><h1>Recorded shutdown decision</h1><a href="/#events">Back to events</a></div><section>'
+                +'<p class="muted">Read-only evidence, not a re-execution or complete reconstruction of the outage. '+esc(notice)
+                +'</p><pre>'+esc(detail)+'</pre></section>', "Recorded shutdown decision")
+
+
 def history_panel(s):
     out = '<div data-page="history" id="history"><div class="toolbar"><h1>UPS history</h1></div><section>'
     if not s.get("policy", {}).get("history_days"):
@@ -3519,7 +3552,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + form(csrf, "logs", "", "Refresh logs", "secondary", True)
         + '</div><div class="event-controls"><label>Category<select id="event-category"><option value="monitor">UPS monitoring</option><option value="shutdown">Shutdown &amp; protection</option><option value="web">Website &amp; management</option><option value="firewall">Firewall</option><option value="all">All application logs</option></select></label><label>Level<select id="event-level"><option value="all">All levels</option><option value="warning">Warnings</option><option value="error">Errors / critical</option><option value="info">Information</option></select></label><label>Search<input id="event-search" placeholder="Filter log lines" autocomplete="off"></label></div><p id="event-log-status" class="event-log-status" role="status">Load recent monitoring logs.</p><pre id="event-log" class="event-log" tabindex="0">No logs loaded.</pre></section><section><h2>Shutdown delivery and incident history</h2> <pre>'
         + esc("No incident recorded" if s.get("incident") in (None, "null", "") else s.get("incident"))
-        + "</pre></section></div>"
+        + "</pre>" + incident_detail_links(s) + "</section></div>"
     )
     out = out.replace(
         "<h2>Shutdown delivery and incident history</h2>",
@@ -4381,6 +4414,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send(history_csv(data), attachment="ups-history.csv", plain=True)
             except (ValueError, OSError, KeyError, TypeError):
                 return self.send("History unavailable or request invalid", 503)
+        if path == "/pveups-incident-view":
+            try:
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=1, strict_parsing=True)
+                if set(query) != {"id"} or len(query["id"]) != 1 or not re.fullmatch(r"[0-9a-f]{32}", query["id"][0]):
+                    return self.send("Invalid incident request", 400)
+                return self.send(incident_detail_page(ui_rpc("incident_detail", {"id": query["id"][0]})))
+            except (ValueError, OSError, KeyError, TypeError):
+                return self.send("Incident detail unavailable", 503)
         if path == "/manual-result":
             query=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query,max_num_fields=1)
             keys=query.get("id",[])

@@ -44,3 +44,7 @@ Use an isolated appliance and fake telemetry/transport with no production networ
 ## Release gates
 
 No release until independent P0 acceptance, full exact-head CI, real installed acceptance R-03/R-04/R-05, representative scale/soak, and owner approval. No HA, Ceph, quorum override, ntfy or production signing key generation. Existing production remains unchanged.
+
+## Recorded decision evidence
+
+New automatic incidents retain a bounded, allowlisted decision-time observation of normalized UPS readings, planned dependencies/thresholds and relative retained deadlines. Recent incident detail is accessible through authenticated read-only Events links and reports actual admitted delivery state separately. Missing legacy observations remain unavailable. This is observational evidence, not exact replay of all polling decisions, and it is never an authorization input. Capture failure is nonfatal; independent evidence/privacy and storage-impact review remain required.

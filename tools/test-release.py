@@ -309,6 +309,12 @@ class Release(unittest.TestCase):
         report = json.loads((self.tmp / c.automatic_journal_name(incident["incident_id"])).read_text())
         self.assertEqual(report["nodes"][n["ip"]]["state"], "accepted")
         self.assertEqual(report["status"], "finished")
+        detail = c.recent_incident_detail(c.read_state(), incident["incident_id"])
+        self.assertEqual(detail["observation"]["readings"][ups["ip"]]["battery_status"], 3)
+        self.assertEqual(detail["delivery"][n["ip"]]["state"], "accepted")
+        self.assertNotIn("enrollment_id", json.dumps(detail))
+        self.assertNotIn("authorization", json.dumps(detail))
+        self.assertIn("Read-only evidence", w.incident_detail_page(detail))
         self.assertEqual(c.operation_summary(dict(report, status="running"), False)["status"], "interrupted_or_unknown")
         with self.assertRaises(RuntimeError):
             c.automatic_journal_name("../unsafe")
@@ -1086,6 +1092,17 @@ class Release(unittest.TestCase):
         c.emit_notifications([event], factory)
         self.assertEqual(c.notification_power_states([(ups["ip"], None)], c.validate_reading),
                          {ups["ip"]: "unknown"})
+
+    def test_incident_detail_read_only(self):
+        identity = "a" * 32
+        reply = dict(incident_id=identity, at=1, reasons=[], observation=None, delivery={})
+        w.monitor_command.return_value = json.dumps(reply)
+        self.assertEqual(w.perform("incident_detail", dict(id=identity)), reply)
+        w.monitor_command.assert_called_once_with("web-incident-detail", identity, timeout=5)
+        with self.assertRaises(ValueError):
+            w.perform("incident_detail", dict(id="../bad"))
+        self.assertIn("No decision-time observation", w.incident_detail_page(reply))
+        self.assertIn(identity, w.incident_detail_links({"incident": json.dumps({"history": [reply]})}))
 
     def test_history_broker_read_only_and_sanitized(self):
         self.d["history_days"] = 30

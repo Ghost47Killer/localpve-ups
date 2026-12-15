@@ -168,6 +168,60 @@ def run_manual_operation(config, nodes, kind, execute):
         return operation_dispatch(run, nodes)
 
 
+def incident_observation(c, readings, targets, clock, sample_started, retained, retained_stages):
+    """Bounded, credential-free decision-time observation; never authority."""
+    def finite(v):
+        return type(v) in (int, float) and math.isfinite(v)
+
+    def relative(v):
+        return round(v - clock, 3) if finite(v) and finite(clock) else None
+
+    feeds = {}
+    for address, reading in readings:
+        try:
+            r = validate_reading(reading)
+            feeds[address] = {key: r[key] for key in ("source", "battery_status", "seconds", "charge", "runtime")}
+        except (RuntimeError, TypeError, KeyError):
+            feeds[address] = None
+    policies = {}
+    for node in targets:
+        address = node["ip"]
+        policy, selected = node_policy(c, node)
+        policies[address] = dict(
+            mode=node.get("policy_mode", "global"), dependency=policy["ups_policy"],
+            feeds=sorted(selected or feeds.keys()), cluster=node.get("cluster", ""),
+            stage=node.get("stage", 1), controller_host=bool(node.get("local")),
+            charge=policy["charge"], runtime=policy["runtime"], confirm=policy["confirm"],
+            loss_timeout=policy["loss_timeout"], max_battery_seconds=policy.get("max_battery_seconds", 0),
+            retained_battery_seconds=relative(retained.get(address)),
+            retained_stage_seconds=relative(retained_stages.get(address)))
+        if node.get("cluster"):
+            settings = cluster_settings(c, node["cluster"])
+            policies[address]["cluster_settings"] = {key: settings[key] for key in
+                ("mode", "deadline", "reserve", "fallback", "stage") if key in settings}
+    evidence = dict(schema=1, sample_offset_seconds=relative(sample_started),
+                    readings=feeds, planned=policies,
+                    ups_thresholds={u["ip"]: {k: u[k] for k in UPS_THRESHOLD_FIELDS if k in u}
+                                    for u in c["ups"]})
+    if len(json.dumps(evidence, allow_nan=False)) > 24576:
+        raise ValueError("Decision observation too large")
+    return evidence
+
+
+def recent_incident_detail(state, identity):
+    """Read a recent automatic decision only; never dispatch or load arbitrary paths."""
+    if not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{32}", identity):
+        fail("Invalid incident identifier.")
+    for record in reversed(state.get("incidents", [])[-20:]):
+        if isinstance(record, dict) and record.get("incident_id") == identity:
+            return dict(incident_id=identity, at=record.get("at"),
+                        reasons=record.get("reasons", []),
+                        observation=record.get("observation"),
+                        delivery={a: {k: item.get(k) for k in ("state", "attempt")}
+                                  for a, item in record.get("delivery", {}).items()})
+    fail("Incident is no longer in the recent history.")
+
+
 def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, sample_started=None):
     clock = now if clock is None else clock
     coordinator_import_missing(c)
@@ -194,6 +248,11 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
         return
     record = dict(at=now, reasons=reasons, results="Dispatch started — delivery unconfirmed",
                   decision_at=clock, clock_boot_id=state.get("clock_boot_id"), attempts=attempts)
+    try:
+        record["observation"] = incident_observation(c, readings, targets, clock, sample_started, retained, retained_stages)
+    except Exception:
+        # Diagnostic capture must not block otherwise authorized protection.
+        LOG.warning("Decision observation unavailable; continuing with durable intent")
     def mark(admitted):
         for n in admitted:
             scopes[n["ip"]]["sent"] = dict(incident_id=record["incident_id"], at=now)
