@@ -2156,7 +2156,7 @@ class MaintenanceLease:
 # END MODULE controller_maintenance.py
 
 
-# BEGIN MODULE incident_coordinator.py
+# BEGIN MODULE incident_storage.py
 """Shared durable per-target dispatch reservation and outage recovery.
 
 Every writer must own the existing controller and target leases. There is
@@ -2346,8 +2346,10 @@ def coordinator_finish(nodes, operation_id, results):
         r.update(state=state, completed_at=time.time(), completed_mono=time.monotonic(),
                  recovery=0, recovery_since=None, recovery_last=None)
         persist_json(STATE,r,coordinator_path(n["ip"]).name)
+# END MODULE incident_storage.py
 
 
+# BEGIN MODULE incident_recovery.py
 def coordinator_recover(config, readings, clock, epoch, sample_started=None, blocked=()):
     """Only post-operation, continuously valid utility samples can release a latch.
 
@@ -2396,8 +2398,10 @@ def coordinator_recover(config, readings, clock, epoch, sample_started=None, blo
             persist_json(STATE,r,coordinator_path(n["ip"]).name)
         finally:
             release_targets(locks)
+# END MODULE incident_recovery.py
 
 
+# BEGIN MODULE incident_admission.py
 def coordinator_available(config, targets):
     # An affected coordinated group remains indivisible. Do not send its
     # other members merely because only one member has a manual receipt.
@@ -2483,7 +2487,10 @@ def acquire_automatic_batch(config, targets, busy, worker=None):
     except BaseException:
         release_targets(locks)
         raise
+# END MODULE incident_admission.py
 
+
+# BEGIN MODULE incident_evidence.py
 def evidence_name(name):
     return isinstance(name,str) and bool(re.fullmatch(
         r"(?:manual-operation(?:-[0-9a-f]{32})?|automatic-operation-[0-9a-f]{32}|"
@@ -2656,8 +2663,10 @@ def coordinator_import_missing(config):
                 coordinator_import_legacy(config, node)
             finally:
                 release_targets(locks)
+# END MODULE incident_evidence.py
 
 
+# BEGIN MODULE incident_coordinator.py
 def operation_dispatch(fn, nodes):
     locks = acquire_targets(nodes)
     if locks is None:
