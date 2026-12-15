@@ -311,6 +311,9 @@ class Release(unittest.TestCase):
         self.assertEqual(report["status"], "finished")
         detail = c.recent_incident_detail(c.read_state(), incident["incident_id"])
         self.assertEqual(detail["observation"]["readings"][ups["ip"]]["battery_status"], 3)
+        observed = c.incident_observation(dict(self.d, ups=[dict(ups, thresholds={"charge": 35})]),
+                                          [(ups["ip"], battery)], [n], epoch, None, {}, {})
+        self.assertEqual(observed["ups_thresholds"][ups["ip"]], {"charge": 35})
         self.assertEqual(detail["delivery"][n["ip"]]["state"], "accepted")
         self.assertNotIn("enrollment_id", json.dumps(detail))
         self.assertNotIn("authorization", json.dumps(detail))

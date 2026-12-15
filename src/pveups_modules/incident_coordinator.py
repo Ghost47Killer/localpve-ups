@@ -201,8 +201,7 @@ def incident_observation(c, readings, targets, clock, sample_started, retained, 
                 ("mode", "deadline", "reserve", "fallback", "stage") if key in settings}
     evidence = dict(schema=1, sample_offset_seconds=relative(sample_started),
                     readings=feeds, planned=policies,
-                    ups_thresholds={u["ip"]: {k: u[k] for k in UPS_THRESHOLD_FIELDS if k in u}
-                                    for u in c["ups"]})
+                    ups_thresholds={u["ip"]: dict(validate_ups_thresholds(u)) for u in c["ups"]})
     if len(json.dumps(evidence, allow_nan=False)) > 24576:
         raise ValueError("Decision observation too large")
     return evidence
