@@ -83,3 +83,46 @@ def history_svg(data, metric, maximum, label):
             out += '<polyline points="'+points+'" fill="none" stroke="#36c5ad" stroke-width="2" stroke-linejoin="round"/>'
     out += '<text x="56" y="177" font-size="11" fill="currentColor">Start</text><text x="704" y="177" text-anchor="end" font-size="11" fill="currentColor">End</text></svg>'
     return out
+
+
+def checked_history_events(data,address):
+    if not isinstance(data,dict) or set(data)!={"address","start","end","events","truncated"} or data["address"]!=address:
+        raise ValueError("Invalid history events.")
+    start,end=data["start"],data["end"]
+    rows=data["events"]
+    if (type(start) is not int or type(end) is not int or not 0<=start<=end<2**53
+            or end-start>90*86400 or type(data["truncated"]) is not bool
+            or not isinstance(rows,list) or len(rows)>512):
+        raise ValueError("Invalid history event range.")
+    states=("utility","battery","other","unknown")
+    prior=-1
+    for row in rows:
+        if not isinstance(row,list) or len(row)!=6:
+            raise ValueError("Invalid history event.")
+        at,source,charge,runtime,previous,previous_source=row
+        if (type(at) is not int or not start<=at<=end or at<=prior or source not in states
+                or any(v is not None and (type(v) is not int or not 0<=v<=maximum)
+                       for v,maximum in ((charge,100),(runtime,10080)))
+                or source=="unknown" and (charge is not None or runtime is not None)
+                or (previous is None)!=(previous_source is None)
+                or previous is not None and (type(previous) is not int or not start<=previous<at or previous_source not in states)):
+            raise ValueError("Invalid history event value.")
+        prior=at
+    return data
+
+
+def history_event_label(row):
+    at,source,charge,runtime,previous,previous_source=row
+    if previous is None:
+        return "First retained observation in range"
+    if at-previous>120:
+        return "Observation after data gap (power state during gap unknown)"
+    if source=="unknown":
+        return "Reading unavailable"
+    if previous_source=="unknown":
+        return "Reading available again (intervening power state unknown)"
+    if source=="battery":
+        return "Observed battery power"
+    if source=="utility":
+        return "Observed utility power"
+    return "Observed other UPS output source"

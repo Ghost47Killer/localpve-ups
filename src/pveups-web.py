@@ -1235,6 +1235,49 @@ def history_svg(data, metric, maximum, label):
             out += '<polyline points="'+points+'" fill="none" stroke="#36c5ad" stroke-width="2" stroke-linejoin="round"/>'
     out += '<text x="56" y="177" font-size="11" fill="currentColor">Start</text><text x="704" y="177" text-anchor="end" font-size="11" fill="currentColor">End</text></svg>'
     return out
+
+
+def checked_history_events(data,address):
+    if not isinstance(data,dict) or set(data)!={"address","start","end","events","truncated"} or data["address"]!=address:
+        raise ValueError("Invalid history events.")
+    start,end=data["start"],data["end"]
+    rows=data["events"]
+    if (type(start) is not int or type(end) is not int or not 0<=start<=end<2**53
+            or end-start>90*86400 or type(data["truncated"]) is not bool
+            or not isinstance(rows,list) or len(rows)>512):
+        raise ValueError("Invalid history event range.")
+    states=("utility","battery","other","unknown")
+    prior=-1
+    for row in rows:
+        if not isinstance(row,list) or len(row)!=6:
+            raise ValueError("Invalid history event.")
+        at,source,charge,runtime,previous,previous_source=row
+        if (type(at) is not int or not start<=at<=end or at<=prior or source not in states
+                or any(v is not None and (type(v) is not int or not 0<=v<=maximum)
+                       for v,maximum in ((charge,100),(runtime,10080)))
+                or source=="unknown" and (charge is not None or runtime is not None)
+                or (previous is None)!=(previous_source is None)
+                or previous is not None and (type(previous) is not int or not start<=previous<at or previous_source not in states)):
+            raise ValueError("Invalid history event value.")
+        prior=at
+    return data
+
+
+def history_event_label(row):
+    at,source,charge,runtime,previous,previous_source=row
+    if previous is None:
+        return "First retained observation in range"
+    if at-previous>120:
+        return "Observation after data gap (power state during gap unknown)"
+    if source=="unknown":
+        return "Reading unavailable"
+    if previous_source=="unknown":
+        return "Reading available again (intervening power state unknown)"
+    if source=="battery":
+        return "Observed battery power"
+    if source=="utility":
+        return "Observed utility power"
+    return "Observed other UPS output source"
 # END MODULE history_view.py
 
 
@@ -1263,13 +1306,15 @@ def perform(action, f):
         except (sp.SubprocessError, OSError, ValueError):
             out["telemetry"] = {}
         return out
-    if action == "history":
+    if action in ("history","history_events"):
         if set(f) != {"ip", "hours"} or not d.get("history_days", 0):
             fail("History is disabled or request is invalid.")
         address = addr(f["ip"])
         if address not in {u["ip"] for u in d["ups"]} or int(f["hours"]) not in HISTORY_WINDOWS:
             fail("Select a configured UPS and supported history window.")
-        return checked_history(json.loads(monitor_command("web-history", address, str(int(f["hours"])), timeout=5)), address)
+        command = "web-history-events" if action == "history_events" else "web-history"
+        check = checked_history_events if action == "history_events" else checked_history
+        return check(json.loads(monitor_command(command, address, str(int(f["hours"])), timeout=5)), address)
     if action == "browser_update":
         return request_browser_update(d, f)
     if action == "notification_test":
@@ -2867,7 +2912,7 @@ def history_page(data, hours):
     def utc(at):
         return datetime.datetime.fromtimestamp(at, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     query = urllib.parse.urlencode(dict(ip=data["address"],hours=hours))
-    out = '<div class="toolbar"><h1>UPS history · '+esc(data["address"])+'</h1><div class="actions"><a href="/#history">Back to history</a> <a href="/pveups-history?'+esc(query)+'">Export CSV</a></div></div>'
+    out = '<div class="toolbar"><h1>UPS history · '+esc(data["address"])+'</h1><div class="actions"><a href="/#history">Back to history</a> <a href="/pveups-history?'+esc(query)+'">Export CSV</a> <a href="/pveups-history-events?'+esc(query)+'">Recorded timeline</a></div></div>'
     out += '<section><p>'+esc(utc(data["start"]))+' — '+esc(utc(data["end"]))+'</p><p class="muted">Observed samples only. Amber markers = on battery; grey = unknown. Blank sections are missing data, not utility power. Longer windows are downsampled.</p>'
     if not data["rows"]:
         return wrap(out+'<p>No samples in this window.</p></section>',"UPS history")
@@ -2875,6 +2920,24 @@ def history_page(data, hours):
     for index,title,maximum in ((2,"Battery charge (%)",100),(3,"Runtime (minutes)",max(10,max((r[3] or 0 for r in data["rows"]),default=0))),(4,"Load (%)",max(100,max((r[4] or 0 for r in data["rows"]),default=0))),(5,"Input voltage (V)",max(250,max((r[5] or 0 for r in data["rows"]),default=0)))):
         out += '<section><h2>'+title+'</h2>'+history_svg(data,index,maximum,title)+'</section>'
     return wrap(out,"UPS history")
+
+
+def history_events_page(data,hours):
+    import datetime
+    def utc(at):
+        return datetime.datetime.fromtimestamp(at,datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    query=urllib.parse.urlencode(dict(ip=data["address"],hours=hours))
+    out='<div class="toolbar"><h1>Recorded power timeline · '+esc(data["address"])+'</h1><a href="/pveups-history-view?'+esc(query)+'">Back to graphs</a></div><section>'
+    out+='<p>'+esc(utc(data["start"]))+' — '+esc(utc(data["end"]))+'</p><p class="muted">Retained observations, not exact outage start/end times or a replay of shutdown decisions. Data gaps and unavailable readings do not prove recovery.</p>'
+    if data["truncated"]:
+        out+='<p class="warn">First 512 recorded changes shown. Use a shorter history range for more detail.</p>'
+    if not data["events"]:
+        return wrap(out+'<p>No observations in this range.</p></section>',"Recorded power timeline")
+    out+='<div class="table-scroll"><table><thead><tr><th>Observed at</th><th>Observation</th><th>Power</th><th>Charge</th><th>Runtime</th></tr></thead><tbody>'
+    for row in data["events"]:
+        at,source,charge,runtime,previous,previous_source=row
+        out+='<tr><td>'+esc(utc(at))+'</td><td>'+esc(history_event_label(row))+'</td><td>'+esc(source)+'</td><td>'+esc("—" if charge is None else str(charge)+"%")+'</td><td>'+esc("—" if runtime is None else str(runtime)+" min")+'</td></tr>'
+    return wrap(out+'</tbody></table></div></section>',"Recorded power timeline")
 
 
 def history_panel(s):
@@ -3997,12 +4060,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path in ("/", "/action"):
                 return self.send(initial_password_page(csrf))
             return self.send("Password change required", 403)
-        if path in ("/pveups-history", "/pveups-history-view"):
+        if path in ("/pveups-history", "/pveups-history-view", "/pveups-history-events"):
             try:
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=2, strict_parsing=True)
                 if set(query) != {"ip", "hours"} or any(len(v) != 1 for v in query.values()):
                     return self.send("Invalid history request", 400)
                 fields = {k: v[0] for k,v in query.items()}
+                if path == "/pveups-history-events":
+                    data = checked_history_events(ui_rpc("history_events", fields), addr(fields["ip"]))
+                    return self.send(history_events_page(data,int(fields["hours"])))
                 data = checked_history(ui_rpc("history", fields), addr(fields["ip"]))
                 if path == "/pveups-history-view":
                     return self.send(history_page(data, int(fields["hours"])))

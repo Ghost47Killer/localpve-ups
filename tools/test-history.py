@@ -57,5 +57,22 @@ class HistoryTests(unittest.TestCase):
         writer.submit([(self.a,None)],103)
         self.assertEqual(writer.queue.get_nowait()[0][0][2],"unknown")
 
+    def test_recorded_timeline_keeps_short_transition_and_gap(self):
+        store=h.HistoryStore(self.path)
+        try:
+            rows=[(100,"192.0.2.1","utility",100,55,10,119),
+                  (105,"192.0.2.1","battery",99,54,10,0),
+                  (110,"192.0.2.1","utility",99,55,10,119),
+                  (115,"192.0.2.1","unknown",None,None,None,None),
+                  (120,"192.0.2.1","battery",98,53,10,0),
+                  (500,"192.0.2.1","battery",90,45,10,0)]
+            store.append(rows,500,30)
+            data=h.history_events(self.path,"192.0.2.1",1,600)
+            self.assertEqual([row[0] for row in data["events"]],[100,105,110,115,120,500])
+            self.assertEqual(data["events"][-1][-2:], [120,"battery"])
+            self.assertFalse(data["truncated"])
+        finally:
+            store.close()
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

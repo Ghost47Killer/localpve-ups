@@ -908,6 +908,17 @@ class Release(unittest.TestCase):
         self.assertIn('ups_threshold_charge',w.ups_form("csrf",saved))
         self.assertNotIn("test-private",w.ups_form("csrf",saved))
 
+    def test_recorded_timeline_validates_unknown_and_missing_evidence(self):
+        data=dict(address=ups["ip"],start=0,end=600,truncated=False,events=[
+            [1,"utility",100,60,None,None],[60,"unknown",None,None,1,"utility"],
+            [90,"utility",100,60,60,"unknown"],[500,"utility",100,60,90,"utility"]])
+        self.assertEqual(w.checked_history_events(data,ups["ip"]),data)
+        self.assertIn("intervening power state unknown",w.history_event_label(data["events"][2]))
+        self.assertIn("data gap",w.history_event_label(data["events"][3]))
+        self.assertIn("Recorded power timeline",w.history_events_page(data,24))
+        with self.assertRaises(ValueError):
+            w.checked_history_events(dict(data,events=[[60,"unknown",100,60,1,"utility"]]),ups["ip"])
+
     def test_module_bundle_matches_authoring_sources(self):
         import runpy
         builder = runpy.run_path("tools/build-modules.py")

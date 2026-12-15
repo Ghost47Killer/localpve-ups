@@ -2487,6 +2487,41 @@ def history_read(path, address, hours, now):
         db.close()
 
 
+def history_events(path, address, hours, now):
+    """Recorded transitions; gaps are missing evidence, never restored power."""
+    address = str(ipaddress.IPv4Address(address))
+    if type(hours) is not int or hours not in HISTORY_WINDOWS:
+        raise ValueError("Invalid history window.")
+    end = int(now)
+    start = max(0, end-hours*3600)
+    result = dict(address=address,start=start,end=end,events=[],truncated=False)
+    if not path.exists():
+        return result
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Unsafe history database.")
+    db = sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=.25)
+    try:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        deadline = time.monotonic()+1
+        db.set_progress_handler(lambda:int(time.monotonic()>=deadline),1000)
+        rows = db.execute("""WITH observations AS (
+            SELECT at,source,charge,runtime,
+            lag(at) OVER (ORDER BY at) AS previous_at,
+            lag(source) OVER (ORDER BY at) AS previous_source
+            FROM samples WHERE address=? AND at>=? AND at<=?
+            )
+            SELECT at,source,charge,runtime,previous_at,previous_source
+            FROM observations
+            WHERE previous_at IS NULL OR source!=previous_source OR at-previous_at>120
+            ORDER BY at LIMIT 513""",(address,start,end)).fetchall()
+        result["truncated"] = len(rows)>512
+        result["events"] = [list(row) for row in rows[:512]]
+        return result
+    finally:
+        db.close()
+
+
 class HistoryWriter:
     """A bounded nonblocking producer and a single optional background writer."""
     def __init__(self, path, retention, validate, log):
@@ -3485,13 +3520,14 @@ def main():
         local_probe_ups(json.loads(raw))
     elif cmd == "web-test-node":
         web_test_node(args[0])
-    elif cmd == "web-history":
+    elif cmd in ("web-history","web-history-events"):
         d = json.loads((CFG / "config.json").read_text())
         address = ip(args[0])
         if not d.get("history_days", 0) or address not in {u["ip"] for u in d["ups"]}:
             fail("History is disabled or UPS is not configured.")
         try:
-            say(json.dumps(history_read(STATE / "history.sqlite3", address, int(args[1]), time.time())))
+            read = history_events if cmd == "web-history-events" else history_read
+            say(json.dumps(read(STATE / "history.sqlite3", address, int(args[1]), time.time())))
         except sqlite3.Error:
             fail("History storage unavailable.")
     elif cmd == "web-telemetry":
