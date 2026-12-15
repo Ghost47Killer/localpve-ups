@@ -26,3 +26,7 @@ Use the actual controller source, target and independently pinned host fingerpri
 8. Failure must leave receiver disabled or restore the exact verified prior enrollment while controller remains disarmed. Preserve the v2 ledger for inspection. A journal with uncertain execution must never be deleted to force replay.
 
 The migration installer, transaction recovery, explicit controller selection UI, ledger retention/rotation and removal are still pending. The read-only checks are not sufficient to prove race-free migration. No quorum, HA, cluster membership, SSH daemon or package changes are required for this design.
+
+## Transaction sequencing foundation (not deployable)
+
+P0 receiver migration sequencing tranche: added a standalone, non-deployed migration coordinator with private fsynced phase journal, nonblocking exclusive lock, explicit identity-bound rollback, and ordered backup/revoke/drain/stage/verify/enable callbacks. Five local tests use an inert host adapter and real temporary files; interruption scenarios do not replay migration. The actual host filesystem/SSH adapter, controller maintenance lease, safe re-enrollment/removal, ledger reconciliation and disposable VM tests remain mandatory. No runtime bundles, installer pins, live hosts or production channel changed.

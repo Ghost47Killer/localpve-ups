@@ -34,6 +34,12 @@ A single active, dedicated Debian 13 controller (VM outside the protected coordi
 | Receiver v2 | Closed request expiry (max 30 s, client normally 15 s), clock tolerance, fsynced intent ledger, duplicate/collision/uncertain handling, explicit controller protocol selection and ACK without downgrade, generated forced shell/helper/exact sudo, read-only host preflight. **No migration installer, selection UI or field deployment yet.** V2 Send Anyway disabled pending safe clock check. |
 | Release | Draft only; no live changes, no production signing key, no version promotion. |
 
+## Latest P0 tranche
+
+P0 receiver migration sequencing tranche: added a standalone, non-deployed migration coordinator with private fsynced phase journal, nonblocking exclusive lock, explicit identity-bound rollback, and ordered backup/revoke/drain/stage/verify/enable callbacks. Five local tests use an inert host adapter and real temporary files; interruption scenarios do not replay migration. The actual host filesystem/SSH adapter, controller maintenance lease, safe re-enrollment/removal, ledger reconciliation and disposable VM tests remain mandatory. No runtime bundles, installer pins, live hosts or production channel changed.
+
+Baseline exact-head push and PR regressions completed successfully at ff71fd98 (49605028032 and 49605042833); new commit requires its own regression.
+
 ## Next work in priority order
 
 1. P0: verify exact-head regression and correct any failures, then transactional receiver v2 host migration/rollback/removal, explicit controller selection bound to enrollment identity and configuration revision, safe clock/ledger lifecycle, real restricted SSH tests with mocked power backend. Start from docs/RECEIVER-V2-MIGRATION.md. Do not deploy generated artifacts before this.

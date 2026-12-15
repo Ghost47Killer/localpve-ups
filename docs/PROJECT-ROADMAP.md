@@ -54,7 +54,9 @@ Status labels: **Candidate** = implemented in draft source (may be tested offlin
 
 ## Milestones and gates
 
-### P0-A — Shutdown correctness and receiver migration (next)
+### P0-A — Shutdown correctness and receiver migration (in progress)
+
+P0 receiver migration sequencing tranche: added a standalone, non-deployed migration coordinator with private fsynced phase journal, nonblocking exclusive lock, explicit identity-bound rollback, and ordered backup/revoke/drain/stage/verify/enable callbacks. Five local tests use an inert host adapter and real temporary files; interruption scenarios do not replay migration. The actual host filesystem/SSH adapter, controller maintenance lease, safe re-enrollment/removal, ledger reconciliation and disposable VM tests remain mandatory. No runtime bundles, installer pins, live hosts or production channel changed.
 
 - Implement transactional v2 host migration, rollback/removal and private ledger lifecycle. Require exact existing managed enrollment, pinned host identity, synchronized clocks, no active operation; revoke access before privilege changes and verify no active sessions; retain console recovery. No automatic conversion or v1 downgrade. Explicit controller selection binds enrollment identity/revision and disarms protection. Add real forced SSH/sudo tests on disposable environment with stubbed power backend; prove old verbs rejected, expiry and duplicate safety, interrupt at each transaction boundary and recover.
 - Verify TTL/skew, clock jumps, ledger full, file ownership, symlink/hardlink rejection, durable intent and ambiguity after timeout/reboot. Never clear ledger to force replay. Review bounded retention without allowing expired ID reuse.
