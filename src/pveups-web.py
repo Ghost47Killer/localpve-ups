@@ -2232,6 +2232,26 @@ section.error{border-color:var(--danger)}
 .dashboard-secondary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start}
 .dashboard-secondary>section{min-width:0}
 .dashboard-secondary #power-topology{grid-column:1/-1}
+.operation-card{border:1px solid var(--line);border-radius:7px;padding:10px;margin:8px 0}
+.operation-counts{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0;font-size:12px}
+.operation-counts span{padding:4px 8px;background:var(--field);border:1px solid var(--line);border-radius:5px}
+.operation-card .settingsrow{align-items:flex-start;overflow-wrap:anywhere}
+.operation-card .settingsrow>div{min-width:0;flex:1}
+.operation-card .settingsrow strong{flex-shrink:0;max-width:45%;text-align:right}
+.dependency-node-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:8px}
+.dependency-node{padding:10px;border:1px solid var(--line);border-radius:6px;min-width:0;overflow-wrap:anywhere}
+.dependency-feeds{display:flex;flex-wrap:wrap;gap:5px;margin:6px 0}
+.dependency-feed{padding:3px 6px;border-radius:4px;border:1px solid var(--line);font-size:11px;background:var(--field);overflow-wrap:anywhere}
+.dependency-feed.good{border-color:var(--accent)}
+.dependency-feed.warn{border-color:var(--warning)}
+.dependency-feed.critical{border-color:var(--danger)}
+.dependency-flow{font-size:11px;color:var(--mut);margin:6px 0}
+.stage-preview{list-style:none;padding:0;margin:10px 0}
+.stage-preview li{display:flex;gap:12px;padding:9px 0;border-bottom:1px solid var(--line);align-items:flex-start}
+.stage-number{display:grid;place-items:center;flex:0 0 30px;height:30px;background:var(--soft);color:var(--accent);border:1px solid var(--line);border-radius:6px;font-weight:650}
+.stage-nodes{display:flex;flex-wrap:wrap;gap:5px;margin-top:5px}
+.stage-nodes span{padding:3px 6px;border:1px solid var(--line);border-radius:5px;overflow-wrap:anywhere}
+
 .history-card-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(310px,100%),1fr));gap:12px}
 .history-ranges{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}
 .history-ranges a{display:inline-flex;align-items:center;padding:6px 10px;border:1px solid var(--line);border-radius:6px;background:var(--field);font-size:12px}
@@ -3081,19 +3101,28 @@ def dashboard_nodes(s):
 def power_topology(s):
     if not s.get("ups") or not s.get("nodes"):
         return ""
-    out = '<section id="power-topology"><h2>Power dependencies</h2><p class="muted">Configured UPS feeds and live power state; unknown readings are not evidence of utility.</p>'
-    out += '<div class="grid topology-grid">'
+    out = '<section id="power-topology"><div class="panelhead"><h2>Power dependencies</h2><a href="#nodes">Manage assignments</a></div>'
+    out += '<p class="muted">Configured trigger feeds, not a physical cabling diagram. Unknown readings are not evidence of utility.</p><div class="grid topology-grid">'
     for u in s["ups"]:
         out += '<div class="tile"><strong>' + esc(u["name"]) + '</strong><small>' + esc(u["ip"]) + '</small><div class="state muted" id="topology-ups-' + esc(u["ip"]) + '">Unknown</div></div>'
     out += '</div>'
     for group in topology_groups(s):
-        out += '<div class="dashboard-group"><h3>' + esc(group["name"] or "Standalone") + '</h3><div class="grid topology-grid">'
-        for n in group["nodes"]:
-            feeds = ", ".join(u["name"] for u in topology_feeds(s, n)) or "None configured"
-            mode = "AND · all feeds" if n.get("ups_policy", "any") == "all" else "OR · any feed"
-            out += '<div class="tile"><small>' + esc(feeds) + ' ↓</small><strong>' + esc(n["name"]) + '</strong><small>' + esc(mode) + '</small></div>'
+        out += '<div class="dashboard-group"><div class="panelhead"><h3>' + esc(group["name"] or "Standalone") + '</h3><small>' + esc(group["mode"].title()) + ' · ' + str(len(group["nodes"])) + ' nodes</small></div><div class="dependency-node-grid">'
+        for node in group["nodes"]:
+            feeds = topology_feeds(s, node)
+            mode = "AND · all feeds" if node.get("ups_policy", "any") == "all" else "OR · any feed"
+            policy = {"disabled":"Monitor-only", "custom":"Custom thresholds", "global":"Default thresholds"}.get(node.get("policy_mode","global"),"Policy unknown")
+            stage = effective_stage(s,node)
+            out += '<article class="dependency-node"><strong>' + esc(node["name"]) + '</strong><small> · ' + esc(node["ip"]) + '</small><div class="dependency-feeds">'
+            for feed in feeds:
+                out += '<span class="dependency-feed muted" data-topology-feed="' + esc(feed["ip"]) + '" title="Unknown">' + esc(feed["name"]) + '</span>'
+            if not feeds:
+                out += '<span class="muted">None configured</span>'
+            out += '</div><div class="dependency-flow">↓ ' + esc(mode) + ' · ' + esc("Selected feeds" if node.get("ups_ips") else "All configured UPS devices") + '</div>'
+            out += '<small>' + esc(policy) + ' · ' + esc("Controller host · last" if stage == 9 else "Stage " + str(stage)) + '</small></article>'
         out += '</div></div>'
-    return out + '</section>'
+    return out + '<small>Monitor-only members of an active coordinated cluster may still be included in group shutdown. Feed colors report observations, not shutdown authorization.</small></section>'
+
 
 
 # BEGIN MODULE stages.py
@@ -3123,8 +3152,12 @@ def stage_batches(config, nodes):
 def render_shutdown_preview(s):
     plan = shutdown_preview(s)
     out = '<section><h2>Shutdown order preview</h2><p class="muted">Stages run in order within a single triggered batch. Each stage waits for delivery results, not physical poweroff. Independently triggered scopes can start at different times. Failed delivery does not prevent later targets from receiving shutdown; coordinated guest barriers remain enforced. Native emergency cluster shutdown bypasses stages.</p>'
+    out += '<ol class="stage-preview">'
     for stage, nodes in stage_batches(s, s.get("nodes", [])):
-        out += '<div class="settingsrow"><strong>' + ("Controller host · last" if stage == 9 else "Stage " + str(stage)) + '</strong><span>' + esc(", ".join(n["name"] for n in nodes)) + '</span></div>'
+        title = "Controller host · last" if stage == 9 else "Stage " + str(stage)
+        out += '<li><span class="stage-number" aria-hidden="true">' + str(stage) + '</span><div><strong>' + title + '</strong><div class="stage-nodes">'
+        out += ''.join('<span>' + esc(n["name"]) + '</span>' for n in nodes) + '</div></div></li>'
+    out += '</ol>'
     for g in plan["coordinated"]:
         normal = [n["name"] for n in g["nodes"] if not n.get("late_guests")]
         late = [n["name"] for n in g["nodes"] if n.get("late_guests")]
@@ -3862,6 +3895,10 @@ function render(d){
  for(const u of d.ups){
   const known=Object.prototype.hasOwnProperty.call(readings,u.ip),r=fresh?readings[u.ip]:null,m=r?(metrics[u.ip]||{}):{},st=status(r,fresh,d.monitor,known);
   const topo=document.getElementById("topology-ups-"+u.ip);if(topo){topo.textContent=st[0];topo.className="state "+st[1];}
+  for(const chip of document.querySelectorAll('[data-topology-feed]')){
+   if(chip.dataset.topologyFeed!==u.ip)continue;
+   chip.className='dependency-feed '+st[1];chip.title=st[0];chip.setAttribute('aria-label',chip.textContent+' · '+st[0]);
+  }
   if(r)online++;
   const box=document.createElement('article');box.className='tile ups-card '+st[1];live.appendChild(box);
   const head=document.createElement('div');head.className='panelhead';box.appendChild(head);
@@ -3912,7 +3949,41 @@ function render(d){
  const startup=t.startup_reconciliation;
  set('startup-reconciliation',d.monitor&&startup&&Number.isFinite(startup.elapsed_ms)?'Last startup evidence reconciliation: '+(startup.elapsed_ms/1000).toFixed(3)+' s · '+timeText(startup.at):'Startup reconciliation timing unavailable.');
  const ops=document.getElementById('operation-progress');
- if(ops){ops.replaceChildren();const j=d.manual_job;if(j&&!['idle','disabled'].includes(j.state)){add(ops,'h3','Manual worker · '+String(j.state).replaceAll('_',' '));add(ops,'p',(j.target||'')+' · '+timeText(j.at)+' · completion is not physical verification','muted');}for(const [label,op] of [['Manual',t.manual_operation],['Automatic',t.automatic_operation]]){if(!op)continue;add(ops,'h3',label+' · '+(op.status==='running'?'Last reported running':op.status||'Latest incident')+' · '+timeText(op.updated||op.at));for(const [a,n] of Object.entries(op.nodes||{})){const row=add(ops,'div','','settingsrow');add(row,'span',(n.name||a)+' · '+a);add(row,'strong',String(n.state||'unknown').replaceAll('_',' '));const raw=typeof n.result==='string'?n.result:'';const labels=[['receiver request lock busy','Receiver request lock busy'],['receiver recorded an uncertain outcome','Receiver recorded an uncertain outcome'],['receiver rejected request','Receiver rejected request; inspect clock, ledger and policy'],['SSH transport failed or timed out','SSH transport failed or timed out'],['capability or SSH unavailable','Readiness check failed'],['shutdown request deadline expired','Request deadline expired'],['coordinated preflight failed','Coordinated preflight failed'],['guest shutdown incomplete','Guest verification incomplete'],['physical poweroff unverified','Accepted; physical poweroff unverified']];const diagnostic=labels.find(([key])=>raw.includes(key));if(diagnostic||n.state==='uncertain'){const details=add(ops,'p',diagnostic?diagnostic[1]:'Delivery outcome uncertain','muted small');if(n.state==='uncertain')add(details,'span',' — verify independently; no automatic retry.');}}}if(!ops.children.length)add(ops,'p','No recent operation loaded.','muted');}
+ if(ops){
+  ops.replaceChildren();
+  const j=d.manual_job;
+  if(j&&!['idle','disabled'].includes(j.state)){
+   add(ops,'h3','Manual worker · '+String(j.state).replaceAll('_',' '));
+   add(ops,'p',(j.target||'')+' · '+timeText(j.at)+' · completion is not physical verification','muted');
+  }
+  const labels=[['receiver request lock busy','Receiver request lock busy'],['receiver recorded an uncertain outcome','Receiver recorded an uncertain outcome'],['receiver rejected request','Receiver rejected request; inspect clock, ledger and policy'],['SSH transport failed or timed out','SSH transport failed or timed out'],['capability or SSH unavailable','Readiness check failed'],['shutdown request deadline expired','Request deadline expired'],['coordinated preflight failed','Coordinated preflight failed'],['guest shutdown incomplete','Guest verification incomplete'],['physical poweroff unverified','Accepted; physical poweroff unverified']];
+  for(const [label,op] of [['Manual',t.manual_operation],['Automatic',t.automatic_operation]]){
+   if(!op)continue;
+   const card=add(ops,'div','','operation-card');
+   add(card,'h3',label+' · '+(op.status==='running'?'Last reported running':String(op.status||'Latest incident').replaceAll('_',' '))+' · '+timeText(op.updated||op.at));
+   const entries=Object.entries(op.nodes||{});
+   const counts=Object.create(null);
+   for(const [,n] of entries){const state=String(n.state||'unknown');counts[state]=(counts[state]||0)+1;}
+   const summary=add(card,'div','','operation-counts');
+   for(const [state,count] of Object.entries(counts))add(summary,'span',count+' '+state.replaceAll('_',' '));
+   for(const [a,n] of entries){
+    const row=add(card,'div','','settingsrow');
+    const identity=add(row,'div','');
+    add(identity,'span',(n.name||a)+' · '+a);
+    const state=String(n.state||'unknown');
+    const raw=typeof n.result==='string'?n.result:'';
+    const diagnostic=labels.find(([key])=>raw.includes(key));
+    if(diagnostic||state==='uncertain'){
+     const details=add(identity,'p',diagnostic?diagnostic[1]:'Delivery outcome uncertain','muted small');
+     if(state==='uncertain')add(details,'span',' — verify independently; no automatic retry.');
+    }
+    const color=state==='accepted'?'good':['uncertain','expired','readiness_failed','preflight_failed','guest_barrier_failed','not_sent'].includes(state)?'warn':'muted';
+    add(row,'strong',state.replaceAll('_',' '),color);
+   }
+   if(!entries.length)add(card,'p','No target records available.','muted');
+  }
+  if(!ops.children.length)add(ops,'p','No recent operation loaded.','muted');
+ }
  set('online-count',online+' / '+d.ups.length);set('monitor-mode',d.monitor?'Active':'Stopped');
  note.textContent=d.monitor?'Poll interval '+d.poll+' s · Dashboard refresh 5 s · Last poll '+(fresh?timeText(t.at):Number.isFinite(age)?'stale / clock anomaly ('+age.toFixed(1)+' s)':'waiting for valid telemetry'):'Monitoring stopped. Start UPS monitoring to see live data.';
 }

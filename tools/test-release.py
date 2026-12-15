@@ -1318,7 +1318,12 @@ class Release(unittest.TestCase):
         plan = w.shutdown_preview(s)
         self.assertEqual([g["name"] for g in plan["coordinated"]], ["lab"])
         self.assertEqual(plan["controller"], [b])
-        self.assertIn("AND", w.power_topology(s))
+        topology = w.power_topology(s)
+        self.assertIn("AND", topology)
+        self.assertEqual(topology.count('data-topology-feed="'+ups["ip"]+'"'),2)
+        self.assertEqual(topology.count('data-topology-feed="192.0.2.11"'),1)
+        self.assertIn("Controller host · last", topology)
+        self.assertIn('class="stage-preview"',w.render_shutdown_preview(s))
         self.assertIn("verified barrier", w.render_shutdown_preview(s))
 
     def test_delivery_classification_is_conservative(self):
