@@ -37,10 +37,14 @@ jobs:
           python3 tools/test-deadline-diagnostics.py
           python3 tools/test-runtime-clock.py
       - name: Verify bounded historical telemetry storage
-        run: python3 tools/test-history.py
+        run: |
+          python3 tools/test-history.py
+          python3 tools/test-history-export.py
+          python3 tools/test-monitoring-api.py
       - name: Verify owner-signed release primitives
         run: |
           python3 tools/test-signed-release.py
+          python3 tools/test-signing-rotation.py
           python3 tools/test-prepare-signed-release.py
           python3 tools/test-browser-update.py
           python3 tools/test-signed-update-recovery.py

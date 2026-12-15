@@ -188,6 +188,36 @@ class Release(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 c.profile(dict(ups, **change))
 
+    def test_explicit_vendor_driver_units_and_no_fallback(self):
+        for driver in ("apc-powernet","cyberpower"):
+            selected=dict(ups,driver=driver)
+            with patch.object(c,"snmp",return_value=[2,12000,360000,80,3]) as probe:
+                result=c.read_ups(selected)
+                self.assertEqual(result,dict(battery_status=2,seconds=120,runtime=60,charge=80,source=5))
+                probe.assert_called_once_with(selected,c.vendor_oids(driver),raw_ticks=True)
+            for raw in ([4,0,360000,80,2],[2,0,4294967295,80,2],
+                        [2,1,360000,80,2],[2,0,360000,0,2],[2,0,360000,80,9]):
+                with self.assertRaises(RuntimeError):
+                    c.vendor_reading(driver,raw,c.validate_reading)
+            with patch.object(c,"snmp",side_effect=RuntimeError("unavailable")) as probe:
+                with self.assertRaises(RuntimeError):
+                    c.read_ups(selected)
+                self.assertEqual(probe.call_count,1)
+        with patch.object(c,"snmp",return_value=[1195]):
+            self.assertEqual(c.local_read_metrics(dict(ups,driver="cyberpower"))["input_voltage"],119)
+        reader=Mock(side_effect=[utility,RuntimeError("unsupported"),battery])
+        report=c.discover_ups_drivers(ups,reader)
+        self.assertEqual(report["selected"],"rfc1628")
+        self.assertFalse(report["configuration_changed"])
+        self.assertEqual(report["profiles"]["apc-powernet"]["status"],"unavailable")
+        self.assertEqual([call.args[0]["driver"] for call in reader.call_args_list],list(c.UPS_DRIVERS))
+        saved=w.ups_from_form(self.d,dict(ups,driver="apc-powernet"))
+        self.assertEqual(saved["driver"],"apc-powernet")
+        self.d["ups"]=[saved]
+        self.assertEqual(w.ups_from_form(self.d,ups)["driver"],"apc-powernet")
+        with self.assertRaises(RuntimeError):
+            c.profile(dict(ups,driver="invented"))
+
     def test_firewall(self):
         rules = c.firewall_text(dict(ups=[dict(ups, port=1161)], nodes=[node]), settings)
         self.assertEqual(rules.count("policy drop"), 3)
@@ -1170,6 +1200,47 @@ class Release(unittest.TestCase):
         out=c.simulate_topology(self.d,[phase("battery","battery"),phase("utility","utility"),phase("battery","battery")])
         self.assertIn("Total simulated shutdown batches: 2",out["events"][-1])
         self.assertTrue(any("rearmed:" in e for e in out["events"]))
+        self.assertFalse((self.tmp/"incident.json").exists())
+        c.ssh.assert_not_called()
+        c.sp.run.assert_not_called()
+
+    def test_full_scale_simulation_form(self):
+        import urllib.parse
+        fields = dict(action='topology_simulation', csrf='token', _ui_page='testing')
+        self.d['ups'] = [dict(ups, ip='192.0.2.'+str(i)) for i in range(10,30)]
+        for i in range(3):
+            for key, value in (('duration','20'),('charge','40'),('runtime','10'),('fault','accepted')):
+                fields[key+str(i)] = value
+            for u in self.d['ups']:
+                fields['feed'+str(i)+'_'+u['ip']] = 'utility'
+        encode = lambda f: urllib.parse.urlencode(f).encode()
+        self.assertEqual(len(fields),75)
+        self.assertEqual(w.parse_action_form(encode(fields),'/action'),fields)
+        with self.assertRaises(ValueError):
+            w.parse_action_form(encode(dict(fields,action='save_node')),'/action')
+        with self.assertRaises(ValueError):
+            w.parse_action_form(encode(fields),'/probe')
+        with self.assertRaises(ValueError):
+            w.parse_action_form(encode(fields)+b'&action=logout','/action')
+        with self.assertRaises(ValueError):
+            w.parse_action_form(encode(dict(fields,**{'extra'+str(i):'1' for i in range(6)})),'/action')
+        payload = {k:v for k,v in fields.items() if k not in ('action','csrf','_ui_page')}
+        with self.assertRaises(ValueError):
+            w.perform('topology_simulation',dict(payload,unknown='1'))
+        c.ssh.assert_not_called()
+
+    def test_simulation_injected_outcomes_and_recovery(self):
+        self.d.update(recovery_seconds=0)
+        def phase(source,outcome):
+            return dict(duration=20,charge=10,runtime=5,feeds={ups["ip"]:source},
+                        outcomes={node["ip"]:outcome})
+        report=c.simulate_topology(self.d,[phase("battery","uncertain"),phase("battery","accepted"),
+                                          phase("utility","accepted"),phase("battery","readiness_failed")])
+        self.assertIn("Total simulated shutdown batches: 2",report["events"][-1])
+        self.assertTrue(any("Synthetic delivery" in e and "uncertain" in e for e in report["events"]))
+        self.assertTrue(any("Synthetic delivery" in e and "readiness failed" in e for e in report["events"]))
+        with self.assertRaises(ValueError):
+            c.simulate_topology(self.d,[phase("battery","invented")])
         self.assertFalse((self.tmp/"incident.json").exists())
         c.ssh.assert_not_called()
         c.sp.run.assert_not_called()

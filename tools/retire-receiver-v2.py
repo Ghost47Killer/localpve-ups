@@ -26,7 +26,7 @@ def retire(c, verify, pre, archive, migration, identity):
     def checked_key(raw):
         verify["check_key"](raw,identity["source"],identity["key_pin"],pre["fingerprint"])
         return raw
-    with archive["locked"](STATE,0):
+    with migration["maintenance_lock"](), archive["locked"](STATE,0):
         if os.path.lexists(marker):
             plan=json.loads(archive["private_bytes"](marker,0))
             if (not isinstance(plan,dict) or set(plan)!={"schema","identity","key","key_sha256","phase"}

@@ -93,6 +93,84 @@ class ProvisionTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     p.resume_browser_provision(core,baseline,files,resume=True)
 
+    def test_manual_worker_remove_preserves_evidence_and_resumes_reload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            unit = root / "pveups-manual-worker.service"
+            unit.write_text("reviewed unit")
+            web = Mock(MANUAL_WORKER_SERVICE=unit.name, MANUAL_WORKER_UNIT="reviewed unit")
+            evidence = root / "job.json"
+            evidence.write_text("retained")
+            with patch.multiple(p, UNITS=root), \
+                 patch.object(p, "worker_review", return_value=(web, unit)), \
+                 patch.object(p, "exact_provision_file"), \
+                 patch.object(p, "worker_unit_state", return_value="loaded"), \
+                 patch.object(p, "run", side_effect=RuntimeError("reload interrupted")):
+                with self.assertRaises(RuntimeError):
+                    p.manual_worker_remove(Mock())
+            self.assertFalse(unit.exists())
+            self.assertEqual(evidence.read_text(), "retained")
+            with patch.multiple(p, UNITS=root), \
+                 patch.object(p, "worker_review", return_value=(web, unit)), \
+                 patch.object(p, "worker_unit_state", side_effect=["stale","absent"]), \
+                 patch.object(p, "run"):
+                p.manual_worker_remove(Mock())
+            self.assertEqual(evidence.read_text(), "retained")
+
+    def test_worker_unit_state_refuses_busy_and_overridden(self):
+        unit = Path("/etc/systemd/system/pveups-manual-worker.service")
+        web = Mock(MANUAL_WORKER_SERVICE=unit.name)
+        fields = dict(LoadState="loaded", ActiveState="inactive", SubState="dead",
+                      Job="", FragmentPath=str(unit), DropInPaths="", NeedDaemonReload="no")
+        def result(values):
+            return Mock(returncode=0, stdout="\n".join(k+"="+v for k,v in values.items()))
+        with patch.object(p, "run", return_value=result(fields)):
+            self.assertEqual(p.worker_unit_state(web, unit), "loaded")
+        for change in (dict(Job="42"), dict(ActiveState="activating"), dict(DropInPaths="/bad"),
+                       dict(FragmentPath="/other"), dict(SubState="running")):
+            with patch.object(p, "run", return_value=result(dict(fields, **change))), self.assertRaises(RuntimeError):
+                p.worker_unit_state(web, unit)
+
+    def test_worker_review_refuses_pending_authorization(self):
+        for state in ("queued","running","uncertain"):
+            web=Mock()
+            web.read_manual_job.return_value={"state":state}
+            with patch.object(p,"current_config",return_value={"protection":False}), \
+                 patch.object(p,"read_regular",return_value=b"matching"), \
+                 patch.object(p,"load",return_value=web), self.assertRaises(RuntimeError):
+                p.worker_review()
+
+    def test_notification_remove_revokes_before_unlink_and_keeps_queue(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            config=root/"cfg"; config.mkdir()
+            units=root/"units"; units.mkdir()
+            unit=units/"pveups-notify.socket"; unit.write_bytes(b"unit")
+            script=root/"sender.py"; script.write_bytes(b"sender")
+            queue=root/"queue.json"; queue.write_bytes(b"evidence")
+            mark=config/".managed"; mark.write_bytes(b"pveups-notify-v1\n")
+            core=Mock()
+            def put(path,value,mode):
+                path.write_text(value)
+            core.put.side_effect=put
+            def firewall(_):
+                self.assertEqual((config/"egress.json").read_text(),"[]\n")
+                self.assertTrue(unit.exists() and script.exists())
+            core.firewall_apply_config.side_effect=firewall
+            with patch.multiple(p,NCFG=config,MARK=mark,UNITS=units), \
+                 patch.object(p,"current_config",return_value={"protection":False}), \
+                 patch.object(p,"read_regular",return_value=b"pveups-notify-v1\n"), \
+                 patch.object(p.pwd,"getpwnam",return_value=Mock(pw_uid=100,pw_shell="/usr/sbin/nologin")), \
+                 patch.object(p,"private_directory"), \
+                 patch.object(p,"notification_artifacts",return_value={unit:b"unit",script:b"sender"}), \
+                 patch.object(p,"exact_provision_file"), \
+                 patch.object(p,"notification_unit_state",side_effect=["busy","busy","idle","absent"]), \
+                 patch.object(p,"run"):
+                p.notification_remove(core)
+            self.assertFalse(unit.exists() or script.exists())
+            self.assertEqual(queue.read_bytes(),b"evidence")
+            self.assertTrue(mark.exists())
+
     def test_source_symlink_and_oversize_rejected(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)

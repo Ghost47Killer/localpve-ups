@@ -36,6 +36,20 @@ LIB = Path("/usr/local/libexec")
 SOCKET = "/run/pveups-web-broker.sock"
 PORT = 8443
 LIMIT = 65536
+
+
+def parse_action_form(raw, path):
+    # Three phases x (20 feeds + 4 parameters), CSRF/action and page hint.
+    # Keep the historical 32-field ceiling for every other action.
+    values = urllib.parse.parse_qs(raw.decode(), keep_blank_values=True,
+                                   max_num_fields=80 if path == '/action' else 32,
+                                   strict_parsing=True)
+    if any(len(v) != 1 for v in values.values()):
+        raise ValueError('Invalid form')
+    fields = {k: v[0] for k, v in values.items()}
+    if len(fields) > 32 and not (path == '/action' and fields.get('action') == 'topology_simulation'):
+        raise ValueError('Too many form fields')
+    return fields
 POLICY = {"poll": 5, "charge": 30, "runtime": 10, "confirm": 3, "loss_timeout": 0, "recovery_seconds": 300, "max_battery_seconds": 0, "health_interval": 3600, "history_days": 14}
 CORE = None
 
@@ -303,6 +317,7 @@ def sanitized(d):
                     "auth",
                     "privacy",
                     "thresholds",
+                    "driver",
                 )
                 if k in u
             }
@@ -624,6 +639,11 @@ def ups_from_form(d, f):
 
     # Preserve per-device policy on legacy form submissions and protocol changes.
     existing = next((x for x in d["ups"] if x["ip"] == a), {})
+    driver=f.get("driver",existing.get("driver","rfc1628"))
+    if driver not in core().UPS_DRIVERS:
+        fail("Unsupported UPS telemetry driver.")
+    if driver!="rfc1628" or "driver" in existing:
+        u["driver"]=driver
     thresholds = dict(existing.get("thresholds", {}))
     for key,(low,high) in core().UPS_THRESHOLD_FIELDS.items():
         field_name = "ups_threshold_" + key
@@ -831,6 +851,8 @@ def topology_simulation_panel(csrf,s):
         for u in s["ups"]:
             fields += select("feed"+str(index)+"_"+u["ip"],u["name"]+" · "+u["ip"],
                 [("utility","Utility"),("battery","Battery"),("low","Low battery alarm"),("unknown","Unreachable")],default)
+        fields += select("fault"+str(index),"Synthetic delivery outcome for this phase",
+            [("accepted","Assume accepted"),("readiness_failed","Receiver not ready"),("uncertain","Uncertain transport"),("expired","Deadline expired"),("preflight_failed","Cluster preflight failed"),("guest_barrier_failed","Guest barrier failed")],"accepted")
         fields += '</div>'
     return '<section class="test-card"><h2>Configured topology simulation</h2>'+form(csrf,"topology_simulation",fields,"Simulate topology")+'</section>'
 
@@ -1594,11 +1616,17 @@ def perform(action, f):
         save_config(d)
         return "Automatic protection disabled. Monitoring preference preserved."
     if action == "topology_simulation":
+        required = {prefix+str(i) for i in range(3) for prefix in ("duration","charge","runtime")}
+        required.update("feed"+str(i)+"_"+u["ip"] for i in range(3) for u in d["ups"])
+        optional = {"fault"+str(i) for i in range(3)}
+        if not required.issubset(f) or set(f) - required - optional:
+            fail("Simulation fields do not match the current UPS inventory.")
         phases = []
         for index in range(3):
             k = str(index)
             phases.append(dict(duration=c.number(f["duration"+k],5,3600), charge=c.number(f["charge"+k],0,100),
-                runtime=c.number(f["runtime"+k],0,10080), feeds={u["ip"]:f["feed"+k+"_"+u["ip"]] for u in d["ups"]}))
+                runtime=c.number(f["runtime"+k],0,10080), feeds={u["ip"]:f["feed"+k+"_"+u["ip"]] for u in d["ups"]},
+                outcomes={n["ip"]:f.get("fault"+k,"accepted") for n in d["nodes"]}))
         return testing_save([c.simulate_topology(d, phases)])
     if action == "testing_run":
         return testing_action(c, d, f)
@@ -1943,9 +1971,9 @@ def ui_rpc(action, fields):
             time.sleep(0.25)
 
 
-def rpc(action, fields=None):
+def rpc(action, fields=None, timeout=380):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.settimeout(380)
+        s.settimeout(timeout)
         s.connect(SOCKET)
         data = json.dumps({"action": action, "fields": fields or {}}).encode() + b"\n"
         if len(data) > LIMIT:
@@ -2765,6 +2793,7 @@ def ups_form(csrf, u=None, version="3"):
     fields += (
         '<div class="grid">'
         + select("version", "SNMP version", [("3", "v3"), ("2c", "v2c")], v)
+        + select("driver","Telemetry driver",[("rfc1628","Standard UPS-MIB (default)"),("apc-powernet","APC PowerNet (candidate)"),("cyberpower","CyberPower CPS-MIB (candidate)")],u.get("driver","rfc1628"))
         + field("port", "SNMP port", u.get("port", 161), "number")
         + "</div>"
     )
@@ -2800,6 +2829,7 @@ def ups_form(csrf, u=None, version="3"):
     for key,label in (("charge","Battery charge (%)"),("runtime","Remaining runtime (minutes)"),("max_battery_seconds","Maximum on battery (seconds)")):
         fields += field("ups_threshold_"+key,label,u.get("thresholds",{}).get(key,""),"number",False)
     fields += '</div>'
+    fields += '<p class="muted">Vendor drivers require model/firmware acceptance on isolated equipment. Test the selected profile; there is no automatic fallback or automatic driver change.</p>'
     fields += '<p class="warn">Use read-only access. MD5 and DES are weak legacy algorithms. Only authPriv encrypts readings. Use isolated networks for v2c or unauthenticated SNMP.</p>'
     out = form(csrf, "save_ups", fields, "Save UPS")
     out = out.replace(
@@ -3855,6 +3885,8 @@ class Server(http.server.ThreadingHTTPServer):
         self.config = config
         self.sessions = Sessions()
         self.slots = threading.BoundedSemaphore(8)
+        self.api_lock = threading.Lock()
+        self.api_next = 0.0
 
     def process_request(self, request, address):
         if not self.slots.acquire(False):
@@ -4410,6 +4442,96 @@ def telemetry_response():
     return dict(data, server_time=time.time())
 
 
+def monitoring_admin_epoch(record):
+    if setup_required(record):
+        fail("Complete administrator setup first.")
+    return hashlib.sha256(json.dumps(credential_identity(record)).encode()).hexdigest()
+
+
+def read_monitoring_token(path, owner, gid):
+    with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb") as stream:
+        st=os.fstat(stream.fileno())
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid!=owner or st.st_gid!=gid
+                or stat.S_IMODE(st.st_mode)!=0o640 or st.st_nlink!=1):
+            fail("Unsafe monitoring token record.")
+        raw=stream.read(1025)
+    if len(raw)>1024:
+        fail("Oversized monitoring token record.")
+    data=json.loads(raw)
+    if (not isinstance(data,dict) or set(data)!={"schema","digest","admin_epoch"}
+            or type(data["schema"]) is not int or data["schema"]!=1
+            or not all(isinstance(data[k],str) and re.fullmatch(r"[0-9a-f]{64}",data[k]) for k in ("digest","admin_epoch"))):
+        fail("Invalid monitoring token record.")
+    return data
+
+
+def monitoring_token_record():
+    return read_monitoring_token(WCFG/"monitoring-api.json",0,grp.getgrnam(WEB).gr_gid)
+
+
+def monitoring_authorized(headers):
+    if len(headers)!=1 or not re.fullmatch(r"Bearer [0-9a-f]{64}",headers[0]):
+        return False
+    try:
+        record=monitoring_token_record()
+        return (hmac.compare_digest(record["admin_epoch"],monitoring_admin_epoch(auth_record()))
+                and hmac.compare_digest(record["digest"],hashlib.sha256(headers[0][7:].encode()).hexdigest()))
+    except (OSError,ValueError,TypeError,KeyError):
+        return False
+
+
+def monitoring_api_view(data, now):
+    """Closed read-only projection. Never include raw broker results or secrets."""
+    if not isinstance(data,dict) or not isinstance(data.get("ups"),list) or len(data["ups"])>20:
+        fail("Invalid telemetry response.")
+    def bounded(v,maximum):
+        return v if type(v) is int and 0<=v<=maximum else None
+    def flag(v):
+        return v if type(v) is bool else None
+    t=data.get("telemetry")
+    t=t if isinstance(t,dict) else {}
+    at=t.get("at")
+    poll=data.get("poll")
+    fresh=(data.get("monitor") is True and type(at) in (int,float)
+           and type(poll) is int and 5<=poll<=60 and 0<=now-at<max(25,poll*3+10))
+    devices=[]
+    seen=set()
+    for u in data["ups"]:
+        address=str(ipaddress.IPv4Address(u["ip"]))
+        if address in seen:
+            fail("Duplicate telemetry address.")
+        seen.add(address)
+        name=u.get("name")
+        if not isinstance(name,str) or len(name)>80 or not name.isprintable():
+            fail("Invalid telemetry name.")
+        driver=u.get("driver","rfc1628")
+        if driver not in ("rfc1628","apc-powernet","cyberpower"):
+            fail("Invalid telemetry driver.")
+        reading=t.get("readings",{}).get(address) if fresh and isinstance(t.get("readings"),dict) else None
+        metrics=t.get("metrics",{}).get(address) if fresh and isinstance(t.get("metrics"),dict) else None
+        if not isinstance(reading,dict):
+            reading=None
+        else:
+            selected={k:bounded(reading.get(k),maximum) for k,maximum in
+                      (("battery_status",4),("seconds",2**53-1),("runtime",10080),("charge",100),("source",7))}
+            if (any(v is None for v in selected.values()) or selected["battery_status"] not in (2,3,4)
+                    or selected["source"] not in (2,3,4,5,6,7)
+                    or selected["source"]==3 and selected["seconds"]>0):
+                reading=None
+            else:
+                reading=selected
+        if reading is None or not isinstance(metrics,dict):
+            metrics=None
+        else:
+            metrics={key:bounded(metrics.get(key),maximum) for key,maximum in
+                     (("input_voltage",1000),("output_voltage",1000),("load",200))}
+        devices.append(dict(ip=address,name=name,driver=driver,reading=reading,metrics=metrics))
+    return dict(schema=1,server_time=now,observed_at=at if fresh else None,
+                telemetry="fresh" if fresh else "stopped" if data.get("monitor") is False else "stale",
+                monitoring=flag(data.get("monitor")),firewall=flag(data.get("firewall")),
+                protection_authorized=flag(data.get("protection")),devices=devices)
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     server_version = "PVEUPS"
     sys_version = ""
@@ -4417,14 +4539,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def send(self, body, status=200, cookie=None, attachment=None, plain=False, location=None):
+    def send(self, body, status=200, cookie=None, attachment=None, plain=False, location=None, json_body=False):
         data = body.encode()
         self.send_response(status)
         if location:
             self.send_header("Location", location)
         self.send_header(
             "Content-Type",
-            "text/plain; charset=utf-8" if attachment or plain else "text/html; charset=utf-8",
+            "application/json; charset=utf-8" if json_body else "text/plain; charset=utf-8" if attachment or plain else "text/html; charset=utf-8",
         )
         if attachment:
             self.send_header("Content-Disposition", 'attachment; filename="' + attachment + '"')
@@ -4496,7 +4618,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 cookie=cookie,
             )
 
+    def monitoring_status(self):
+        def reply(data,status=200):
+            return self.send(json.dumps(data,allow_nan=False),status,json_body=True)
+        if not self.valid_host():
+            return reply({"error":"invalid_host"},400)
+        if not monitoring_authorized(self.headers.get_all("Authorization",[])):
+            return reply({"error":"unauthorized"},401)
+        if not self.server.api_lock.acquire(False):
+            return reply({"error":"rate_limited"},429)
+        try:
+            now=time.monotonic()
+            if now<self.server.api_next:
+                return reply({"error":"rate_limited"},429)
+            self.server.api_next=now+5
+            try:
+                data=rpc("telemetry",{},timeout=15)
+                return reply(monitoring_api_view(data,time.time()))
+            except (OSError,ValueError,TypeError,KeyError):
+                return reply({"error":"telemetry_unavailable"},503)
+        finally:
+            self.server.api_lock.release()
+
     def do_GET(self):
+        if self.path == "/api/v1/status":
+            return self.monitoring_status()
         if self.path == "/favicon.svg":
             if not self.valid_host():
                 return self.send("Invalid Host", 400)
@@ -4640,12 +4786,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.headers.get("Content-Type", "").split(";")[0] != "application/x-www-form-urlencoded":
             return self.send("Unsupported form encoding", 415)
         try:
-            f = urllib.parse.parse_qs(
-                raw.decode(), keep_blank_values=True, max_num_fields=32, strict_parsing=True
-            )
-            if any(len(v) != 1 for v in f.values()):
-                raise ValueError()
-            f = {k: v[0] for k, v in f.items()}
+            f = parse_action_form(raw, self.path)
         except (ValueError, UnicodeError):
             return self.send("Invalid form", 400)
         if self.path == "/login":

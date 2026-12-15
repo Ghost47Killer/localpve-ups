@@ -221,3 +221,7 @@ UI tranche 4: settings section jump buttons, focused keyboard-accessible card na
 UI regression remediation: synchronized history_view authoring module with bundled runtime, updated browser selector to renamed range link and added authenticated zoom/reset/pan, no-extra-query, mobile-width, dependency-status and settings-focus checks. Previous regression failed on old label and stale module; new exact-head CI required. No tests suppressed.
 
 UI follow-up: regression reached new zoom assertions successfully, then timed out on feed status after returning from a different page. Immediate refresh on dashboard/UPS navigation and tab visibility restoration, with a bounded 15-second browser assertion. No power action or polling authorization change. Exact-head verification pending.
+
+## MS-03–05 integration checkpoint
+
+MS-02 merged to main after exact-head push and PR regressions passed. This branch integrates maintenance lifecycle safeguards, notification runtime removal, dual-signed key rotation, extended synthetic simulation, paged raw history export, explicit APC/CyberPower candidate profiles and a scoped monitoring API. Remaining work includes safe v2 full removal/re-enrollment, exact historical replay, NUT support, and independent/installed/physical acceptance. No production promotion or live equipment commands.

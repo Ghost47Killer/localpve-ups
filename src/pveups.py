@@ -986,6 +986,7 @@ def snmp_token(v):
 
 
 def profile(u):
+    ups_driver(u)
     number(u.get("port", 161), 1, 65535)
     if u["version"] == "2c":
         return {"defVersion": "2c", "defCommunity": snmp_token(u["community"])}
@@ -1006,7 +1007,7 @@ def profile(u):
     return lines
 
 
-def snmp(u, oids, numeric=True):
+def snmp(u, oids, numeric=True, raw_ticks=False):
     with tempfile.TemporaryDirectory(prefix="pveups-snmp-") as d:
         conf = Path(d) / "snmp.conf"
         lines = profile(u)
@@ -1031,6 +1032,7 @@ def snmp(u, oids, numeric=True):
                 u["version"],
                 *security,
                 "-Oqve",
+                *(["-Ot"] if raw_ticks else []),
                 "-t",
                 "2",
                 "-r",
@@ -1055,9 +1057,79 @@ def snmp(u, oids, numeric=True):
         return out
 
 
+# BEGIN MODULE ups_drivers.py
+"""Explicit read-only vendor UPS adapters; no automatic fallback or power command.
+
+PowerNet-MIB (APC) and CPS-MIB (CyberPower), read-only scalar objects.
+TimeTicks are centiseconds. Only unambiguous online/on-battery states
+and known normal/low battery statuses are translated.
+"""
+
+UPS_DRIVERS = ("rfc1628", "apc-powernet", "cyberpower")
+VENDOR_PREFIXES = {"apc-powernet": ".1.3.6.1.4.1.318.1.1.1.",
+                   "cyberpower": ".1.3.6.1.4.1.3808.1.1.1."}
+
+
+def ups_driver(ups):
+    name=ups.get("driver","rfc1628")
+    if name not in UPS_DRIVERS:
+        raise RuntimeError("Unsupported UPS telemetry driver.")
+    return name
+
+
+def vendor_oids(driver):
+    prefix=VENDOR_PREFIXES[driver]
+    runtime="2.2.3" if driver=="apc-powernet" else "2.2.4"
+    return [prefix+oid+".0" for oid in ("2.1.1","2.1.2",runtime,"2.2.1","4.1.1")]
+
+
+def vendor_reading(driver,values,validate):
+    if driver not in VENDOR_PREFIXES or not isinstance(values,(tuple,list)) or len(values)!=5:
+        raise RuntimeError("Incomplete vendor UPS reading.")
+    if any(type(v) is not int or not 0<=v<4294967295 for v in values):
+        raise RuntimeError("Invalid or sentinel vendor UPS value.")
+    status,elapsed,runtime,charge,output=values
+    # APC fault and absent-battery, and CyberPower absent-battery, are
+    # NOT the RFC1628 depleted enum. Do not silently translate them.
+    if status not in (2,3) or output not in (2,3):
+        raise RuntimeError("Vendor UPS state is ambiguous or unsupported.")
+    if status==2 and charge==0:
+        raise RuntimeError("Zero capacity with normal status may be unsupported.")
+    if output==2 and elapsed:
+        raise RuntimeError("Vendor utility state contradicts battery elapsed time.")
+    return validate(dict(battery_status=status,seconds=elapsed//100,
+                         runtime=runtime//6000,charge=charge,source=3 if output==2 else 5))
+
+
+def vendor_metric_specs(driver):
+    prefix=VENDOR_PREFIXES[driver]
+    scale=1 if driver=="apc-powernet" else 10
+    return [(name,prefix+oid+".0",factor,maximum) for name,oid,factor,maximum in
+            (("input_voltage","3.2.1",scale,1000),("output_voltage","4.2.1",scale,1000),
+             ("load","4.2.3",1,200))]
+# END MODULE ups_drivers.py
+
+
 def read_ups(u):
+    driver=ups_driver(u)
+    if driver!="rfc1628":
+        return vendor_reading(driver,snmp(u,vendor_oids(driver),raw_ticks=True),validate_reading)
     r = dict(zip(OIDS, snmp(u, [PREFIX + s + ".0" for s in OIDS.values()])))
     return validate_reading(r)
+
+
+def discover_ups_drivers(u, reader=None):
+    """Explicit read-only probe of supported scalar contracts, no selection."""
+    reader=read_ups if reader is None else reader
+    result={}
+    for driver in UPS_DRIVERS:
+        try:
+            reading=reader(dict(u,driver=driver))
+            result[driver]=dict(status="readable",reading=reading)
+        except Exception:
+            result[driver]=dict(status="unavailable")
+    return dict(selected=ups_driver(u),profiles=result,configuration_changed=False,
+                physical_acceptance=False)
 
 
 
@@ -4135,13 +4207,16 @@ def scoped_plan(c, state, readings, clock, recovery_blocked=False):
 # BEGIN MODULE simulator.py
 """Synthetic timeline using the shared, side-effect-free scoped planner."""
 
+SIMULATION_OUTCOMES = ("accepted", "readiness_failed", "uncertain", "expired", "preflight_failed", "guest_barrier_failed")
+
+
 def simulate_topology(config, phases):
-    """Predict shutdown intent only; all simulated deliveries are assumed accepted.
+    """Predict shutdown intent with optional explicit synthetic outcomes.
 
     No live SSH/SNMP, subprocesses, state files, clock or global monkeypatches.
     """
-    if not 1 <= len(phases) <= 3:
-        raise ValueError("Use one to three simulation phases.")
+    if not 1 <= len(phases) <= 12:
+        raise ValueError("Use one to twelve simulation phases.")
     addresses = {u["ip"] for u in config["ups"]}
     if not addresses or not config["nodes"] or len(addresses)>20 or len(config["nodes"])>32:
         raise ValueError("Configure UPS devices and nodes before simulating.")
@@ -4149,19 +4224,25 @@ def simulate_topology(config, phases):
     poll = c["poll"]
     if type(poll) is not int or not 5 <= poll <= 60:
         raise ValueError("Invalid simulation poll.")
+    targets_known = {n["ip"] for n in config["nodes"]}
     # Validate all inputs before evaluating any phase.
     for phase in phases:
-        if (not isinstance(phase,dict) or set(phase)!={"duration","charge","runtime","feeds"}
+        if (not isinstance(phase,dict) or not {"duration","charge","runtime","feeds"} <= set(phase) <= {"duration","charge","runtime","feeds","outcomes"}
                 or type(phase["duration"]) is not int or not 5<=phase["duration"]<=3600
                 or type(phase["charge"]) is not int or not 0<=phase["charge"]<=100
                 or type(phase["runtime"]) is not int or not 0<=phase["runtime"]<=10080
                 or not isinstance(phase["feeds"],dict) or set(phase["feeds"])!=addresses
                 or any(v not in ("utility","battery","low","unknown") for v in phase["feeds"].values())):
             raise ValueError("Invalid simulated phase.")
+        outcomes = phase.get("outcomes", {})
+        if (not isinstance(outcomes,dict) or not set(outcomes) <= targets_known
+                or any(value not in SIMULATION_OUTCOMES for value in outcomes.values())):
+            raise ValueError("Invalid simulated delivery outcome.")
+    battery_since = {}
     state = {"history":{}, "sent":None}
     elapsed = 0
-    events = ["SIMULATION ONLY — starts with a fresh incident state; assumes every planned delivery is accepted instantly.",
-              "Real receiver, guest barrier, quorum, runtime reserve, deadline and network behavior are not simulated."]
+    events = ["SIMULATION ONLY — starts with a fresh incident state; delivery outcomes are injected, not observed.",
+              "Actual receiver timing, guest barriers, quorum, runtime reserve and deadlines are not simulated. Every injected result holds the scope until simulated recovery; automatic retry timing is deliberately not modeled."]
     count = 0
     for index, phase in enumerate(phases,1):
         ticks = (phase["duration"]+poll-1)//poll
@@ -4170,8 +4251,15 @@ def simulate_topology(config, phases):
             readings=[]
             for address, source in sorted(phase["feeds"].items()):
                 r = None
+                if source == "utility":
+                    battery_since.pop(address, None)
+                elif source == "unknown":
+                    # Unknown does not prove recovery or reset the outage clock.
+                    pass
+                else:
+                    battery_since.setdefault(address, elapsed)
                 if source != "unknown":
-                    r = dict(source=3 if source=="utility" else 5, seconds=0 if source=="utility" else tick*poll,
+                    r = dict(source=3 if source=="utility" else 5, seconds=0 if source=="utility" else elapsed-battery_since[address],
                              battery_status=3 if source=="low" else 2,
                              charge=100 if source=="utility" else phase["charge"],
                              runtime=120 if source=="utility" else phase["runtime"])
@@ -4192,7 +4280,11 @@ def simulate_topology(config, phases):
                     if reasons and len(events)<96:
                         events.append("Trigger: "+"; ".join(reasons)[:600])
                 for n in targets:
-                    state["node_scopes"][n["ip"]]["sent"]=True
+                    address=n["ip"]
+                    outcome=phase.get("outcomes",{}).get(address,"accepted")
+                    if len(events)<96:
+                        events.append("Synthetic delivery "+address+": "+outcome.replace("_"," ")+" (not physical evidence)")
+                    state["node_scopes"][address]["sent"]=True
                 for name in groups:
                     state["cluster_scopes"][name]["sent"]=True
             elapsed += poll
@@ -4924,15 +5016,15 @@ def rollback_install(files, units, dirs, forwarding):
 
 def local_read_metrics(u):
     metrics = {}
-    for name, oid in [
-        ("input_voltage", "3.3.1.3.1"),
-        ("output_voltage", "4.4.1.2.1"),
-        ("load", "4.4.1.5.1"),
-    ]:
+    driver=ups_driver(u)
+    specs = [(name,PREFIX+oid,1,maximum) for name,oid,maximum in
+             (("input_voltage","3.3.1.3.1",1000),("output_voltage","4.4.1.2.1",1000),
+              ("load","4.4.1.5.1",200))] if driver=="rfc1628" else vendor_metric_specs(driver)
+    for name, oid, scale, maximum in specs:
         try:
-            values = snmp(u, [PREFIX + oid])
-            if values and isinstance(values[0], int) and values[0] >= 0:
-                metrics[name] = values[0]
+            values = snmp(u, [oid])
+            if values and type(values[0]) is int and 0<=values[0]<=maximum*scale:
+                metrics[name] = values[0]//scale
         except Exception:
             pass
     return metrics
@@ -5067,6 +5159,10 @@ def web_test_ups(a):
     u = next(x for x in d["ups"] if x["ip"] == ip(a))
     r = read_ups(u)
     say("UPS " + a + " reachable: " + json.dumps(r, indent=2))
+    if ups_driver(u)!="rfc1628":
+        say("Selected vendor driver: "+ups_driver(u))
+        say(json.dumps(local_read_metrics(u),indent=2))
+        return
     for name, oid in [
         ("Manufacturer", "1.1.0"),
         ("Model", "1.2.0"),
@@ -5537,6 +5633,16 @@ def main():
         web_test_ups(args[0])
     elif cmd == "web-test-all-ups":
         local_test_all_ups()
+    elif cmd == "discover-ups-drivers":
+        if len(args)!=1 or os.getuid()!=pwd.getpwnam(MON).pw_uid:
+            fail("Run read-only discovery as the isolated monitor account.")
+        d=json.loads((CFG/"config.json").read_text())
+        if d.get("protection") is not False or d.get("authorization"):
+            fail("Disarm protection before optional multi-driver discovery.")
+        selected=[u for u in d["ups"] if u["ip"]==ip(args[0])]
+        if len(selected)!=1:
+            fail("Select one configured UPS.")
+        say(json.dumps(discover_ups_drivers(selected[0]),indent=2))
     elif cmd == "web-probe-ups":
         raw = sys.stdin.read(8193)
         if len(raw) > 8192:

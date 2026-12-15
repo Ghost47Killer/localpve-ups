@@ -20,6 +20,23 @@ import time
 
 ROOT=Path(__file__).resolve().parents[1]
 BACKUPS=Path("/var/lib/pveups-host-migration")
+MAINTENANCE_LOCK=Path("/run/pveups-host-maintenance.lock")
+
+
+@contextlib.contextmanager
+def maintenance_lock(path=None, owner=0):
+    """Serialize all current host console migration and retirement commands."""
+    path = MAINTENANCE_LOCK if path is None else path
+    parent = path.parent.lstat()
+    if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != owner or parent.st_mode & 0o022:
+        raise ValueError("Unsafe host maintenance lock directory.")
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "rb") as stream:
+        st = os.fstat(stream.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != owner or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) != 0o600:
+            raise ValueError("Unsafe host maintenance lock.")
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
 
 
 def drain_sample(run):
@@ -176,7 +193,7 @@ class Host:
                     host_pin=self.ticket["host_pin"],ledger_unresolved=result["ledger_unresolved"])
 
     def execute(self,action):
-        with self.lock():
+        with maintenance_lock(), self.lock():
             if os.path.lexists(Path("/var/lib/pveups-host-v2/retirement.json")):
                 raise ValueError("Receiver retirement recorded; old migration tickets cannot restore access.")
             a=self.adapter()
