@@ -58,3 +58,35 @@ P0 integrated migration rehearsal: private disposable controller and host trees 
 ## Interrupted preparation and ledger capacity
 
 P0 pre-journal recovery and ledger diagnostics: fixture-only explicit abort acquires controller and host locks, requires no host journal, exact untouched v1 files and matching optional orphaned backup, verified drain/policy and independent v1 check, consumes the old controller revision and keeps disarm. No backup or ledger deletion. Five additional rehearsal tests. Candidate v2 ledger exposes capacity, remaining entries, 80% warning, full and unresolved counts via local verifier; stricter timestamp range and write count validation. Three protocol tests cover full-ledger refusal after expiry, duplicate ACK without execution, warning and corrupt timestamps. No automatic expiry eviction, no live console activation, and no rotation/reconciliation CLI yet. Full CI required; no deployment.
+
+## Production-intended console workflow (unvalidated candidate)
+
+Post-audit checkpoint: actual console-to-console maintenance and migration commands added, not a fixture-only tranche. Controller begins against matching installed candidate, existing locks/idle/disarmed/fresh utility, pins and route, stores digest-bound ticket and persistent fence; host console adapter uses actual managed paths, exact reviewed bytes, key revocation, drain checks, effective v1/v2 local policy, durable backup and phase journal, explicit rollback or untouched inspection; controller finalization requires trusted host receipt and two actual read-only pinned SSH verifications, updates protocol/revision atomically and leaves protection disarmed. Ticket/receipt are operator-mediated, not signed remote attestation; independent confirmation of active fence and resolved remote jobs is mandatory. No general remote root channel. Console tools are run from reviewed checkout, not yet bundled into installer/menu; no live execution or production promotion. Existing CI retained; no additional fixture-only tests per owner direction. Commit 44 full CI failed one existing stage default case (KeyError deadline); corrected to existing 180s default in authoring source and bundle. Codex pinned 5b19a65b; new code requires review and test-environment acceptance.
+
+After installing the matching candidate in the disposable test environment, disarm protection, confirm fresh utility and no unresolved operations. On the controller, run from the reviewed checkout as a normal sudo administrator:
+
+```sh
+sudo python3 -I tools/controller-receiver-maintenance.py begin HOST_IPV4 --confirm
+sudo python3 -I tools/controller-receiver-maintenance.py status
+```
+
+Transfer the JSON envelope privately through the trusted consoles. On the intended Proxmox host, independently confirm the matching controller fence remains active and no remote jobs are outstanding. Run the following as root on the host console, pasting the envelope to stdin and ending input:
+
+```sh
+python3 -I tools/host-receiver-migration.py migrate --confirm-controller-fence
+```
+
+If interrupted, leave the controller fenced. Inspect or explicitly rollback using the same ticket and console confirmation:
+
+```sh
+python3 -I tools/host-receiver-migration.py inspect --confirm-controller-fence
+python3 -I tools/host-receiver-migration.py rollback --confirm-controller-fence
+```
+
+A terminal host action prints a JSON receipt. Transfer the actual receipt from the trusted host console back to the controller; do not fabricate it or use a stale ticket. The controller checks the matching identity, phase and resolved ledger, configuration, and pinned receiver before and after publishing the selected protocol:
+
+```sh
+sudo python3 -I tools/controller-receiver-maintenance.py finish --confirm-host-console
+```
+
+Protection remains off. Do not attempt migration on real equipment before independent audit and acceptance. The digest binds the handoff but is not a remotely authenticated attestation. A trusted administrator must maintain exclusive custody of both consoles; never use the old host ticket once the controller fence has been released. Older installed updater utilities must not be used to bypass the fence. If a local check fails, stop and inspect both consoles, do not delete the fence or ledger.

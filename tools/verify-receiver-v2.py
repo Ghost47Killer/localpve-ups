@@ -55,22 +55,24 @@ def sudo_query(runner, arguments, allowed):
         raise VerificationRefused("Unexpected sudo permission query result.")
 
 
-def verify_sudo(runner, legacy):
+def verify_sudo(runner, legacy, version=2):
     if len(legacy) != 6 or legacy[0] != "/usr/bin/systemctl poweroff" or not legacy[1].startswith("/usr/bin/systemd-run "):
         raise VerificationRefused("Unreviewed legacy command inventory.")
-    expected = [HELPER + ' ""', *legacy[2:]]
+    if version not in (1, 2):
+        raise VerificationRefused("Unexpected receiver version.")
+    expected = [HELPER + ' ""', *legacy[2:]] if version == 2 else list(legacy)
     if runner([VISUDO, "-c"]).returncode != 0:
         raise VerificationRefused("Invalid system sudoers configuration.")
     listing = runner([SUDO, "-n", "-l", "-U", USER])
     if listing.returncode != 0:
         raise VerificationRefused("Cannot inspect effective sudo permissions.")
     exact_listing(listing.stdout, expected)
-    sudo_query(runner, [HELPER], True)
-    for command in legacy[2:]:
+    sudo_query(runner, [HELPER], version == 2)
+    for command in (legacy[2:] if version == 2 else legacy):
         sudo_query(runner, command.split(), True)
     denied = [
         [HELPER, "unexpected-argument"],
-        *[command.split() for command in legacy[:2]],
+        *([command.split() for command in legacy[:2]] if version == 2 else []),
         ["/usr/bin/systemctl", "reboot"],
         ["/usr/bin/systemctl", "poweroff", "--force"],
         ["/bin/sh"],
@@ -130,7 +132,7 @@ def checked(runner, command):
     return result.stdout.strip()
 
 
-def inspect_host(source, target, host_pin, key_pin, *, revoked):
+def inspect_host(source, target, host_pin, key_pin, *, revoked, version=2):
     c = runpy.run_path(str(ROOT / "src/pveups.py"))
     c["root"]()
     c["host_only"]()
@@ -163,17 +165,26 @@ def inspect_host(source, target, host_pin, key_pin, *, revoked):
         absent(p)
     for directory in (c["SHELL"].parent, c["RULE"].parent):
         pre["owned"](directory, 0, True)
-    for path, mode, name in (
-        (c["SHELL"], 0o755, "pveups-receiver"),
-        (c["RULE"], 0o440, "pveups-v2.sudoers"),
-        (Path(HELPER), 0o755, "pveups-receiver-v2-root"),
-    ):
-        exact_file(path, mode, read, generated[name].encode())
+    if version == 2:
+        for path, mode, name in (
+            (c["SHELL"], 0o755, "pveups-receiver"),
+            (c["RULE"], 0o440, "pveups-v2.sudoers"),
+            (Path(HELPER), 0o755, "pveups-receiver-v2-root"),
+        ):
+            exact_file(path, mode, read, generated[name].encode())
+    elif version == 1:
+        exact_file(c["SHELL"], 0o755, read, c["RECEIVER"].encode())
+        exact_file(c["RULE"], 0o440, read, c["SUDO_RULE"].encode())
+        absent(Path(HELPER))
+    else:
+        raise VerificationRefused("Unknown receiver protocol.")
     ledger = Path("/var/lib/pveups-host-v2")
-    check_directory(ledger, 0o700)
-    records = protocol["read_ledger"](ledger / "requests.json", 0)
-    if os.path.lexists(ledger / "requests.lock"):
-        exact_file(ledger / "requests.lock", 0o600, read)
+    records = {}
+    if version == 2 or os.path.lexists(ledger):
+        check_directory(ledger, 0o700)
+        records = protocol["read_ledger"](ledger / "requests.json", 0)
+        if os.path.lexists(ledger / "requests.lock"):
+            exact_file(ledger / "requests.lock", 0o600, read)
     checked(local_runner, [SSHD, "-t"])
     effective = checked(local_runner, [SSHD, "-T", "-C",
                         f"user={USER},host={source},addr={source},laddr={target},lport=22"])
@@ -186,7 +197,7 @@ def inspect_host(source, target, host_pin, key_pin, *, revoked):
               if line.split(":", 1)[0] == USER]
     if len(shadow) != 1 or not shadow[0].startswith("!"):
         raise VerificationRefused("Receiver password is not locked.")
-    verify_sudo(local_runner, c["SUDO_COMMANDS"])
+    verify_sudo(local_runner, c["SUDO_COMMANDS"], version)
     checked(local_runner, ["/bin/sh", "-n", str(c["SHELL"])])
     if checked(local_runner, ["/usr/bin/timedatectl", "show", "-p", "NTPSynchronized", "--value"]) != "yes":
         raise VerificationRefused("Host clock synchronization not confirmed.")

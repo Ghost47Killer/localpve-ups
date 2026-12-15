@@ -47,6 +47,10 @@ class FixtureHostFiles:
         if self.root == Path("/") or self.root.resolve() != self.root:
             raise FileMigrationRefused("Expected a private disposable host tree.")
         self._directory(self.root, private=True)
+        self._initialize(old, new, enrollment, guard, drain, verify,
+                         self.root / "migration-backup.json")
+
+    def _initialize(self, old, new, enrollment, guard, drain, verify, snapshot):
         if set(old) != {"key", "shell", "rule", "marker"} or set(new) != {"shell", "rule", "helper"}:
             raise FileMigrationRefused("Unexpected artifact inventory.")
         if any(type(x) is not bytes or not 0 < len(x) <= LIMIT
@@ -54,7 +58,7 @@ class FixtureHostFiles:
             raise FileMigrationRefused("Invalid reviewed artifact bytes.")
         self.old, self.new = dict(old), dict(new)
         self.guard_callback, self.drain_callback, self.verify_callback = guard, drain, verify
-        self.snapshot = self.root / "migration-backup.json"
+        self.snapshot = snapshot
         self.ledger = self.root / "var/lib/pveups-host-v2"
         self.backup_bytes = json.dumps({
             "enrollment": base64.b64encode(enrollment).decode(),

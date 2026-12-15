@@ -1501,7 +1501,7 @@ def stage_window(config, nodes, cluster_mode, cluster_settings):
     windows = [POWEROFF_WINDOW]
     for name in {n.get("cluster", "") for n in nodes}:
         if name and cluster_mode(config, name) == "coordinated":
-            windows.append(cluster_settings(config, name)["deadline"] + POWEROFF_WINDOW)
+            windows.append(cluster_settings(config, name).get("deadline", 180) + POWEROFF_WINDOW)
     return max(windows)
 
 
@@ -3843,6 +3843,16 @@ def main():
         native = cmd == "manual-cluster-native-internal"
         say(json.dumps(run_manual_operation(d, members, "manual_native_cluster" if native else "manual_cluster",
             lambda config, journal: manual_cluster(config, args[0], native=native))))
+    elif cmd == "receiver-maintenance-verify-internal":
+        # Read-only verification of the explicitly selected protocol, without
+        # changing configuration or sending either power verb.
+        if len(args) != 2 or args[1] not in ("1", "2"):
+            fail("Expected enrolled address and receiver protocol.")
+        d = json.loads((CFG / "config.json").read_text())
+        matches = [n for n in d["nodes"] if n["ip"] == ip(args[0])]
+        if len(matches) != 1:
+            fail("Expected one enrolled receiver.")
+        say(verify_node(dict(matches[0], receiver_protocol=int(args[1]))))
     elif cmd == "verify-cluster":
         d = json.loads((CFG / "config.json").read_text())
         name = args[0]

@@ -41,7 +41,7 @@ def stage_window(config, nodes, cluster_mode, cluster_settings):
     windows = [POWEROFF_WINDOW]
     for name in {n.get("cluster", "") for n in nodes}:
         if name and cluster_mode(config, name) == "coordinated":
-            windows.append(cluster_settings(config, name)["deadline"] + POWEROFF_WINDOW)
+            windows.append(cluster_settings(config, name).get("deadline", 180) + POWEROFF_WINDOW)
     return max(windows)
 
 
