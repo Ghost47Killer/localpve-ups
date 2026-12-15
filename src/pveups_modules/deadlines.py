@@ -236,3 +236,56 @@ def retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts=None
                 "retry_stage_cutoff", records[n["ip"]]["stage_cutoff"])
             if attempts.get(n["ip"]) == 2 else records[n["ip"]]["stage_cutoff"]
             for n in targets}
+
+
+def deadline_diagnostics(config, state, telemetry, clock, boot):
+    """Bounded display-only projection of retained decision limits.
+
+    Never used for admission, power authority or a promise of remaining battery
+    runtime. Refuse a mixed telemetry/decision generation, boot or stale poll.
+    """
+    def finite(v):
+        return type(v) in (int,float) and math.isfinite(v)
+    if config.get("protection") is not True or not config.get("authorization"):
+        return {"status":"disarmed","nodes":{}}
+    prior=state.get("battery_cutoff_checkpoint",{})
+    sampled=telemetry.get("sample_started")
+    tick=prior.get("mono")
+    if (telemetry.get("generation")!=config.get("generation") or telemetry.get("boot_id")!=boot
+            or state.get("battery_cutoff_boot")!=boot or prior.get("boot")!=boot
+            or prior.get("reliable") is not True or not all(finite(v) for v in (clock,sampled,tick))
+            or not 0<=sampled<=tick<=clock or clock-sampled>max(25,config["poll"]*3+10)):
+        return {"status":"unavailable","nodes":{}}
+    records=state.get("battery_cutoffs",{})
+    nodes={}
+    def seconds(value):
+        if value is None:
+            return None
+        if not finite(value):
+            raise ValueError("Invalid retained cutoff.")
+        return min(86400,max(0,math.floor(value-clock)))
+    for node in config["nodes"]:
+        address=node["ip"]
+        scope=state.get("node_scopes",{}).get(address,{})
+        if scope.get("authorization")!=config["authorization"]:
+            continue
+        rec=records.get(address)
+        if not isinstance(rec,dict):
+            continue
+        policy,selected=node_policy(config,node)
+        feeds=rec.get("feed_cutoffs",{})
+        if not isinstance(feeds,dict):
+            continue
+        assigned=selected or {u["ip"] for u in config["ups"]}
+        estimate=rec.get("cutoff")
+        stage=rec.get("stage_cutoff")
+        positive=rec.get("positive_cutoff")
+        retry=rec.get("retry_stage_cutoff")
+        nodes[address]=dict(policy=policy.get("ups_policy","any"), battery_seconds=seconds(estimate),
+                            positive_seconds=seconds(positive),stage_seconds=seconds(stage),
+                            retry_stage_seconds=seconds(retry),
+                            feeds={a:seconds(feeds[a]["cutoff"]) for a in sorted(assigned) if a in feeds},
+                            emergency_estimate=estimate is not None and estimate<=sampled and
+                                positive is None and rec.get("positive_estimate") is False)
+    return {"status":"retained_estimates","nodes":nodes}
+

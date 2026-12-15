@@ -170,3 +170,7 @@ Draft PR #7, dev/v1.0.3-reliability. Prior correction commits 52161b4, 1b9f386 a
 
 ## Remediation continuation — receiver capacity / trusted bootstrap
 Exact checkpoint 1770203 passed push CI (run 49639975283). Subsequent receiver archival retains retired IDs permanently while compacting only accepted old records, and a console-only pinned predecessor bootstrap transition preserves existing signed trust. Verify new final-head CI and independent Codex audit. Uncertain receiver ledger entries remain retained for independent reconciliation; no production or lab physical tests have been performed. PR #7 remains draft; no release marker promotion.
+
+
+## Final code-level audit tranche
+Added explicit unresolved receiver disposition, separated incident storage/recovery/admission/evidence from orchestration, and display-only timing/startup diagnostics. Last confirmed full CI checkpoint ba31897. Verify exact new head regressions; independent Codex review and actual privileged disposable system acceptance are still required. No merge, release promotion, live equipment changes or automatic rearm.

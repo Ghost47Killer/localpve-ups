@@ -1780,6 +1780,58 @@ def retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts=None
                 "retry_stage_cutoff", records[n["ip"]]["stage_cutoff"])
             if attempts.get(n["ip"]) == 2 else records[n["ip"]]["stage_cutoff"]
             for n in targets}
+
+
+def deadline_diagnostics(config, state, telemetry, clock, boot):
+    """Bounded display-only projection of retained decision limits.
+
+    Never used for admission, power authority or a promise of remaining battery
+    runtime. Refuse a mixed telemetry/decision generation, boot or stale poll.
+    """
+    def finite(v):
+        return type(v) in (int,float) and math.isfinite(v)
+    if config.get("protection") is not True or not config.get("authorization"):
+        return {"status":"disarmed","nodes":{}}
+    prior=state.get("battery_cutoff_checkpoint",{})
+    sampled=telemetry.get("sample_started")
+    tick=prior.get("mono")
+    if (telemetry.get("generation")!=config.get("generation") or telemetry.get("boot_id")!=boot
+            or state.get("battery_cutoff_boot")!=boot or prior.get("boot")!=boot
+            or prior.get("reliable") is not True or not all(finite(v) for v in (clock,sampled,tick))
+            or not 0<=sampled<=tick<=clock or clock-sampled>max(25,config["poll"]*3+10)):
+        return {"status":"unavailable","nodes":{}}
+    records=state.get("battery_cutoffs",{})
+    nodes={}
+    def seconds(value):
+        if value is None:
+            return None
+        if not finite(value):
+            raise ValueError("Invalid retained cutoff.")
+        return min(86400,max(0,math.floor(value-clock)))
+    for node in config["nodes"]:
+        address=node["ip"]
+        scope=state.get("node_scopes",{}).get(address,{})
+        if scope.get("authorization")!=config["authorization"]:
+            continue
+        rec=records.get(address)
+        if not isinstance(rec,dict):
+            continue
+        policy,selected=node_policy(config,node)
+        feeds=rec.get("feed_cutoffs",{})
+        if not isinstance(feeds,dict):
+            continue
+        assigned=selected or {u["ip"] for u in config["ups"]}
+        estimate=rec.get("cutoff")
+        stage=rec.get("stage_cutoff")
+        positive=rec.get("positive_cutoff")
+        retry=rec.get("retry_stage_cutoff")
+        nodes[address]=dict(policy=policy.get("ups_policy","any"), battery_seconds=seconds(estimate),
+                            positive_seconds=seconds(positive),stage_seconds=seconds(stage),
+                            retry_stage_seconds=seconds(retry),
+                            feeds={a:seconds(feeds[a]["cutoff"]) for a in sorted(assigned) if a in feeds},
+                            emergency_estimate=estimate is not None and estimate<=sampled and
+                                positive is None and rec.get("positive_estimate") is False)
+    return {"status":"retained_estimates","nodes":nodes}
 # END MODULE deadlines.py
 
 
@@ -3900,8 +3952,16 @@ def monitor():
 
     with open(STATE / "monitor.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        started=time.monotonic()
         reconcile_automatic_startup()
         reconcile_manual_startup()
+        elapsed=time.monotonic()-started
+        LOG.info("Startup evidence reconciliation completed in %.3f seconds",elapsed)
+        try:
+            save_state(dict(generation=c.get("generation"),boot_id=coordinator_boot(),
+                            at=time.time(),elapsed_ms=round(elapsed*1000)),"startup-status.json")
+        except (OSError,ValueError,RuntimeError):
+            LOG.warning("Optional startup timing report unavailable.")
         monitor_loop(c, armed)
 
 
@@ -4603,7 +4663,8 @@ def operation_lock_busy(path):
 def local_telemetry():
     p = STATE / "telemetry.json"
     data = json.loads(p.read_text()) if p.is_file() else {}
-    generation = json.loads((CFG / "config.json").read_text()).get("generation")
+    config = json.loads((CFG / "config.json").read_text())
+    generation = config.get("generation")
     if data.get("generation") != generation:
         data = {}
     p = STATE / "metrics.json"
@@ -4626,7 +4687,19 @@ def local_telemetry():
     except (OSError, ValueError, TypeError, KeyError):
         pass
     try:
+        startup=operation_read(STATE/"startup-status.json")
+        if (startup.get("generation")==generation and startup.get("boot_id")==coordinator_boot()
+                and type(startup.get("elapsed_ms")) is int and 0<=startup["elapsed_ms"]<=2**53
+                and type(startup.get("at")) in (int,float) and 0<=startup["at"]<=time.time()):
+            data["startup_reconciliation"]=dict(at=startup["at"],elapsed_ms=startup["elapsed_ms"])
+    except (OSError,ValueError,KeyError,TypeError,RuntimeError):
+        pass
+    try:
         incident = read_state()
+        try:
+            data["deadline_diagnostics"]=deadline_diagnostics(config,incident,data,time.monotonic(),coordinator_boot())
+        except (OSError,ValueError,KeyError,TypeError,RuntimeError,AttributeError):
+            data["deadline_diagnostics"]={"status":"unavailable","nodes":{}}
         record = incident.get("sent") or (incident.get("incidents") or [None])[-1]
         if isinstance(record, dict) and record.get("delivery"):
             data["automatic_operation"] = dict(at=record["at"],

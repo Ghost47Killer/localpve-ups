@@ -3264,6 +3264,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out += dashboard_nodes(s)
     out += power_topology(s)
     out += '<section><h2>Shutdown operation status</h2><div id="operation-progress" aria-live="polite">No recent operation loaded.</div><small class="muted">Accepted is not proof of physical poweroff. A running record may survive interruption; check timestamps and host console.</small></section>'
+    out += '<section><h2>Shutdown timing diagnostics</h2><div id="deadline-diagnostics" aria-live="polite">Waiting for retained timing evidence.</div><small class="muted">Estimates from the last valid decision, not authorization or guaranteed battery life. Readiness, cluster checks and new samples may shorten dispatch time.</small><p id="startup-reconciliation" class="muted small"></p></section>'
     out += '<section><h2>Operational health</h2><p id="receiver-health">Waiting for scheduled receiver checks.</p><small class="muted">UPS data is checked continuously. Receiver checks are read-only and scheduled when utility is stable. Authorization alone does not prove readiness.</small></section>'
     out += (
         '<section><div class="panelhead"><h2>Shutdown protection</h2><span id="dashboard-protection" class="badge">'
@@ -3811,6 +3812,24 @@ function render(d){
  }
  const health=t.health, healthAge=health?d.server_time-health.at:Infinity;
  set('receiver-health',!d.monitor?'Monitoring stopped':!health||!Number.isFinite(healthAge)||healthAge<0?'Receiver health unknown / not yet tested':(health.ok?'Scheduled receiver checks passed':'Receiver or cluster check failed')+' · '+Object.entries(health.nodes||{}).map(([a,v])=>a+': '+v).join(', ')+' · '+timeText(health.at));
+ const timing=document.getElementById('deadline-diagnostics');
+ if(timing){
+  timing.replaceChildren();const info=t.deadline_diagnostics;
+  if(!d.monitor||!fresh||!info||info.status!=='retained_estimates'||!Object.keys(info.nodes||{}).length){
+   add(timing,'p',!d.protection?'Automatic protection off':!fresh?'No fresh timing evidence':'No retained cutoff available','muted');
+  }else{
+   const secs=v=>Number.isFinite(v)&&v>=0?Math.floor(v)+' s':'—';
+   for(const [a,n] of Object.entries(info.nodes)){
+    const row=add(timing,'div','','settingsrow');
+    const detail=add(row,'div','');add(detail,'strong',a+' · '+(n.policy==='all'?'ALL feeds':'ANY feed'));
+    add(detail,'small','Battery estimate: '+secs(n.battery_seconds)+' · Positive limit: '+secs(n.positive_seconds)+' · Stage limit: '+secs(n.stage_seconds)+(n.retry_stage_seconds==null?'':' · Retry limit: '+secs(n.retry_stage_seconds)));
+    if(n.emergency_estimate)add(detail,'small','Zero-runtime estimate; bounded emergency handling may apply.','muted');
+    if(Object.keys(n.feeds||{}).length)add(detail,'small',Object.entries(n.feeds).map(([feed,v])=>feed+': '+secs(v)).join(' · '),'muted');
+   }
+  }
+ }
+ const startup=t.startup_reconciliation;
+ set('startup-reconciliation',d.monitor&&startup&&Number.isFinite(startup.elapsed_ms)?'Last startup evidence reconciliation: '+(startup.elapsed_ms/1000).toFixed(3)+' s · '+timeText(startup.at):'Startup reconciliation timing unavailable.');
  const ops=document.getElementById('operation-progress');
  if(ops){ops.replaceChildren();const j=d.manual_job;if(j&&!['idle','disabled'].includes(j.state)){add(ops,'h3','Manual worker · '+String(j.state).replaceAll('_',' '));add(ops,'p',(j.target||'')+' · '+timeText(j.at)+' · completion is not physical verification','muted');}for(const [label,op] of [['Manual',t.manual_operation],['Automatic',t.automatic_operation]]){if(!op)continue;add(ops,'h3',label+' · '+(op.status==='running'?'Last reported running':op.status||'Latest incident')+' · '+timeText(op.updated||op.at));for(const [a,n] of Object.entries(op.nodes||{})){const row=add(ops,'div','','settingsrow');add(row,'span',(n.name||a)+' · '+a);add(row,'strong',String(n.state||'unknown').replaceAll('_',' '));}}if(!ops.children.length)add(ops,'p','No recent operation loaded.','muted');}
  set('online-count',online+' / '+d.ups.length);set('monitor-mode',d.monitor?'Active':'Stopped');
