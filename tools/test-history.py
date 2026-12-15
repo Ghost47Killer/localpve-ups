@@ -57,6 +57,13 @@ class HistoryTests(unittest.TestCase):
         writer.submit([(self.a,None)],103)
         self.assertEqual(writer.queue.get_nowait()[0][0][2],"unknown")
 
+    def test_history_worker_closes_and_flushes_on_normal_exit(self):
+        writer=h.HistoryWriter(self.path,14,valid,Mock())
+        writer.submit([(self.a,self.r)],100)
+        self.assertTrue(writer.close())
+        self.assertFalse(writer.thread.is_alive())
+        self.assertEqual(h.history_read(self.path,self.a,1,100)["rows"][0][0],100)
+
     def test_storage_pressure_preserves_incident_headroom(self):
         store=h.HistoryStore(self.path)
         try:

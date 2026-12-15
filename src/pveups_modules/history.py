@@ -178,6 +178,7 @@ class HistoryWriter:
         self.queue = queue.Queue(maxsize=16)
         self.last = {}
         self.dropped = 0
+        self.stopping = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True, name="pveups-history")
         self.thread.start()
 
@@ -198,26 +199,40 @@ class HistoryWriter:
         except queue.Full:
             self.dropped += len(rows)
 
+    def close(self, timeout=2):
+        # Called only after the producer exits. Bounded join; telemetry can
+        # never hold emergency dispatch or prevent controller termination.
+        self.stopping.set()
+        self.thread.join(timeout)
+        return not self.thread.is_alive()
+
     def run(self):
         store = None
         warned = False
-        while True:
-            rows, stamp = self.queue.get()
-            try:
-                if store is None:
-                    store = HistoryStore(self.path)
-                store.append(rows, stamp, self.retention)
-                warned = False
-            except Exception:
-                self.dropped += len(rows)
-                if store is not None:
-                    try:
-                        store.close()
-                    except Exception:
-                        pass
-                    store = None
-                if not warned:
-                    self.log.warning("Optional history writer unavailable; shutdown monitoring continues.")
-                    warned = True
-            finally:
-                self.queue.task_done()
+        try:
+            while not self.stopping.is_set() or not self.queue.empty():
+                try:
+                    rows, stamp = self.queue.get(timeout=.1)
+                except queue.Empty:
+                    continue
+                try:
+                    if store is None:
+                        store = HistoryStore(self.path)
+                    store.append(rows, stamp, self.retention)
+                    warned = False
+                except Exception:
+                    self.dropped += len(rows)
+                    if store is not None:
+                        try:
+                            store.close()
+                        except Exception:
+                            pass
+                        store = None
+                    if not warned:
+                        self.log.warning("Optional history writer unavailable; shutdown monitoring continues.")
+                        warned = True
+                finally:
+                    self.queue.task_done()
+        finally:
+            if store is not None:
+                store.close()

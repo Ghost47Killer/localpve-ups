@@ -4368,6 +4368,7 @@ class HistoryWriter:
         self.queue = queue.Queue(maxsize=16)
         self.last = {}
         self.dropped = 0
+        self.stopping = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True, name="pveups-history")
         self.thread.start()
 
@@ -4388,29 +4389,43 @@ class HistoryWriter:
         except queue.Full:
             self.dropped += len(rows)
 
+    def close(self, timeout=2):
+        # Called only after the producer exits. Bounded join; telemetry can
+        # never hold emergency dispatch or prevent controller termination.
+        self.stopping.set()
+        self.thread.join(timeout)
+        return not self.thread.is_alive()
+
     def run(self):
         store = None
         warned = False
-        while True:
-            rows, stamp = self.queue.get()
-            try:
-                if store is None:
-                    store = HistoryStore(self.path)
-                store.append(rows, stamp, self.retention)
-                warned = False
-            except Exception:
-                self.dropped += len(rows)
-                if store is not None:
-                    try:
-                        store.close()
-                    except Exception:
-                        pass
-                    store = None
-                if not warned:
-                    self.log.warning("Optional history writer unavailable; shutdown monitoring continues.")
-                    warned = True
-            finally:
-                self.queue.task_done()
+        try:
+            while not self.stopping.is_set() or not self.queue.empty():
+                try:
+                    rows, stamp = self.queue.get(timeout=.1)
+                except queue.Empty:
+                    continue
+                try:
+                    if store is None:
+                        store = HistoryStore(self.path)
+                    store.append(rows, stamp, self.retention)
+                    warned = False
+                except Exception:
+                    self.dropped += len(rows)
+                    if store is not None:
+                        try:
+                            store.close()
+                        except Exception:
+                            pass
+                        store = None
+                    if not warned:
+                        self.log.warning("Optional history writer unavailable; shutdown monitoring continues.")
+                        warned = True
+                finally:
+                    self.queue.task_done()
+        finally:
+            if store is not None:
+                store.close()
 # END MODULE history.py
 
 
@@ -4448,79 +4463,84 @@ def monitor_loop(c, armed):
             LOG.warning("UPS %s: SNMP read failed", u["ip"])
             return u["ip"], None
 
-    while True:
-        start = runtime_monotonic()
-        if worker is not None:
-            worker.collect(state)
-        sample_started = runtime_monotonic()
-        readings = parallel(c["ups"], poll)
-        sample_completed = runtime_monotonic()
-        now = runtime_wall()
-        save_state(
-            {"generation": c.get("generation"), "at": now, "readings": dict(readings),
-             "sample_started": sample_started, "sample_completed": sample_completed, "boot_id": coordinator_boot()}, "telemetry.json"
-        )
-        for address, r in readings:
-            if r is not None:
-                LOG.info("UPS %s %s", address, r)
-        if armed:
-            latest = json.loads((CFG / "config.json").read_text())
-            armed = (
-                latest.get("authorization") == c["authorization"] and latest.get("protection") is True
+    try:
+        while True:
+            start = runtime_monotonic()
+            if worker is not None:
+                worker.collect(state)
+            sample_started = runtime_monotonic()
+            readings = parallel(c["ups"], poll)
+            sample_completed = runtime_monotonic()
+            now = runtime_wall()
+            save_state(
+                {"generation": c.get("generation"), "at": now, "readings": dict(readings),
+                 "sample_started": sample_started, "sample_completed": sample_completed, "boot_id": coordinator_boot()}, "telemetry.json"
             )
-            if not armed:
-                c["nodes"] = []
-        if armed:
-            automatic_step(c, state, readings, now, worker, runtime_monotonic(), sample_started)
-        else:
-            # Manual operations may occur while monitoring is disarmed.
-            # Use current inventory rather than the emptied automatic snapshot.
+            for address, r in readings:
+                if r is not None:
+                    LOG.info("UPS %s %s", address, r)
+            if armed:
+                latest = json.loads((CFG / "config.json").read_text())
+                armed = (
+                    latest.get("authorization") == c["authorization"] and latest.get("protection") is True
+                )
+                if not armed:
+                    c["nodes"] = []
+            if armed:
+                automatic_step(c, state, readings, now, worker, runtime_monotonic(), sample_started)
+            else:
+                # Manual operations may occur while monitoring is disarmed.
+                # Use current inventory rather than the emptied automatic snapshot.
+                try:
+                    current = json.loads((CFG / "config.json").read_text())
+                    if current.get("generation") == c.get("generation"):
+                        coordinator_import_missing(current)
+                        coordinator_recover(current, readings, runtime_monotonic(), epoch, sample_started,
+                                            coordinator_busy_scopes(current, worker))
+                except (OSError, ValueError, KeyError, RuntimeError, TypeError):
+                    LOG.warning("Shared incident recovery unavailable; held evidence preserved.")
+            try:
+                notification_history, events = power_transitions(notification_history,
+                    notification_power_states(readings, validate_reading), now, secrets.token_hex(16))
+                emit_notifications(events)
+            except Exception:
+                LOG.warning("Local power notification unavailable")
+            if history_writer is not None:
+                try:
+                    metric_data = json.loads((STATE / "metrics.json").read_text())
+                    metrics = metric_data.get("metrics", {}) if (metric_data.get("generation") == c.get("generation")
+                        and 0 <= now - metric_data["at"] <= 90) else {}
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    metrics = {}
+                try:
+                    history_writer.submit(readings, now, metrics)
+                    if runtime_monotonic() >= history_status_due:
+                        save_state(dict(generation=c.get("generation"),at=now,dropped_session=history_writer.dropped), "history-status.json")
+                        history_status_due = runtime_monotonic()+60
+                except Exception:
+                    LOG.warning("Optional history sample unavailable.")
+            # Receiver checks never block polling or send power-changing commands.
+            # Do not start new scheduled checks while an outage or dispatch is active.
             try:
                 current = json.loads((CFG / "config.json").read_text())
-                if current.get("generation") == c.get("generation"):
-                    coordinator_import_missing(current)
-                    coordinator_recover(current, readings, runtime_monotonic(), epoch, sample_started,
-                                        coordinator_busy_scopes(current, worker))
-            except (OSError, ValueError, KeyError, RuntimeError, TypeError):
-                LOG.warning("Shared incident recovery unavailable; held evidence preserved.")
-        try:
-            notification_history, events = power_transitions(notification_history,
-                notification_power_states(readings, validate_reading), now, secrets.token_hex(16))
-            emit_notifications(events)
-        except Exception:
-            LOG.warning("Local power notification unavailable")
-        if history_writer is not None:
-            try:
-                metric_data = json.loads((STATE / "metrics.json").read_text())
-                metrics = metric_data.get("metrics", {}) if (metric_data.get("generation") == c.get("generation")
-                    and 0 <= now - metric_data["at"] <= 90) else {}
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                metrics = {}
-            try:
-                history_writer.submit(readings, now, metrics)
-                if runtime_monotonic() >= history_status_due:
-                    save_state(dict(generation=c.get("generation"),at=now,dropped_session=history_writer.dropped), "history-status.json")
-                    history_status_due = runtime_monotonic()+60
-            except Exception:
-                LOG.warning("Optional history sample unavailable.")
-        # Receiver checks never block polling or send power-changing commands.
-        # Do not start new scheduled checks while an outage or dispatch is active.
-        try:
-            current = json.loads((CFG / "config.json").read_text())
-            interval = int(current.get("health_interval", 3600))
-            if current.get("revision") != health_revision:
-                health_due = 0
-            if (900 <= interval <= 86400 and current["nodes"] and readings
-                    and runtime_monotonic() >= health_due
-                    and (health_future is None or health_future.done())
-                    and not (worker and worker.pending)
-                    and all(utility_reading(r) for _, r in readings)):
-                health_future = health_executor.submit(scheduled_health, current)
-                health_revision = current.get("revision")
-                health_due = runtime_monotonic() + interval
-        except (OSError, ValueError, KeyError, TypeError):
-            LOG.warning("Scheduled health configuration unavailable")
-        runtime_sleep(max(0, c["poll"] - (runtime_monotonic() - start)))
+                interval = int(current.get("health_interval", 3600))
+                if current.get("revision") != health_revision:
+                    health_due = 0
+                if (900 <= interval <= 86400 and current["nodes"] and readings
+                        and runtime_monotonic() >= health_due
+                        and (health_future is None or health_future.done())
+                        and not (worker and worker.pending)
+                        and all(utility_reading(r) for _, r in readings)):
+                    health_future = health_executor.submit(scheduled_health, current)
+                    health_revision = current.get("revision")
+                    health_due = runtime_monotonic() + interval
+            except (OSError, ValueError, KeyError, TypeError):
+                LOG.warning("Scheduled health configuration unavailable")
+            runtime_sleep(max(0, c["poll"] - (runtime_monotonic() - start)))
+    finally:
+        if history_writer is not None and not history_writer.close():
+            LOG.warning("Optional history writer did not drain before monitor exit.")
+        health_executor.shutdown(wait=False, cancel_futures=True)
 
 
 # BEGIN MODULE notification_policy.py
