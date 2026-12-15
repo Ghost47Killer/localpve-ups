@@ -73,7 +73,13 @@ class Controller:
         self.r["safe_directory"](WEB,0)
         self.r["safe_directory"](LIB,0)
         self.r["safe_directory"](Path("/run"),0)
-        self.r["safe_directory"](Path("/run/lock"),0)
+        # Debian commonly uses a root-owned sticky /run/lock directory (1777).
+        # Sticky semantics protect the root-owned lock inode from other users;
+        # safe_lock and the subsequent open still refuse links and wrong owners.
+        legacy=Path("/run/lock").lstat()
+        if (not stat.S_ISDIR(legacy.st_mode) or legacy.st_uid!=0
+                or (legacy.st_mode&0o022 and not legacy.st_mode&stat.S_ISVTX)):
+            raise ValueError("Unsafe legacy lock directory.")
 
     @contextlib.contextmanager
     def locked(self):
