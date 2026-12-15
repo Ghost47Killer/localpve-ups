@@ -17,7 +17,8 @@ import time
 MAX_TTL = 30
 MAX_SKEW = 5
 MAX_RECORDS = 2048
-MAX_STATE = 512 * 1024
+MAX_STATE = 4 * 1024 * 1024
+MAX_RETIRED = 65536
 VERBS = {
     "poweroff": ("/usr/bin/systemctl", "poweroff"),
     "guest-stop": ("/usr/bin/systemd-run", "--unit=pveups-guest-stop.service",
@@ -58,7 +59,7 @@ def private_state(path, owner):
         raise Refused("Unsafe receiver state directory.")
 
 
-def read_ledger(path, owner):
+def read_ledger_state(path, owner):
     try:
         with os.fdopen(os.open(path, os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb") as stream:
             st = os.fstat(stream.fileno())
@@ -66,7 +67,7 @@ def read_ledger(path, owner):
                 raise Refused("Unsafe receiver ledger.")
             raw = stream.read(MAX_STATE+1)
     except FileNotFoundError:
-        return {}
+        return {}, set()
     if len(raw)>MAX_STATE:
         raise Refused("Receiver ledger exceeds limit.")
     def unique(pairs):
@@ -77,7 +78,18 @@ def read_ledger(path, owner):
             result[key]=value
         return result
     data=json.loads(raw,object_pairs_hook=unique)
-    if not isinstance(data,dict) or len(data)>MAX_RECORDS:
+    retired=set()
+    if isinstance(data,dict) and "schema" in data:
+        if set(data)!={"schema","records","retired"} or type(data["schema"]) is not int or data["schema"]!=2:
+            raise Refused("Invalid receiver ledger schema.")
+        ids=data["retired"]
+        if (not isinstance(ids,list) or len(ids)>MAX_RETIRED
+                or any(not isinstance(i,str) or not re.fullmatch(r"[0-9a-f]{32}",i) for i in ids)
+                or len(set(ids))!=len(ids) or ids!=sorted(ids)):
+            raise Refused("Invalid retired request identities.")
+        retired=set(ids)
+        data=data["records"]
+    if not isinstance(data,dict) or len(data)>MAX_RECORDS or retired.intersection(data):
         raise Refused("Invalid receiver ledger.")
     for ident,record in data.items():
         if (not re.fullmatch(r"[0-9a-f]{32}",ident) or not isinstance(record,dict)
@@ -87,10 +99,15 @@ def read_ledger(path, owner):
                 or not 0<=record["issued"]<record["expires"]<10**12
                 or not 1<=record["expires"]-record["issued"]<=MAX_TTL):
             raise Refused("Invalid receiver record.")
-    return data
+    return data,retired
 
 
-def ledger_summary(records):
+def read_ledger(path, owner):
+    """Compatibility view for existing local diagnostics."""
+    return read_ledger_state(path,owner)[0]
+
+
+def ledger_summary(records, retired=()):
     """Read-only capacity diagnostics. No expiry-based deletion or replay."""
     counts = {state: 0 for state in ("accepted", "intent", "uncertain")}
     for record in records.values():
@@ -99,11 +116,19 @@ def ledger_summary(records):
                 remaining=max(0, MAX_RECORDS-len(records)),
                 warning=len(records)*100 >= MAX_RECORDS*80,
                 full=len(records)>=MAX_RECORDS, unresolved=counts["intent"]+counts["uncertain"],
-                states=counts)
+                states=counts, retired=len(retired), retired_capacity=MAX_RETIRED,
+                retired_remaining=MAX_RETIRED-len(retired), retired_warning=len(retired)*100>=MAX_RETIRED*80)
 
 
-def save_ledger(directory, data):
-    raw=json.dumps(data,sort_keys=True,separators=(",",":")).encode()
+def save_ledger(directory, data, retired=()):
+    retired=set(retired)
+    if len(retired)>MAX_RETIRED or retired.intersection(data) or any(
+            not isinstance(i,str) or not re.fullmatch(r"[0-9a-f]{32}",i) for i in retired):
+        raise Refused("Invalid retired request identities.")
+    # Keep the legacy format until first explicit compaction. Thereafter a
+    # single atomic replacement binds active records and immutable identities.
+    document=dict(schema=2,records=data,retired=sorted(retired)) if retired else data
+    raw=json.dumps(document,sort_keys=True,separators=(",",":")).encode()
     if len(data)>MAX_RECORDS or len(raw)>MAX_STATE:
         raise Refused("Receiver ledger exceeds limit.")
     fd,name=tempfile.mkstemp(prefix=".requests-",dir=directory)
@@ -143,8 +168,12 @@ def execute_request(raw, directory, *, clock=time.time, runner=subprocess.run, o
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
             return "PVEUPS_V2_BUSY"
-        records=read_ledger(directory/"requests.json",owner)
+        records,retired=read_ledger_state(directory/"requests.json",owner)
         ident=request["id"]
+        if ident in retired:
+            # Retired identities can never execute, even with changed metadata
+            # or a rolled-back clock. Full outcome remains in the offline archive.
+            return "PVEUPS_V2_UNCERTAIN"
         old=records.get(ident)
         metadata={k:request[k] for k in ("verb","issued","expires")}
         if old:
@@ -155,14 +184,14 @@ def execute_request(raw, directory, *, clock=time.time, runner=subprocess.run, o
             raise Refused("Receiver ledger full; console review required.")
         parse_request(raw,clock())
         records[ident]=dict(metadata,state="intent")
-        save_ledger(directory,records)
+        save_ledger(directory,records,retired)
         # Recheck after filesystem sync, just before the fixed executable.
         # The check cannot revoke a command already accepted by the OS.
         try:
             parse_request(raw,clock())
         except Refused:
             records[ident]["state"]="uncertain"
-            save_ledger(directory,records)
+            save_ledger(directory,records,retired)
             return "PVEUPS_V2_UNCERTAIN"
         try:
             result=runner(VERBS[request["verb"]],stdin=subprocess.DEVNULL,
@@ -172,5 +201,5 @@ def execute_request(raw, directory, *, clock=time.time, runner=subprocess.run, o
         except (OSError,subprocess.SubprocessError):
             state="uncertain"
         records[ident]["state"]=state
-        save_ledger(directory,records)
+        save_ledger(directory,records,retired)
         return "PVEUPS_V2_ACCEPTED" if state=="accepted" else "PVEUPS_V2_UNCERTAIN"

@@ -90,3 +90,16 @@ sudo python3 -I tools/controller-receiver-maintenance.py finish --confirm-host-c
 ```
 
 Protection remains off. Do not attempt migration on real equipment before independent audit and acceptance. The digest binds the handoff but is not a remotely authenticated attestation. A trusted administrator must maintain exclusive custody of both consoles; never use the old host ticket once the controller fence has been released. Older installed updater utilities must not be used to bypass the fence. If a local check fails, stop and inspect both consoles, do not delete the fence or ledger.
+
+## Receiver request ledger capacity and offline archive (candidate)
+
+The compatible v2 helper retains the original 2048 active-record limit and adds 65,536 permanent retired request identities. No automatic deletion. Old helpers refuse the extended ledger schema; do not install an old helper over a compacted ledger. Existing v1 hosts are unaffected. The exact reviewed compatible helper is required before using archival. On the disposable receiver console, with protection disarmed and remote operations independently reconciled, run:
+
+    python3 -I tools/archive-receiver-ledger.py status
+    python3 -I tools/archive-receiver-ledger.py export --confirm-disarmed
+
+The root-private export includes only accepted records expired at least seven days; an accepted request is not physical power-off evidence. Copy the exact archive to a separate trusted backup location, verify its SHA-256 and preserve it. Then explicitly compact using the exported digest:
+
+    python3 -I tools/archive-receiver-ledger.py compact DIGEST --confirm-disarmed --confirm-verified-backup
+
+The tool holds the existing receiver request lock, refuses modified/foreign archive or changed record, and atomically retains all retired IDs with the remaining records. Retired IDs always refuse execution (uncertain response), even with a fresh timestamp or clock rollback. Repeated compaction is idempotent. Never delete the active ledger, retired identities, or archives. Status identifies unresolved IDs for private cross-reference with controller evidence, BMC and guest state; uncertain/intent records are intentionally not compacted or reclassified. If they accumulate or permanent capacity is exhausted, stop and independently reconcile; no reset or automatic re-enrollment is permitted. This is code-level capacity recovery for accepted records only, not physical acceptance or a completed unresolved-record disposition workflow.

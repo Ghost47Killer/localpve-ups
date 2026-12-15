@@ -109,6 +109,17 @@ class ProtocolTests(unittest.TestCase):
             self.assertFalse(result["full"])
             self.assertEqual(result["unresolved"], 2)
 
+    def test_retired_identity_cannot_execute_with_fresh_timestamp(self):
+        self.assertEqual(self.execute(),"PVEUPS_V2_ACCEPTED")
+        r.save_ledger(self.root,{}, {self.ident})
+        self.now=10000
+        self.assertEqual(self.execute(r.encode_request("guest-stop",self.ident,self.now)),"PVEUPS_V2_UNCERTAIN")
+        self.run_command.assert_called_once()
+        self.assertEqual(self.execute(r.encode_request("poweroff","b"*32,self.now)),"PVEUPS_V2_ACCEPTED")
+        records,retired=r.read_ledger_state(self.root/"requests.json",os.getuid())
+        self.assertEqual(retired,{self.ident})
+        self.assertEqual(set(records),{"b"*32})
+
     def test_invalid_ledger_timestamp_refuses_without_reset(self):
         path = self.root / "requests.json"
         path.write_text(json.dumps({self.ident: dict(verb="poweroff", issued=-30, expires=0, state="accepted")}))

@@ -22,6 +22,7 @@ jobs:
       - name: Verify candidate receiver expiry and deduplication
         run: |
           python3 tools/test-receiver-protocol.py
+          python3 tools/test-archive-receiver-ledger.py
           python3 tools/test-receiver-v2-integration.py
           python3 tools/test-receiver-migration.py
           python3 tools/test-receiver-transaction.py

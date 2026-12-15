@@ -179,10 +179,10 @@ def inspect_host(source, target, host_pin, key_pin, *, revoked, version=2):
     else:
         raise VerificationRefused("Unknown receiver protocol.")
     ledger = Path("/var/lib/pveups-host-v2")
-    records = {}
+    records, retired = {}, set()
     if version == 2 or os.path.lexists(ledger):
         check_directory(ledger, 0o700)
-        records = protocol["read_ledger"](ledger / "requests.json", 0)
+        records, retired = protocol["read_ledger_state"](ledger / "requests.json", 0)
         if os.path.lexists(ledger / "requests.lock"):
             exact_file(ledger / "requests.lock", 0o600, read)
     checked(local_runner, [SSHD, "-t"])
@@ -208,7 +208,7 @@ def inspect_host(source, target, host_pin, key_pin, *, revoked, version=2):
                             for name, data in generated.items()},
         "ledger_records": len(records),
         "ledger_unresolved": sum(r["state"] != "accepted" for r in records.values()),
-        "ledger_capacity": protocol["ledger_summary"](records),
+        "ledger_capacity": protocol["ledger_summary"](records, retired),
         "clock_synchronized": True,
         "migration_authorized": False,
     }
