@@ -433,6 +433,26 @@ class Release(unittest.TestCase):
         self.assertIn("NOT SENT",str(c.coordinated_dispatch(self.d,"lab",self.d["nodes"])))
         self.assertEqual(c.live_dispatch.call_count,1)
 
+    def test_guarded_guest_request_expired_or_busy_key_never_sends(self):
+        import fcntl
+        target = self.d["nodes"][0]
+        key = self.tmp / "key"
+        key.write_text("test")
+        self.stub(c, "keypath", return_value=key)
+        (self.tmp / "config.json").write_text(json.dumps(self.d))
+        with key.open("rb") as busy:
+            fcntl.flock(busy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertIsNone(c.guarded_request(target, None, "guest-stop-v1"))
+        self.assertIsNone(c.guarded_request(target, None, "guest-stop-v1",
+                                            deadline=c.time.monotonic() - 1))
+        c.ssh.assert_not_called()
+        c.ssh.side_effect = None
+        c.ssh.return_value = (0, "PVEUPS_GUEST_STOP_ACCEPTED_V1")
+        self.assertEqual(c.guarded_request(target, None, "guest-stop-v1",
+                                           deadline=c.time.monotonic() + 30),
+                         (0, "PVEUPS_GUEST_STOP_ACCEPTED_V1"))
+        c.ssh.assert_called_once_with(target, "guest-stop-v1")
+
     def test_guest_deadline_reserves_poweroff_window_and_never_extends(self):
         self.assertEqual(c.guest_deadline(100, 180, 80, 70), 114)
         self.assertEqual(c.guest_deadline(100, 180, None), 280)

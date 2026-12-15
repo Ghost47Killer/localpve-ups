@@ -1069,14 +1069,19 @@ def verify_node(n):
     return "legacy" if result == denied else "live"
 
 
-def guarded_request(n, authorization, command):
+def guarded_request(n, authorization, command, *, deadline=None):
     import fcntl
 
     # Hold the enrollment inode through the single bounded POWER call.
     if not keypath(n["ip"]).exists():
         return None
     with keypath(n["ip"]).open("rb") as key:
-        fcntl.flock(key, fcntl.LOCK_SH)
+        try:
+            fcntl.flock(key, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # Enrollment removal or replacement owns the inode. Do not wait
+            # indefinitely or dispatch against an operation in progress.
+            return None
         current = json.loads((CFG / "config.json").read_text())
         if (
             (CFG / ".removal").exists()
@@ -1087,6 +1092,8 @@ def guarded_request(n, authorization, command):
                 and (not current.get("protection") or current.get("authorization") != authorization)
             )
         ):
+            return None
+        if deadline is not None and not time_for_request(deadline, time.monotonic()):
             return None
         return ssh(n, command)
 
@@ -1349,7 +1356,7 @@ def coordinated_dispatch(c, name, nodes, readings=()):
         if journal:
             journal.update(n["ip"], "guest_shutdown_requested")
         try:
-            result = guarded_request(n, auth, "guest-stop-v1")
+            result = guarded_request(n, auth, "guest-stop-v1", deadline=end - FINAL_BARRIER_WINDOW)
             LOG.warning("Cluster %s guest shutdown %s: %s", name, n["ip"],
                         "accepted" if result == (0, "PVEUPS_GUEST_STOP_ACCEPTED_V1") else "unconfirmed; no retry")
         except Exception:
