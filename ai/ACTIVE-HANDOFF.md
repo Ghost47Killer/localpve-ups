@@ -159,3 +159,6 @@ Battery deadline tranche (#58 candidate): automatic native per-node deadlines ar
 
 
 #66 retry deadline correction: original native stage expires after 36 seconds, while existing bounded readiness retry becomes eligible after 45 seconds. Allocate a separate non-renewing retry stage cutoff only for planner-authorized attempt 2; preserve original stage and retained battery limits. Existing enrollment, definite non-send, fresh-runtime and retry eligibility checks remain authoritative. Exact-head CI and independent acceptance pending. No live actions.
+
+
+#67 L-01 coordinator extraction candidate: consolidate automatic worker/admission/dispatch orchestration, journal publication and manual operation orchestration, and scoped monitor integration in the existing shared incident_coordinator.py authoring module. Function bodies and signatures unchanged; preserve deterministic standalone runtime, locking and separate operations/decision/deadline modules. No broad rewrite. L-01 implementation candidate complete pending exact-head CI and independent review; M-03 coverage candidate likewise awaits validation. No live actions.

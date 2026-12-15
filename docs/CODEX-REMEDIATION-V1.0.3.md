@@ -16,10 +16,10 @@ All findings are open until their remediation and independent reproduction are v
 | H-01 | High | IMPLEMENTED — awaiting independent validation | Busy A cannot prevent independently eligible B from dispatching in the same poll; coordinated groups remain atomic and local host last | Pending |
 | H-04 | High | IMPLEMENTED — conservative offline archive lifecycle; independent validation pending | Bounded display history never destroys running, interrupted, uncertain, latched or unresolved evidence; no silent capacity eviction | Pending |
 | M-02 | Medium | IMPLEMENTED — awaiting independent validation | Operation-specific worker ownership, prior-instance running becomes interrupted/unknown without replay | Pending |
-| M-03 | Medium | IN PROGRESS — distinct final phase and corrected assertion; negative acceptance pending | Distinct final barrier; missing/failed/late final verification is not counted as complete | Pending |
+| M-03 | Medium | IMPLEMENTED — distinct final phase and negative-policy regression coverage; validation pending | Distinct final barrier; missing/failed/late final verification is not counted as complete | Pending |
 | M-01 | Medium | IMPLEMENTED — awaiting maximum-capacity validation | Indexed timestamp lookup for all six history windows at 250,000 records within retained query budget; correct sample selection | Pending |
 | M-04 | Medium | IMPLEMENTED — awaiting validation | Effective oldest sample, utilization, estimated retention and dropped sample diagnostics | Pending |
-| L-01 | Low | OPEN — addressed progressively by coordinator | Extract shared incident coordinator without broad rewrite or compromising deterministic assembly | Pending |
+| L-01 | Low | IMPLEMENTED — shared incident coordinator and orchestration extracted; validation pending | Extract shared incident coordinator without broad rewrite or compromising deterministic assembly | Pending |
 
 ## Post-audit changes (not closure)
 
@@ -31,6 +31,8 @@ Commits #44–#46 are outside the audit:
 Current-source cross-check: launch_automatic still leases the whole target batch and keeps only 20 incident records; scoped_automatic_step still uses global worker.pending; run_manual_operation still creates a separate fixed manual journal; prune_automatic_journals still deletes records not in recent history/pending workers; local_telemetry still uses monitor.lock for automatic activity; history_read still uses the aggregation join. These confirm the affected architecture remains, not a fresh reproduction of Codex's experiments. No finding is closed by #44–#46. M-03 remains a coverage issue, not proof the current barrier is broken.
 
 ## Latest implementation
+
+#67 L-01 coordinator extraction candidate: consolidate automatic worker/admission/dispatch orchestration, journal publication and manual operation orchestration, and scoped monitor integration in the existing shared incident_coordinator.py authoring module. Function bodies and signatures unchanged; preserve deterministic standalone runtime, locking and separate operations/decision/deadline modules. No broad rewrite. L-01 implementation candidate complete pending exact-head CI and independent review; M-03 coverage candidate likewise awaits validation. No live actions.
 
 #66 retry deadline correction: original native stage expires after 36 seconds, while existing bounded readiness retry becomes eligible after 45 seconds. Allocate a separate non-renewing retry stage cutoff only for planner-authorized attempt 2; preserve original stage and retained battery limits. Existing enrollment, definite non-send, fresh-runtime and retry eligibility checks remain authoritative. Exact-head CI and independent acceptance pending. No live actions.
 
