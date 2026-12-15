@@ -125,6 +125,24 @@ def active_references(ctl):
         if os.path.lexists(path):
             record=ctl.r["safe_json"](path,ctl.owner)
             add_refs(record,refs)
+    for mode in ("automatic", "manual"):
+        directory = ctl.state / (mode + "-pending")
+        if not os.path.lexists(directory):
+            continue
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != ctl.owner or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError("Unsafe pending operation index.")
+        for path in directory.iterdir():
+            if path.name == "ready.json":
+                continue
+            if re.fullmatch(r"\.incident-[a-z0-9_]+", path.name):
+                continue
+            if not re.fullmatch(r"[0-9a-f]{32}\.json", path.name):
+                raise ValueError("Invalid pending operation index member.")
+            identity = path.stem
+            if ctl.r["safe_json"](path, ctl.owner) != {"schema": 1, "mode": mode, "id": identity}:
+                raise ValueError("Pending operation index identity differs.")
+            refs.add(identity)
     return refs
 
 

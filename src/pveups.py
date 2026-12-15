@@ -2689,6 +2689,7 @@ class AutomaticDispatchWorker:
 
     def collect(self, state):
         active = []
+        completed = []
         changed = False
         for future, record, local in self.pending:
             if not future.done():
@@ -2696,6 +2697,7 @@ class AutomaticDispatchWorker:
                 continue
             try:
                 record_delivery_results(record, future.result())
+                completed.append(record["incident_id"])
             except Exception:
                 record_delivery_results(record, "DELIVERY UNCONFIRMED — worker interrupted; no automatic retry")
                 LOG.warning("Shutdown worker interrupted; verify independently")
@@ -2704,6 +2706,8 @@ class AutomaticDispatchWorker:
         self.pending = active
         if changed:
             save_state(state)
+        for identity in completed:
+            pending_finish("automatic", identity)
 
 
 def automatic_journal_name(incident_id):
@@ -2746,6 +2750,7 @@ def launch_automatic(state, record, targets, mark, dispatch, worker=None, *, con
         record["attempts"] = {n["ip"]:record.get("attempts",{}).get(n["ip"],1) for n in targets}
         record["incident_id"] = secrets.token_hex(16)
         locks.append(operation_owner_acquire(record["incident_id"]))
+        pending_begin("automatic", record["incident_id"])
         record["owner_instance"] = state.get("coordinator_epoch") or secrets.token_hex(16)
         coordinator_reserve(config, targets, record["incident_id"], "automatic")
         record["delivery"] = {n["ip"]: dict(state="dispatching", enrollment_id=n.get("enrollment_id"),
@@ -2777,6 +2782,7 @@ def launch_automatic(state, record, targets, mark, dispatch, worker=None, *, con
             record_delivery_results(record, execute())
             persist_incident_evidence(record)
             save_state(state)
+            pending_finish("automatic", record["incident_id"])
     finally:
         if locks is not None:
             release_targets(locks)
@@ -2802,6 +2808,7 @@ def run_manual_operation(config, nodes, kind, execute):
             import secrets
             operation_id=secrets.token_hex(16)
             with operation_owner_acquire(operation_id):
+                pending_begin("manual", operation_id)
                 coordinator_reserve(config, nodes, operation_id, "manual")
                 def publish(data):
                     # Keep authoritative evidence separate from the latest UI view.
@@ -2813,6 +2820,7 @@ def run_manual_operation(config, nodes, kind, execute):
                     results = execute(dict(config, _journal=journal), journal)
                     journal.finish(results, delivery_status)
                     coordinator_finish(nodes, operation_id, results)
+                    pending_finish("manual", operation_id)
                     return results
                 except BaseException:
                     journal.interrupted()
@@ -3034,6 +3042,89 @@ def operation_read(path):
     return data
 
 
+# Admission locks serialize index initialization for each operation mode.
+# A pending marker precedes every reservation and journal write.
+PENDING_LIMIT = 4096
+
+
+def pending_sync(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def pending_directory(mode):
+    if mode not in ("automatic", "manual"):
+        fail("Invalid operation index mode.")
+    path = STATE / (mode + "-pending")
+    try:
+        path.mkdir(mode=0o700)
+        pending_sync(STATE)
+    except FileExistsError:
+        pass
+    st = path.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
+        fail("Unsafe pending operation index.")
+    return path
+
+
+def pending_ready(mode):
+    path = pending_directory(mode) / "ready.json"
+    if not os.path.lexists(path):
+        return False
+    if operation_read(path) != {"schema": 1, "mode": mode}:
+        fail("Invalid pending operation index version.")
+    return True
+
+
+def pending_ids(mode):
+    directory = pending_directory(mode)
+    result = []
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.name == "ready.json":
+                continue
+            if re.fullmatch(r"\.incident-[a-z0-9_]+", entry.name):
+                # Incomplete atomic writes do not establish authority.
+                continue
+            if not re.fullmatch(r"[0-9a-f]{32}\.json", entry.name):
+                fail("Invalid pending operation index member.")
+            identity = entry.name[:-5]
+            if operation_read(directory / entry.name) != {"schema": 1, "mode": mode, "id": identity}:
+                fail("Pending operation index identity differs.")
+            result.append(identity)
+            if len(result) > PENDING_LIMIT:
+                fail("Pending operation index requires offline reconciliation.")
+    return result
+
+
+def pending_begin(mode, identity):
+    operation_owner_path(identity)
+    directory = pending_directory(mode)
+    path = directory / (identity + ".json")
+    if os.path.lexists(path):
+        fail("Duplicate pending operation identity.")
+    persist_json(directory, {"schema": 1, "mode": mode, "id": identity}, path.name)
+
+
+def pending_finish(mode, identity):
+    operation_owner_path(identity)
+    directory = pending_directory(mode)
+    path = directory / (identity + ".json")
+    if not os.path.lexists(path):
+        return
+    if operation_read(path) != {"schema": 1, "mode": mode, "id": identity}:
+        fail("Pending operation index identity differs.")
+    path.unlink()
+    pending_sync(directory)
+
+
+def pending_initialize(mode):
+    persist_json(pending_directory(mode), {"schema": 1, "mode": mode}, "ready.json")
+
+
 def operation_reconcile(path):
     """Called only with monitor-wide or manual admission exclusion held.
 
@@ -3063,7 +3154,12 @@ def reconcile_automatic_startup():
     bounded journal and incident are resident at a time, rather than retaining
     the complete archive in RAM.
     """
-    for path in STATE.glob("automatic-operation-*.json"):
+    ready = pending_ready("automatic")
+    identities = pending_ids("automatic")
+    journals = (STATE / automatic_journal_name(i) for i in identities) if ready else STATE.glob("automatic-operation-*.json")
+    for path in journals:
+        if not os.path.lexists(path):
+            continue
         if not re.fullmatch(r"automatic-operation-[0-9a-f]{32}\.json", path.name):
             continue
         record = operation_reconcile(path)
@@ -3109,7 +3205,10 @@ def reconcile_automatic_startup():
             if isinstance(ref, dict) and ref.get("incident_id") == identity:
                 scope["retry_blocked"] = True
                 changed = True
-    for path in STATE.glob("incident-evidence-*.json"):
+    evidence = (STATE / ("incident-evidence-" + i + ".json") for i in identities) if ready else STATE.glob("incident-evidence-*.json")
+    for path in evidence:
+        if not os.path.lexists(path):
+            continue
         if not re.fullmatch(r"incident-evidence-[0-9a-f]{32}\.json", path.name):
             continue
         record = operation_read(path)
@@ -3121,6 +3220,12 @@ def reconcile_automatic_startup():
             reconcile_record(record)
     if changed:
         save_state(state)
+    # Per-target reservations remain authoritative even without a journal.
+    for identity in identities:
+        if not operation_active({"id": identity}):
+            pending_finish("automatic", identity)
+    if not ready:
+        pending_initialize("automatic")
 
 
 def reconcile_manual_history(*, all_archives=False):
@@ -3136,10 +3241,19 @@ def reconcile_manual_history(*, all_archives=False):
         else:
             # Preserve pre-coordinator latest history before overwriting it.
             save_state(record,archive.name)
-    if all_archives:
-        for path in STATE.glob("manual-operation-*.json"):
-            if re.fullmatch(r"manual-operation-[0-9a-f]{32}\.json",path.name):
-                operation_reconcile(path)
+    ready = pending_ready("manual")
+    identities = pending_ids("manual")
+    paths = (STATE / ("manual-operation-" + i + ".json") for i in identities) if ready else STATE.glob("manual-operation-*.json")
+    for path in paths:
+        if os.path.lexists(path) and re.fullmatch(r"manual-operation-[0-9a-f]{32}\.json", path.name):
+            record = operation_reconcile(path)
+            if path.name != "manual-operation-" + str(record.get("id")) + ".json":
+                fail("Manual operation identity differs.")
+    for identity in identities:
+        if not operation_active({"id": identity}):
+            pending_finish("manual", identity)
+    if not ready:
+        pending_initialize("manual")
 
 
 def reconcile_manual_startup():

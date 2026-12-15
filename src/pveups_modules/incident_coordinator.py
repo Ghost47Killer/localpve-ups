@@ -530,6 +530,7 @@ class AutomaticDispatchWorker:
 
     def collect(self, state):
         active = []
+        completed = []
         changed = False
         for future, record, local in self.pending:
             if not future.done():
@@ -537,6 +538,7 @@ class AutomaticDispatchWorker:
                 continue
             try:
                 record_delivery_results(record, future.result())
+                completed.append(record["incident_id"])
             except Exception:
                 record_delivery_results(record, "DELIVERY UNCONFIRMED — worker interrupted; no automatic retry")
                 LOG.warning("Shutdown worker interrupted; verify independently")
@@ -545,6 +547,8 @@ class AutomaticDispatchWorker:
         self.pending = active
         if changed:
             save_state(state)
+        for identity in completed:
+            pending_finish("automatic", identity)
 
 
 def automatic_journal_name(incident_id):
@@ -587,6 +591,7 @@ def launch_automatic(state, record, targets, mark, dispatch, worker=None, *, con
         record["attempts"] = {n["ip"]:record.get("attempts",{}).get(n["ip"],1) for n in targets}
         record["incident_id"] = secrets.token_hex(16)
         locks.append(operation_owner_acquire(record["incident_id"]))
+        pending_begin("automatic", record["incident_id"])
         record["owner_instance"] = state.get("coordinator_epoch") or secrets.token_hex(16)
         coordinator_reserve(config, targets, record["incident_id"], "automatic")
         record["delivery"] = {n["ip"]: dict(state="dispatching", enrollment_id=n.get("enrollment_id"),
@@ -618,6 +623,7 @@ def launch_automatic(state, record, targets, mark, dispatch, worker=None, *, con
             record_delivery_results(record, execute())
             persist_incident_evidence(record)
             save_state(state)
+            pending_finish("automatic", record["incident_id"])
     finally:
         if locks is not None:
             release_targets(locks)
@@ -643,6 +649,7 @@ def run_manual_operation(config, nodes, kind, execute):
             import secrets
             operation_id=secrets.token_hex(16)
             with operation_owner_acquire(operation_id):
+                pending_begin("manual", operation_id)
                 coordinator_reserve(config, nodes, operation_id, "manual")
                 def publish(data):
                     # Keep authoritative evidence separate from the latest UI view.
@@ -654,6 +661,7 @@ def run_manual_operation(config, nodes, kind, execute):
                     results = execute(dict(config, _journal=journal), journal)
                     journal.finish(results, delivery_status)
                     coordinator_finish(nodes, operation_id, results)
+                    pending_finish("manual", operation_id)
                     return results
                 except BaseException:
                     journal.interrupted()
