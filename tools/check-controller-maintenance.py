@@ -85,6 +85,30 @@ def check_idle(state, web, update, monitor_owner, root_owner, cfg=None, core=Non
             return core["evidence_name"](path.name) and core["evidence_receipt"](cfg,path.name,record) is not None
         except (OSError,ValueError,RuntimeError,TypeError,KeyError) as exc:
             raise ReviewRefused("Invalid incident resolution evidence.") from exc
+    # An offline compaction index is root-owned evidence that only terminal,
+    # unreferenced operations were moved to a separate verified archive.
+    # Maintenance does not require the external backup to remain mounted.
+    if cfg is not None:
+        import hashlib
+        import re
+        for path in sorted(cfg.glob("incident-archive-index-*.json")):
+            index=safe_json(path,root_owner)
+            manifest=index.get("manifest")
+            if (set(index)!={"schema","archive","digest","manifest"} or index["schema"]!=1
+                    or not isinstance(manifest,dict) or set(manifest)!={"schema","policy","files"}
+                    or manifest["schema"]!=1 or manifest["policy"]!="terminal_unreferenced_only"
+                    or not isinstance(manifest["files"],dict) or not 1<=len(manifest["files"])<=256):
+                raise ReviewRefused("Invalid incident archive index.")
+            digest=hashlib.sha256(json.dumps(manifest,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
+            if index["digest"]!=digest or path.name!="incident-archive-index-"+digest+".json":
+                raise ReviewRefused("Incident archive index digest differs.")
+            for name,entry in manifest["files"].items():
+                match=re.fullmatch(r"(?:automatic-operation|manual-operation|incident-evidence|target-evidence-[0-9.]+)-([0-9a-f]{32})\.json",name)
+                if (not match or not isinstance(entry,dict) or set(entry)!={"identity","sha256","size"}
+                        or entry["identity"]!=match.group(1)
+                        or not isinstance(entry["sha256"],str) or not re.fullmatch("[0-9a-f]{64}",entry["sha256"])
+                        or type(entry["size"]) is not int or not 0<entry["size"]<=MAX_JSON):
+                    raise ReviewRefused("Invalid incident archive member index.")
     job = safe_json(web / ".manual-job.json", root_owner, optional=True)
     if job is not None and job.get("state") not in ("completed", "expired"):
         raise ReviewRefused("Manual authorization or operation unresolved.")

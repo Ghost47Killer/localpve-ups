@@ -18,3 +18,18 @@ Status reports evidence files/bytes, available disk/inodes and a low-capacity wa
 Review individual operation/target records, never the mutable aggregate incident.json. Existing current-target release receipt stays tied to that exact content, including an identical superseded archive. Historical records with no retained identity remain blocked for independent console review.
 
 New dispatch admission checks available filesystem headroom: 4 MiB plus 256 KiB per target and, where reported, 64 plus 8 free inodes per target. If insufficient, automatic dispatch is deferred and logged; manual dispatch is refused. No evidence is evicted. This is a preflight heuristic, not a guaranteed reservation. Restore capacity promptly; no automatic shutdown protection is possible without durable intent.
+
+## Offline export and compaction
+
+H-04 offline archive lifecycle: actual console tool tools/archive-incident-evidence.py plan/export/compact. Requires disarmed configuration, exclusive controller/broker/update/manual/monitor locks; administrator stops monitoring separately, tool never stops services. Protects all current target, latest manual, current/recent incident and nested scope references. Only whole terminal clean operation groups at least 7 days old eligible; uncertain/interrupted/latched evidence remains local even with receipt. Bounded 256 files/64 MiB export to separate root-owned private filesystem, exact raw SHA256 manifest, fsync publication and readback verification. Explicit compact requires matching digest and backup confirmation, rechecks whole-group eligibility and byte hashes, writes durable root-owned index before removing eligible local copies. Supports interruption after partial compaction using index; no automatic deletion. Maintenance validates root archive index, external storage need not stay mounted; archive availability/backup is operator responsibility. Owner locks, receipts and unresolved evidence remain retained, storage exhaustion still requires administrator action. No live execution; independent review of crash recovery and archive policy required. H-04 implemented awaiting validation, with conservative retention of unresolved evidence; H-03 remains in progress pending coordinator edge review.
+
+Use a reviewed matching installed candidate. Disarm protection, independently check utility power and host console state, stop the monitor using existing management controls, and ensure no operations are pending. Prepare a separate mounted backup filesystem with a dedicated root-owned mode 0700 archive directory and secure root-owned parent directories. Do not point the tool at controller state/config storage.
+
+    sudo python3 -I tools/archive-incident-evidence.py plan
+    sudo python3 -I tools/archive-incident-evidence.py export /mnt/incident-backup
+
+Review the exported archive path, digest and contents; make a separate verified backup copy. Then explicitly authorize compaction:
+
+    sudo python3 -I tools/archive-incident-evidence.py compact /mnt/incident-backup/incident-archive-DIGEST DIGEST --confirm-verified-backup
+
+Use the exact path and digest from export. If interrupted, rerun with the same archive and digest; do not remove the archive index. Only eligible resolved local evidence is compacted. Incomplete staging directories may remain for review. Maintain and independently verify offline backups; the controller retains a root-owned digest index, not the complete exported bytes. Never delete current target records, recent history, unresolved records, receipts or lock files. Restart monitoring deliberately after maintenance; automatic protection remains disarmed until separately authorized. This candidate has not passed physical acceptance.
