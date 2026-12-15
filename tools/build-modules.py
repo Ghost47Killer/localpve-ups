@@ -11,7 +11,7 @@ import re
 ROOT = Path(__file__).resolve().parents[1]
 CORE = ROOT / "src/pveups.py"
 MODULES = ROOT / "src/pveups_modules"
-NAMES = ("decision.py", "delivery.py")
+NAMES = ("decision.py", "delivery.py", "health.py")
 
 
 def bundled(source):

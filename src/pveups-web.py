@@ -35,7 +35,7 @@ LIB = Path("/usr/local/libexec")
 SOCKET = "/run/pveups-web-broker.sock"
 PORT = 8443
 LIMIT = 65536
-POLICY = {"poll": 5, "charge": 30, "runtime": 10, "confirm": 3, "loss_timeout": 0, "recovery_seconds": 300, "max_battery_seconds": 0}
+POLICY = {"poll": 5, "charge": 30, "runtime": 10, "confirm": 3, "loss_timeout": 0, "recovery_seconds": 300, "max_battery_seconds": 0, "health_interval": 3600}
 CORE = None
 
 
@@ -120,7 +120,7 @@ def label(v):
 def validate_policy(f):
     c = core()
     p = {
-        k: c.number(f.get(k, 0) if k in ("recovery_seconds", "max_battery_seconds") else f[k], lo, hi)
+        k: c.number(f.get(k, 3600 if k == "health_interval" else 0) if k in ("recovery_seconds", "max_battery_seconds", "health_interval") else f[k], lo, hi)
         for k, lo, hi in [
             ("poll", 5, 60),
             ("charge", 1, 100),
@@ -129,8 +129,11 @@ def validate_policy(f):
             ("loss_timeout", 0, 3600),
             ("recovery_seconds", 0, 3600),
             ("max_battery_seconds", 0, 86400),
+            ("health_interval", 0, 86400),
         ]
     }
+    if 0 < p["health_interval"] < 900:
+        fail("Health interval must be zero or at least 900 seconds.")
     if 0 < p["loss_timeout"] < 30:
         fail("Communication loss timeout must be 0 or at least 30 seconds.")
     return p
@@ -308,7 +311,7 @@ def sanitized(d):
             for n in d["nodes"]
         ],
         "clusters": d.get("clusters", {}),
-        "policy": {k: d.get(k, 0) if k in ("recovery_seconds", "max_battery_seconds") else d[k] for k in POLICY},
+        "policy": {k: d.get(k, 3600 if k == "health_interval" else 0) if k in ("recovery_seconds", "max_battery_seconds", "health_interval") else d[k] for k in POLICY},
         "protection": d.get("protection") is True,
         "monitor_enabled": d.get("monitor_enabled", True),
         "revision": d.get("revision", ""),
@@ -2213,11 +2216,12 @@ def ui_policy(csrf, s, monitor=False):
         ("loss_timeout", "Communication-loss timeout (0 = disabled)"),
         ("recovery_seconds", "Stable utility recovery (seconds; 0 = legacy two polls)"),
         ("max_battery_seconds", "Maximum time on battery (seconds; 0 = disabled)"),
+        ("health_interval", "Scheduled receiver check interval (seconds; 0 = disabled)"),
     ]
     inside = '<div class="grid">'
     for k, label in fields:
         visible = (k == "poll") if monitor else (k != "poll")
-        value = p.get(k, 0)
+        value = p.get(k, 3600 if k == "health_interval" else 0)
         inside += field(k, label, value, "number") if visible else hidden(k, value)
     inside += "</div>"
     return form(csrf, "policy", inside, "Save settings" if monitor else "Save policy")
@@ -2433,6 +2437,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         '<div class="grid ups-grid" id="local-live-telemetry" aria-live="polite"></div><p class="muted small" id="local-telemetry-note">Loading live readings…</p>'
     )
     out += dashboard_nodes(s)
+    out += '<section><h2>Operational health</h2><p id="receiver-health">Waiting for scheduled receiver checks.</p><small class="muted">UPS data is checked continuously. Receiver checks are read-only and scheduled when utility is stable. Authorization alone does not prove readiness.</small></section>'
     out += (
         '<section><div class="panelhead"><h2>Shutdown protection</h2><span id="dashboard-protection" class="badge">'
         + ("Enabled" if enabled else "Off")
@@ -2946,6 +2951,8 @@ function render(d){
   document.getElementById('dashboard-firewall').className='metric '+(d.firewall?'good':'critical');
   set('dashboard-protection',d.protection?(d.monitor&&d.firewall?'Enabled':'Unavailable'):'Off');
  }
+ const health=t.health, healthAge=health?d.server_time-health.at:Infinity;
+ set('receiver-health',!d.monitor?'Monitoring stopped':!health||!Number.isFinite(healthAge)||healthAge<0?'Receiver health unknown / not yet tested':(health.ok?'Scheduled receiver checks passed':'Receiver or cluster check failed')+' · '+Object.entries(health.nodes||{}).map(([a,v])=>a+': '+v).join(', ')+' · '+timeText(health.at));
  set('online-count',online+' / '+d.ups.length);set('monitor-mode',d.monitor?'Active':'Stopped');
  note.textContent=d.monitor?'Poll interval '+d.poll+' s · Dashboard refresh 5 s · Last poll '+(fresh?timeText(t.at):Number.isFinite(age)?'stale / clock anomaly ('+age.toFixed(1)+' s)':'waiting for valid telemetry'):'Monitoring stopped. Start UPS monitoring to see live data.';
 }

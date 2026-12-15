@@ -369,6 +369,9 @@ def validate(c):
     number(c["loss_timeout"], 0, 3600)
     number(c.get("recovery_seconds", 0), 0, 3600)
     number(c.get("max_battery_seconds", 0), 0, 86400)
+    number(c.get("health_interval", 3600), 0, 86400)
+    if 0 < c.get("health_interval", 3600) < 900:
+        fail("Health interval must be zero or at least 900 seconds.")
     if 0 < c["loss_timeout"] < 30:
         fail("Loss timeout must be zero or at least 30 s.")
     for u in c["ups"]:
@@ -1787,6 +1790,34 @@ def monitor():
 
 
 
+# BEGIN MODULE health.py
+def health_snapshot(config, verify, cluster_check, targets, parallel, now):
+    """Read-only checks. No credentials or raw transport output enter the report."""
+    nodes = config["nodes"]
+    statuses = parallel(nodes, verify)
+    node_status = {n["ip"]: status if status in ("live", "legacy", "unverified") else "unverified"
+                   for n, status in zip(nodes, statuses)}
+    target_ips = {n["ip"] for n in targets}
+    clusters = {}
+    for name, spec in config.get("clusters", {}).items():
+        if isinstance(spec, dict) and spec.get("mode") == "coordinated":
+            members = [n for n in nodes if n.get("cluster") == name]
+            if any(n["ip"] in target_ips for n in members):
+                clusters[name] = bool(cluster_check(config, name, members))
+    return dict(at=now(), revision=config.get("revision"), nodes=node_status, clusters=clusters,
+                targets=sorted(target_ips), ok=bool(target_ips)
+                and all(node_status.get(a) == "live" for a in target_ips) and all(clusters.values()))
+# END MODULE health.py
+
+
+def scheduled_health(config):
+    try:
+        data = health_snapshot(config, verify_node, cluster_preflight, protection_targets(config), parallel, time.time)
+        save_state(data, "health.json")
+    except Exception:
+        LOG.warning("Scheduled receiver health check failed")
+
+
 def monitor_loop(c, armed):
     state = read_state() if armed else None
     if state is not None:
@@ -1796,6 +1827,10 @@ def monitor_loop(c, armed):
     import threading
 
     threading.Thread(target=local_metrics_loop, args=(c,), daemon=True).start()
+    health_executor = cf.ThreadPoolExecutor(max_workers=1)
+    health_future = None
+    health_due = 0
+    health_revision = None
 
     def poll(u):
         try:
@@ -1825,6 +1860,23 @@ def monitor_loop(c, armed):
                 c["nodes"] = []
         if armed:
             automatic_step(c, state, readings, now, worker, time.monotonic())
+        # Receiver checks never block polling or send power-changing commands.
+        # Do not start new scheduled checks while an outage or dispatch is active.
+        try:
+            current = json.loads((CFG / "config.json").read_text())
+            interval = int(current.get("health_interval", 3600))
+            if current.get("revision") != health_revision:
+                health_due = 0
+            if (900 <= interval <= 86400 and current["nodes"] and readings
+                    and time.monotonic() >= health_due
+                    and (health_future is None or health_future.done())
+                    and not (worker and worker.pending)
+                    and all(utility_reading(r) for _, r in readings)):
+                health_future = health_executor.submit(scheduled_health, current)
+                health_revision = current.get("revision")
+                health_due = time.monotonic() + interval
+        except (OSError, ValueError, KeyError, TypeError):
+            LOG.warning("Scheduled health configuration unavailable")
         time.sleep(max(0, c["poll"] - (time.monotonic() - start)))
 
 
@@ -2106,6 +2158,15 @@ def local_telemetry():
         extra = json.loads(p.read_text())
         if extra.get("generation") == generation and 0 <= time.time() - extra.get("at", 0) < 90:
             data["metrics"] = extra.get("metrics", {})
+    try:
+        health = json.loads((STATE / "health.json").read_text())
+        config = json.loads((CFG / "config.json").read_text())
+        if (health.get("revision") == config.get("revision")
+                and 0 <= time.time() - health["at"] <= config.get("health_interval", 3600) + 120
+                and config.get("health_interval", 3600)):
+            data["health"] = health
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
     say(json.dumps(data))
 
 

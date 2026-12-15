@@ -659,7 +659,7 @@ class Release(unittest.TestCase):
         builder = runpy.run_path("tools/build-modules.py")
         source = Path("src/pveups.py").read_text()
         self.assertEqual(builder["bundled"](source), source)
-        for name in ("decision", "delivery"):
+        for name in ("decision", "delivery", "health"):
             module("src/pveups_modules/" + name)
 
     def test_delivery_classification_is_conservative(self):
@@ -669,6 +669,18 @@ class Release(unittest.TestCase):
             ("c", "SENT — ACCEPTED"), ("c", "NOT SENT — inventory changed")])
         self.assertEqual([record["delivery"][a]["state"] for a in "abcd"],
                          ["readiness_failed", "accepted", "uncertain", "uncertain"])
+
+    def test_scheduled_health_checks_no_power(self):
+        verify = Mock(return_value="live")
+        cluster = Mock(return_value=True)
+        report = c.health_snapshot(self.d, verify, cluster, self.d["nodes"], c.parallel, lambda: 1)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["nodes"], {node["ip"]: "live"})
+        self.assertNotIn("hostkey", str(report))
+        c.ssh.assert_not_called()
+        verify.return_value = "unverified"
+        self.assertFalse(c.health_snapshot(self.d, verify, cluster, self.d["nodes"], c.parallel, lambda: 2)["ok"])
+        self.assertFalse(c.health_snapshot(self.d, verify, cluster, [], c.parallel, lambda: 3)["ok"])
 
     def test_dependency_all_requires_every_feed(self):
         cfg = dict(self.d, ups_policy="all")
