@@ -1,0 +1,111 @@
+# UPS Control — product goal, feature parity and release roadmap
+
+## Destination
+
+Build a maintainable modular UPS controller with useful feature parity with [ffind-dev/pve-ups](https://github.com/ffind-dev/pve-ups) for standalone Proxmox and non-HA clusters, plus stricter isolation and durable shutdown authorization. Reference baseline v4.5.1, commit 8dd55a38f224dedef2129599ce88135f8a807d82. This is a functional comparison, not a requirement to replicate its transport or implementation. Verify upstream documentation/source when expanding compatibility. Previous estimates (~85% of intended non-HA feature coverage at 32 development commits) were qualitative; do not equate feature coverage with release readiness.
+
+Success means an operator can install the appliance on dedicated Debian 13, enroll hosts with minimal changes, configure UPS/node/cluster dependencies, simulate outage behavior, monitor live and historical telemetry, receive optional notifications, and safely update or remove the appliance. During an outage, power protection must remain reliable even if the website, optional services, storage or external network fail. A confirmed ACK is not proof of actual poweroff.
+
+## Architecture
+
+```text
+UPS feeds (read-only SNMP / future read-only adapters)
+  -> monitor identity, validated normalized telemetry
+  -> scoped decision engine + durable incident/target leases
+  -> stages / coordinated guest barrier / native transport
+  -> restricted SSH receiver on each Proxmox node
+
+Authenticated HTTPS UI -> constrained root broker -> fixed monitor actions
+                       -> optional one-shot manual worker
+                       -> optional signed maintenance service
+Monitor -> bounded history queue -> SQLite (no power authority)
+        -> local nonblocking event socket -> isolated notification UID
+                                      -> explicitly approved TLS endpoints
+```
+
+Single active controller outside any protected coordinated cluster. Prefer dedicated small PC or VM independent of the cluster power path. No general shell or broad API tokens, no automatic quorum changes. Required TLS, identity pinning, default-deny egress, separated accounts, independent signing, minimal host footprint and recoverable updates. Module authoring sources bundle deterministically into existing isolated core/web deployment; optional processes separate. No HA, Ceph, ntfy, multi-active controllers or multi-site failover in the current target.
+
+## Feature comparison and completion definition
+
+Status labels: **Candidate** = implemented in draft source (may be tested offline); **Partial** = foundation present but parity/integration incomplete; **Pending** = not implemented; **Deferred** = outside approved target. No entry implies physical acceptance.
+
+| Capability | Target status at 469fe014 |
+|---|---|
+| Multiple standard SNMP UPS devices, charge/runtime/time/recovery and per-UPS overrides | Candidate |
+| Per-node policy, redundant AND/OR power assignments | Candidate |
+| Standalone/cluster inventory, manual controls, staged non-HA shutdown | Candidate |
+| Scheduled health and fresh arming checks | Candidate; improve diagnostics |
+| Durable incident and delivery records, bounded readiness retry and v1 override | Candidate |
+| Receiver expiry/idempotency/no downgrade | Partial: v2 client/helper/preflight, migration pending |
+| Coordinated deadline and verified guest barrier | Candidate; independent stage-wide budget partial |
+| Async manual execution and live progress | Partial: optional worker source, systemd acceptance pending |
+| Power dependency/sequence view | Candidate basic; improve live visual detail |
+| Email and HTTPS notifications | Partial: isolated sender, provisioner, status/test; real endpoints and lifecycle pending |
+| Signed browser updates | Partial: trusted console staging/provisioner; release signing and lifecycle pending |
+| Telemetry database, graph ranges, CSV | Candidate; graph zoom, raw export and retention diagnostics pending |
+| Configured-topology outage simulation | Candidate; transport/guest fault scenarios pending |
+| Recorded outage replay | Partial: observation timeline only; decision/delivery replay pending |
+| APC PowerNet/CyberPower vendor drivers, autodetection | Pending |
+| Read-only NUT | Pending |
+| External read-only monitoring API | Pending beyond current authenticated local telemetry |
+| Safe configuration export/import, integrated help, setup wizard | Partial/pending |
+| Localization | Pending, lower priority |
+| HA/Ceph/multi-active/multi-site/ntfy | Deferred/excluded |
+
+## Milestones and gates
+
+### P0-A — Shutdown correctness and receiver migration (next)
+
+- Implement transactional v2 host migration, rollback/removal and private ledger lifecycle. Require exact existing managed enrollment, pinned host identity, synchronized clocks, no active operation; revoke access before privilege changes and verify no active sessions; retain console recovery. No automatic conversion or v1 downgrade. Explicit controller selection binds enrollment identity/revision and disarms protection. Add real forced SSH/sudo tests on disposable environment with stubbed power backend; prove old verbs rejected, expiry and duplicate safety, interrupt at each transaction boundary and recover.
+- Verify TTL/skew, clock jumps, ledger full, file ownership, symlink/hardlink rejection, durable intent and ambiguity after timeout/reboot. Never clear ledger to force replay. Review bounded retention without allowing expired ID reuse.
+- Extend absolute monotonic deadlines across all independent/staged batches and transport, including lock waits, retries, fresh reading age, controller-last ordering and no budget extension. Differentiate expired, not sent, accepted and uncertain. Explicit emergency fallback only as reviewed; no forced quorum or automatic unsafe degraded path.
+- Preserve requested initial + two readiness retries spaced 2 seconds, manual double confirmation, v1 explicit Send Anyway only for readiness; v2 clock requirement stays until safe alternative is approved.
+- Audit concurrent manual/automatic operations, receiver inventory revision changes, leases and interruption; keep monitor polling while workers run.
+
+Acceptance: exact-head unit/integration/negative tests; explicit fault injection for expiry during waits, concurrent access, power-off request timeout, inventory change, preflight failure and service restarts; no live host commands during automated testing.
+
+### P0-B — Deployment and security readiness
+
+- Integrate optional provisioning/remove/reconfigure/rollback for sender, manual worker, signed updater; preserve core firewall and secrets. Actual TLS success/failure, queue persistence and sender UID network-denial tests. No broad DNS or Internet access; endpoint pinning and hostname verification.
+- Installer/updater migration from supported legacy and v1 versions; backup/restore and interrupted migration rollback must leave protection off, never silently arm. Validate version, immutable revision, owner-controlled Ed25519 signature and increasing sequence. No generated production private key or user secrets committed. Guard maintenance during outage, stale telemetry, armed state, active shutdown or pending operation. Resolve partial state through explicit trusted console workflow.
+- Audit browser CSRF/origin/auth/revision, cancellation and stale form handling, management allowlist lockout, TLS, broker action scope, privileged file paths, unit lifecycle, updater integrity and host cleanup. Restrict GitHub main with owner-approved protection/required regression; verify exact candidate then exact main after authorized merge. Do not weaken checks to install.
+- Add repeatable disposable Debian 13 VM and Proxmox stub acceptance scripts/checklists. Run independent Codex audit with findings and fixes tracked. Require authorized physical validation before production promotion.
+
+Acceptance: fresh install/update/remove and fault injection across all services; independent audit findings resolved or explicitly accepted by owner; no unexpected rearm, privilege expansion, stale authorization, or network access.
+
+### P1 — History, simulation and operator experience
+
+- Record decision inputs (validated normalized readings and applicable policy revision), durable intent, stage/guest barrier and delivery outcomes with stable event codes, operation IDs and timestamps. Preserve unknown gaps and actual vs simulated evidence. Bounded retention and query cost, no secret data or critical-path database blocking.
+- Read-only replay of recorded events and policy snapshots; distinguish original observed outcomes from a new simulation. Expand simulator for multiple outages, missed readings, battery depletion, clock/communication and receiver failures, recovery and stage budgets with mocked transport. Never invoke real power-changing paths.
+- More useful history charts, zoom and time range, raw/aggregated CSV with explicit limits, storage health, incident reports. Live stage/node/guest progress, dependency diagram, countdowns and clearer diagnostics. Maintain compact dashboard, settings tiles, grouped clusters, refresh-on-details/events, red removal controls, confirmation UX and responsive themes.
+- Safe redacted export/import and backup restoration with schema checks, never import armed state; scoped authenticated read-only monitoring API with bounded response/rate and no power authority. Setup wizard, integrated help and operator documentation.
+
+Acceptance: reproducible replay against stored fixtures, no transport/state side effects in simulation, authenticated history/CSV/API, database full and service-down tests do not delay protection, desktop/mobile browser tests, no sensitive data in exports.
+
+### P2 — Hardware parity
+
+- Driver modules for RFC1628 (existing), APC PowerNet, CyberPower and optional NUT read-only. Verify vendor MIB/OID semantics, units, status/source, invalid/sentinel values and scale; explicit selected driver and safe detection with read-only probes, no untrusted arbitrary OID command injection. No SNMP SET or NUT power commands. Never silently translate unknown to utility.
+- Keep standard SNMP path stable for Eaton 5PX and other supported models. Prefer modern SNMPv3 auth/privacy when supported; legacy MD5/DES compatibility explicit warning. Validate input, output, charge, runtime and load with fixture and real read-only equipment tests; avoid extra polling blocking shutdown. Add setup guidance and compatibility matrix; localization optional.
+
+Acceptance: vendor fixtures from verified MIBs, normalized contract tests, real read-only samples, incorrect detection and fallback tests, firewall scoped ports only.
+
+### Release and long-term maintenance
+
+Version labels are planning targets, not promises. Draft v1.0.3 spans reliability/optional services/history/simulation work; determine version/migration sequence during release review, not during feature work. Candidate roadmap may be split into smaller releases if the owner approves. Production stays on current pinned channel until all relevant P0 gates and owner acceptance are met. No automatic merge/deploy in development.
+
+Final gates: exact-head regression (checksums, bundle parity, receiver negative tests, storage, notification, signing, installer/updater, firewall, migration, production HTTPS browser), independent Codex security/reliability audit, authorized physical non-HA cluster tests (including UPS outage/recovery, ordinary and late guests, external controller, BMC confirmation), reviewed install/update/rollback/remove guide, owner signing and release approval. Document real test results separately from mock results.
+
+## Known unresolved risks and decisions
+
+- V2 generated artifacts and preflight are not a transactional installer. Old receiver remains v1. V2 readiness override intentionally unavailable. Controller-side deadline cannot revoke OS-accepted power request.
+- Native fallback and independent stages do not yet implement a full shared hard budget. Acknowledgments are not physical evidence; stage completion is delivery, not guaranteed host off.
+- Optional worker holds existing broker mutation lock; only narrow read-only actions continue during work. Live systemd lifecycle and unresolved job recovery need testing.
+- Notification socket ingress is best-effort; queued events durable, ambiguous transmissions not blindly retried. Optional service config console-only.
+- Signed maintenance uses independently supplied CI receipt, not automatic fetching; key rotation/recovery and crash-safe full transaction remain open. No production key generated.
+- History sampled/downsampled, bounded retention; observation timeline not full historical replay. Simulator assumes instant accepted intent. No actual outage/receiver timing prediction.
+- Prior CI encountered deadline mock mismatch, mobile sticky-header overlap, intermittent confirmation cancellation request-count failure, standalone async import error. Fixes committed; rerun exact head and do not dismiss recurring failures.
+- Main was previously observed unprotected; verify current rules and obtain owner approval for changes. Never expose lab IPs/credentials/private keys in public source or handoff.
+
+## Documents
+
+[Active handoff](../ai/ACTIVE-HANDOFF.md) | [Chronological development log](../ai/DEVELOPMENT-LOG.md) | [Receiver migration](RECEIVER-V2-MIGRATION.md) | [Optional services](OPTIONAL-SERVICES.md) | [Security](SECURITY.md) | [Validation](VALIDATION.md) | [Cluster shutdown](CLUSTER-SHUTDOWN.md) | [Local appliance](LOCAL-APPLIANCE.md).
