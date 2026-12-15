@@ -716,8 +716,25 @@ class Release(unittest.TestCase):
         self.assertEqual(builder["bundled"](source), source)
         web_source = Path("src/pveups-web.py").read_text()
         self.assertEqual(builder["bundled"](web_source, builder["WEB_NAMES"]), web_source)
-        for name in ("configuration", "decision", "delivery", "health", "state", "cluster", "topology", "operations"):
+        for name in ("configuration", "decision", "delivery", "health", "state", "cluster", "topology", "operations", "stages"):
             module("src/pveups_modules/" + name)
+
+    def test_configurable_stages_keep_cluster_together_and_controller_last(self):
+        a = dict(node, ip="192.0.2.31", stage=3, cluster="lab")
+        b = dict(node, ip="192.0.2.32", stage=1, cluster="lab")
+        first = dict(node, ip="192.0.2.33", stage=1)
+        last = dict(node, ip="192.0.2.34", stage=1, local=True)
+        self.d.update(nodes=[a, b, last, first], clusters={"lab": dict(mode="coordinated", stage=2)})
+        batches = c.stage_batches(self.d, self.d["nodes"])
+        self.assertEqual(batches, [(1, [first]), (2, [a, b]), (9, [last])])
+        self.assertEqual(w.stage_batches(self.d, self.d["nodes"]), batches)
+        execute = self.stub(c, "dispatch_stage", side_effect=lambda cfg, members, readings: [(n["ip"], "ACCEPTED") for n in members])
+        results = c.dispatch_scopes(self.d, self.d["nodes"], [])
+        self.assertEqual([a for a, _ in results], [first["ip"], a["ip"], b["ip"], last["ip"]])
+        self.assertEqual(execute.call_count, 3)
+        self.d["clusters"]["lab"]["stage"] = 9
+        with self.assertRaises(RuntimeError):
+            c.validate_scopes(self.d)
 
     def test_topology_uses_configured_feeds_and_cluster_groups(self):
         a = dict(node, cluster="lab", ups_ips=[ups["ip"]], ups_policy="all")

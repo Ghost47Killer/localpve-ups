@@ -306,7 +306,7 @@ def sanitized(d):
             for u in d["ups"]
         ],
         "nodes": [
-            {k: n[k] for k in ("ip", "name", "local", "receiver", "enrollment_id", "cluster", "policy_mode", "ups_ips", "charge", "runtime", "late_guests", "ups_policy") if k in n}
+            {k: n[k] for k in ("ip", "name", "local", "receiver", "enrollment_id", "cluster", "policy_mode", "ups_ips", "charge", "runtime", "late_guests", "ups_policy", "stage") if k in n}
             | {"pinned": bool(n.get("hostkey"))}
             for n in d["nodes"]
         ],
@@ -1095,7 +1095,8 @@ def perform(action, f):
             fail("Create a cluster first.")
         groups[name] = dict(mode=f.get("mode", ""),
             deadline=c.number(f.get("deadline", 180), 30, 240), reserve=c.number(f.get("reserve", 60), 30, 300),
-            fallback=f.get("fallback", "hold"), outside=f.get("outside") == "yes")
+            fallback=f.get("fallback", "hold"), outside=f.get("outside") == "yes",
+            stage=c.number(f.get("stage", c.cluster_settings(d, name).get("stage", 1)), 1, 8))
         save_config(d)
         return "Cluster saved. Automatic protection is off."
     if action == "remove_cluster":
@@ -1121,6 +1122,7 @@ def perform(action, f):
         n["late_guests"] = f.get("late_guests") == "yes" if "policy_mode" in f else old.get("late_guests", False)
         n["policy_mode"] = f.get("policy_mode", old.get("policy_mode", "global"))
         n["ups_policy"] = f.get("ups_policy", old.get("ups_policy", "any"))
+        n["stage"] = c.number(f.get("stage", old.get("stage", 1)), 1, 8)
         if "ups_assignment" in f:
             scope = "all" if f.get("all_ups") == "yes" else f["ups_assignment"]
             available = {u["ip"] for u in d["ups"]}
@@ -2207,6 +2209,7 @@ def node_form(csrf, n=None, s=None):
         + '<p class="muted">Enter any valid ID/name or choose a suggestion. New groups start in independent mode.</p>'
         + select("policy_mode", "Automatic policy", [("global", "Global thresholds"), ("custom", "Node thresholds"), ("disabled", "Monitor only")], n.get("policy_mode", "global"))
         + select("ups_policy", "UPS dependency", [("any", "OR — any feed triggers"), ("all", "AND — all feeds trigger (redundant)")], n.get("ups_policy", "any"))
+        + field("stage", "Shutdown stage (1–8; independent nodes)", n.get("stage", 1), "number")
         + field("charge", "Node battery threshold (%)", n.get("charge", p["charge"]), "number")
         + field("runtime", "Node runtime threshold (minutes)", n.get("runtime", p["runtime"]), "number")
         + "</div>" + ups_assignment_fields(n, s)
@@ -2371,6 +2374,7 @@ def cluster_form(csrf, name="", spec=None):
     fields = (hidden("name", name) if name else hidden("create", "yes")
               + field("name", "Cluster ID / Name", placeholder="HomeLab"))
     fields += select("mode", "Shutdown policy", [("coordinated", "Coordinated (guests first, then hosts)"), ("independent", "Independent nodes; native manual cluster shutdown")], spec["mode"])
+    fields += field("stage", "Coordinated cluster stage (1–8)", spec.get("stage", 1), "number")
     fields += field("deadline", "Guest verification deadline (seconds; 30–240)", spec.get("deadline", 180), "number")
     fields += field("reserve", "UPS remaining runtime reserve (seconds; 30–300)", spec.get("reserve", 60), "number")
     fields += select("fallback", "When deadline expires", [("hold", "Hold host poweroff; inspect guests"), ("native", "Native graceful poweroff; Proxmox may force remaining guests")], spec.get("fallback", "hold"))
@@ -2455,6 +2459,7 @@ def dashboard_nodes(s):
             out += ('<div class="node-mini"><div><strong>' + esc(n["name"])
                     + '</strong><small>' + esc(n["ip"])
                     + ' · ' + ("VM host · last" if n.get("local") else "Remote")
+                    + ' · ' + ("Last stage" if n.get("local") else "Stage " + str(effective_stage(s, n)))
                     + '</small><small class="' + ("good" if ready(n) else "muted") + '">' + esc(status)
                     + '</small></div><div class="node-mini-actions">' + ui_button("Manage", "node-" + n["ip"])
                     + dashboard_shutdown_button(n["ip"], "Shutdown", bool(s.get("firewall") and ready(n))) + "</div></div>")
@@ -2480,9 +2485,35 @@ def power_topology(s):
     return out + '</section>'
 
 
+# BEGIN MODULE stages.py
+def effective_stage(config, node):
+    """Stages order dispatch batches, not proof of physical shutdown."""
+    if node.get("local"):
+        return 9
+    cluster = config.get("clusters", {}).get(node.get("cluster", ""), {})
+    if isinstance(cluster, dict) and cluster.get("mode") == "coordinated":
+        value = cluster.get("stage", 1)
+    else:
+        value = node.get("stage", 1)
+    if type(value) is not int or not 1 <= value <= 8:
+        raise RuntimeError("Invalid shutdown stage.")
+    return value
+
+
+def stage_batches(config, nodes):
+    buckets = {}
+    for node in nodes:
+        stage = effective_stage(config, node)
+        buckets.setdefault(stage, []).append(node)
+    return [(stage, buckets[stage]) for stage in sorted(buckets)]
+# END MODULE stages.py
+
+
 def render_shutdown_preview(s):
     plan = shutdown_preview(s)
-    out = '<section><h2>Shutdown order preview</h2><p class="muted">For a single dispatch batch. Independently triggered scopes can start at different times.</p>'
+    out = '<section><h2>Shutdown order preview</h2><p class="muted">Stages run in order within a single triggered batch. Each stage waits for delivery results, not physical poweroff. Independently triggered scopes can start at different times. Failed delivery does not prevent later targets from receiving shutdown; coordinated guest barriers remain enforced. Native emergency cluster shutdown bypasses stages.</p>'
+    for stage, nodes in stage_batches(s, s.get("nodes", [])):
+        out += '<div class="settingsrow"><strong>' + ("Controller host · last" if stage == 9 else "Stage " + str(stage)) + '</strong><span>' + esc(", ".join(n["name"] for n in nodes)) + '</span></div>'
     for g in plan["coordinated"]:
         normal = [n["name"] for n in g["nodes"] if not n.get("late_guests")]
         late = [n["name"] for n in g["nodes"] if n.get("late_guests")]

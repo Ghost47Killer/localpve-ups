@@ -12,8 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CORE = ROOT / "src/pveups.py"
 WEB = ROOT / "src/pveups-web.py"
 MODULES = ROOT / "src/pveups_modules"
-NAMES = ("configuration.py", "decision.py", "delivery.py", "health.py", "state.py", "cluster.py", "operations.py")
-WEB_NAMES = ("topology.py",)
+NAMES = ("configuration.py", "decision.py", "delivery.py", "health.py", "state.py", "cluster.py", "operations.py", "stages.py")
+WEB_NAMES = ("topology.py", "stages.py")
 
 
 def bundled(source, names=NAMES):

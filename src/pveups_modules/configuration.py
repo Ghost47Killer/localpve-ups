@@ -35,6 +35,8 @@ def validate_scopes(c):
             raise RuntimeError("Unsupported cluster mode.")
         _configuration_number(spec.get("deadline", 180), 30, 240)
         _configuration_number(spec.get("reserve", 60), 30, 300)
+        if type(spec.get("stage", 1)) is not int or not 1 <= spec.get("stage", 1) <= 8:
+            raise RuntimeError("Invalid coordinated cluster shutdown stage.")
         if spec.get("fallback", "hold") not in ("hold", "native") or type(spec.get("outside", False)) is not bool:
             raise RuntimeError("Invalid cluster deadline policy.")
     ups = {u["ip"] for u in c["ups"]}
@@ -46,6 +48,8 @@ def validate_scopes(c):
             raise RuntimeError("Invalid guest dependency setting.")
         if cluster and cluster_mode(c, cluster) == "coordinated" and n.get("local"):
             raise RuntimeError("Coordinated mode requires the active controller outside the protected cluster.")
+        if type(n.get("stage", 1)) is not int or not 1 <= n.get("stage", 1) <= 8:
+            raise RuntimeError("Invalid node shutdown stage.")
         if n.get("ups_policy", "any") not in ("any", "all"):
             raise RuntimeError("Invalid UPS dependency policy.")
         mode = n.get("policy_mode", "global")

@@ -310,6 +310,8 @@ def validate_scopes(c):
             raise RuntimeError("Unsupported cluster mode.")
         _configuration_number(spec.get("deadline", 180), 30, 240)
         _configuration_number(spec.get("reserve", 60), 30, 300)
+        if type(spec.get("stage", 1)) is not int or not 1 <= spec.get("stage", 1) <= 8:
+            raise RuntimeError("Invalid coordinated cluster shutdown stage.")
         if spec.get("fallback", "hold") not in ("hold", "native") or type(spec.get("outside", False)) is not bool:
             raise RuntimeError("Invalid cluster deadline policy.")
     ups = {u["ip"] for u in c["ups"]}
@@ -321,6 +323,8 @@ def validate_scopes(c):
             raise RuntimeError("Invalid guest dependency setting.")
         if cluster and cluster_mode(c, cluster) == "coordinated" and n.get("local"):
             raise RuntimeError("Coordinated mode requires the active controller outside the protected cluster.")
+        if type(n.get("stage", 1)) is not int or not 1 <= n.get("stage", 1) <= 8:
+            raise RuntimeError("Invalid node shutdown stage.")
         if n.get("ups_policy", "any") not in ("any", "all"):
             raise RuntimeError("Invalid UPS dependency policy.")
         mode = n.get("policy_mode", "global")
@@ -1362,7 +1366,42 @@ def coordinated_dispatch(c, name, nodes, readings=()):
     return results
 
 
+# BEGIN MODULE stages.py
+def effective_stage(config, node):
+    """Stages order dispatch batches, not proof of physical shutdown."""
+    if node.get("local"):
+        return 9
+    cluster = config.get("clusters", {}).get(node.get("cluster", ""), {})
+    if isinstance(cluster, dict) and cluster.get("mode") == "coordinated":
+        value = cluster.get("stage", 1)
+    else:
+        value = node.get("stage", 1)
+    if type(value) is not int or not 1 <= value <= 8:
+        raise RuntimeError("Invalid shutdown stage.")
+    return value
+
+
+def stage_batches(config, nodes):
+    buckets = {}
+    for node in nodes:
+        stage = effective_stage(config, node)
+        buckets.setdefault(stage, []).append(node)
+    return [(stage, buckets[stage]) for stage in sorted(buckets)]
+# END MODULE stages.py
+
+
 def dispatch_scopes(c, nodes, readings):
+    results = []
+    for stage, members in stage_batches(c, nodes):
+        journal = c.get("_journal")
+        if journal:
+            for n in members:
+                journal.update(n["ip"], "stage_" + str(stage) + "_starting")
+        results.extend(dispatch_stage(c, members, readings))
+    return results
+
+
+def dispatch_stage(c, nodes, readings):
     groups = {}
     native, local = [], []
     for n in nodes:
@@ -1622,7 +1661,7 @@ def manual_cluster(c, name, native=False):
     manual = dict(c, nodes=nodes, authorization=None)
     if cluster_mode(c, name) == "coordinated":
         return coordinated_dispatch(manual, name, nodes)
-    return live_dispatch(manual)
+    return dispatch_scopes(manual, nodes, ())
 
 
 # BEGIN MODULE decision.py
