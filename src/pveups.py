@@ -1681,7 +1681,7 @@ EVENTS = {
     "shutdown_started": "critical", "shutdown_accepted": "info",
     "shutdown_failed": "critical", "shutdown_uncertain": "critical",
     "protection_disabled": "warning", "update_completed": "info",
-    "update_failed": "critical",
+    "update_failed": "critical", "test_notification": "info",
 }
 
 
@@ -1752,7 +1752,7 @@ def enqueue(queue, events, destinations, now):
     dropped = 0
     for event in events:
         for dest in destinations:
-            if not dest.get("enabled") or SEVERITIES[event["severity"]] < SEVERITIES[dest.get("minimum", "info")]:
+            if not dest.get("enabled") or (event["kind"] != "test_notification" and SEVERITIES[event["severity"]] < SEVERITIES[dest.get("minimum", "info")]):
                 continue
             key = (dest["id"], event["id"])
             if key in existing:

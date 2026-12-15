@@ -124,7 +124,10 @@ def receive(sock, allowed, now):
              if level == socket.SOL_SOCKET and kind == socket.SCM_CREDENTIALS and len(data) == struct.calcsize("3i")]
     if len(creds) != 1 or creds[0][1] not in allowed:
         return None
-    return accepted_event(raw, now)
+    event = accepted_event(raw, now)
+    if event and event["kind"] == "test_notification" and creds[0][1] != 0:
+        return None
+    return event
 
 
 def activated_socket():

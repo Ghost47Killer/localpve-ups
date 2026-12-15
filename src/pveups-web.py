@@ -965,6 +965,29 @@ def save_node_assignments(d, f):
     return "Node assignments saved together. Automatic protection is off; review and enable it again."
 
 
+# BEGIN MODULE notification_admin.py
+"""Bounded redaction of unprivileged notification queue status."""
+
+
+def summarize_notification_queue(data):
+    if not isinstance(data, dict) or data.get("schema") != 1:
+        raise ValueError("Invalid notification queue.")
+    jobs, history = data["jobs"], data["history"]
+    if not isinstance(jobs, list) or len(jobs) > 128 or not isinstance(history, list) or len(history) > 1024:
+        raise ValueError("Invalid notification queue.")
+    dropped = data["dropped"]
+    if type(dropped) is not int or not 0 <= dropped < 2**63:
+        raise ValueError("Invalid notification queue.")
+    counts = dict(accepted=0, failed=0, uncertain=0)
+    for item in history:
+        state = item.get("status")
+        if state not in counts:
+            raise ValueError("Invalid notification history.")
+        counts[state] += 1
+    return dict(queued=len(jobs), dropped=dropped, **counts)
+# END MODULE notification_admin.py
+
+
 BROWSER_UPDATE_SERVICE = "pveups-browser-update.service"
 
 
@@ -1025,6 +1048,72 @@ def request_browser_update(d, f):
     return "Verified update requested. Management will reconnect after maintenance. Inspect the console if unavailable; protection stays off."
 
 
+def notification_info(d):
+    c = core()
+    policy = c.read_notification_policy()
+    protected = {n["ip"] for n in d["ups"] + d["nodes"]} | {settings()["bind"]}
+    pairs = c.notification_pairs(policy, protected)
+    if not pairs:
+        return dict(state="disabled", endpoints=0)
+    enabled = active("pveups-notify.socket")
+    result = dict(state="ready" if enabled else "unavailable", endpoints=len(pairs))
+    # The sender owns queue state. Root reads only a fixed regular file and
+    # returns closed numeric counters, never arbitrary content or secrets.
+    try:
+        root = Path("/var/lib/pveups-notify")
+        uid = pwd.getpwnam("pveups-notify").pw_uid
+        parent = root.lstat()
+        if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != uid or parent.st_mode & 0o077:
+            return result
+        fd = os.open(root / "notifications.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            st = os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_nlink != 1 or st.st_mode & 0o077:
+                return result
+            raw = stream.read(2*1024*1024 + 1)
+        if len(raw) <= 2*1024*1024:
+            result["queue"] = summarize_notification_queue(json.loads(raw))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return result
+
+
+def request_notification_test(d, f, socket_factory=socket.socket):
+    if not d.get("revision") or f.get("revision") != d["revision"] or f.get("confirm") != "yes":
+        fail("Confirm the notification test from the latest Settings page.")
+    if not check_password(f.get("current", ""), auth_record()):
+        fail("Current administrator password required for a notification test.")
+    if not firewall_ok() or notification_info(d)["state"] != "ready":
+        fail("Notification service or its managed firewall policy is unavailable.")
+    c = core()
+    event = c.make_event("test_notification", "UPS Control", secrets.token_hex(16), time.time())
+    # Rate-limit explicit test requests independently of automatic shutdowns.
+    # The broker already serializes this action. Use a root-owned config-side
+    # marker, not a monitor-owned file. A failed send consumes the cooldown.
+    marker = WCFG / ".notification-test.json"
+    try:
+        with os.fdopen(os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            st = os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o077 or st.st_nlink != 1:
+                fail("Unsafe notification test marker.")
+            prior = json.loads(stream.read(4096))["at"]
+            if type(prior) not in (int, float) or not 0 <= prior < 2**53:
+                fail("Invalid notification test marker.")
+            if time.time() - prior < 60:
+                fail("Wait at least 60 seconds between notification tests.")
+    except FileNotFoundError:
+        pass
+    except (OSError, KeyError, TypeError, json.JSONDecodeError):
+        fail("Notification test marker unavailable; inspect from console.")
+    c.put(marker, json.dumps({"at": time.time()}) + "\n", 0o600)
+    try:
+        with socket_factory(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as sock:
+            sock.sendto(json.dumps(event, separators=(",", ":")).encode(), c.NOTIFICATION_SOCKET)
+    except OSError:
+        fail("Notification test could not reach the local sender.")
+    return "Test submitted to local notification ingress. Delivery is not confirmed; refresh Settings and check the destination."
+
+
 def perform(action, f):
     # Only this closed dispatch is callable by the separate web account.
     if action != "password" and setup_required(auth_record()):
@@ -1034,6 +1123,7 @@ def perform(action, f):
     if action == "status":
         out = sanitized(d)
         out["browser_update"] = browser_update_info()
+        out["notifications"] = notification_info(d)
         st = settings()
         out.update(
             monitor=active("pveups.service"),
@@ -1051,6 +1141,8 @@ def perform(action, f):
         return out
     if action == "browser_update":
         return request_browser_update(d, f)
+    if action == "notification_test":
+        return request_notification_test(d, f)
     if action in ("save_management", "save_ssh"):
         return fresh_save_network(action, d, f)
     if action == "manual_shutdown":
@@ -2356,7 +2448,7 @@ def ui_action_route(action, requested=""):
         ("ups", ("save_ups", "remove_ups")),
         ("nodes", ("save_node", "save_assignments", "remove_node", "enroll", "download_cleanup", "pin", "save_cluster", "remove_cluster", "verify_cluster")),
         ("policy", ("enable_protection", "disable_protection")),
-        ("settings", ("save_management", "save_ssh", "backup", "backups", "password", "browser_update")),
+        ("settings", ("save_management", "save_ssh", "backup", "backups", "password", "browser_update", "notification_test")),
     ]:
         if action in actions:
             return route
@@ -2588,6 +2680,23 @@ def render_shutdown_preview(s):
         out += '<div class="settingsrow"><strong>Controller host · last</strong><span>' + esc(", ".join(n["name"] for n in plan["controller"])) + '</span></div>'
     return out + '</section>'
 
+
+
+def notification_panel(csrf, s):
+    data = s.get("notifications", {})
+    out = '<div data-settings-tile="notifications"><section><h2>Notifications</h2>'
+    status = {"ready": "Local ingress enabled", "unavailable": "Sender unavailable", "disabled": "Disabled"}.get(data.get("state"), "Unavailable")
+    out += '<div class="settingsrow"><span>Status</span><strong>' + esc(status) + '</strong></div>'
+    out += '<div class="settingsrow"><span>Approved TLS endpoints</span><strong>' + esc(str(data.get("endpoints", 0))) + '</strong></div>'
+    for key, label in (("queued", "Pending delivery"), ("accepted", "Accepted"), ("failed", "Failed"), ("uncertain", "Uncertain"), ("dropped", "Dropped")):
+        if key in data.get("queue", {}):
+            out += '<div class="settingsrow"><span>' + label + '</span><strong>' + esc(str(data["queue"][key])) + '</strong></div>'
+    out += '<p class="muted">Configure email or HTTPS webhook endpoints through trusted console provisioning. No credentials are displayed. Counts reflect the retained queue/history, not physical shutdown.</p>'
+    if data.get("state") == "ready":
+        out += form(csrf, "notification_test", hidden("revision", s.get("revision", ""))
+                    + field("current", "Current administrator password", "", "password")
+                    + check("confirm", "Send a test to enabled notification destinations"), "Send notification test")
+    return out + "</section></div>"
 
 
 def browser_update_panel(csrf, s):
@@ -3014,6 +3123,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + ui_policy(csrf, s, True)
         + '<p class="muted">Dashboard refresh: 5 seconds. Optional voltage and load readings: every 30 seconds. Saving settings preserves monitoring and disables automatic protection.</p></section></div>'
     )
+    out += notification_panel(csrf, s)
     out += (
         '<div data-settings-tile="backups" id="backups"><section><h2>Backup &amp; updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.2</strong></div><div class="settingsrow"><span>Update source</span><strong>Verified signed staging / console</strong></div>'
         + browser_update_panel(csrf, s)

@@ -42,6 +42,12 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(len(full), n.MAX_QUEUE)
         self.assertEqual(dropped, 73)
 
+    def test_explicit_test_reaches_enabled_destinations_despite_severity_filter(self):
+        event = n.make_event("test_notification", "UPS Control", "test", 100)
+        queue, dropped = n.enqueue([], [event], [dict(self.dest, minimum="critical"),
+                                                   dict(self.dest, id="off", enabled=False)], 100)
+        self.assertEqual((len(queue), dropped), (1, 0))
+
     def test_queue_retry_and_interruption(self):
         queue, _ = n.enqueue([], [self.event], [self.dest], 100)
         job = n.begin_attempt(n.next_due(queue, 100), 100)

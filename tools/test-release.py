@@ -746,6 +746,37 @@ class Release(unittest.TestCase):
         c.live_dispatch.assert_called_once()
         self.assertIn("unconfirmed", c.read_state()["sent"]["results"])
 
+    def test_notification_summary_redacts_queue(self):
+        data = dict(schema=1, jobs=[{"secret":"never expose"}], dropped=3,
+                    history=[dict(status="accepted", token="secret"), dict(status="uncertain")])
+        self.assertEqual(w.summarize_notification_queue(data),
+                         dict(queued=1, dropped=3, accepted=1, failed=0, uncertain=1))
+        with self.assertRaises(ValueError):
+            w.summarize_notification_queue(dict(data, dropped="secret"))
+
+    def test_notification_test_requires_password_and_revision(self):
+        self.stub(w, "notification_info", return_value=dict(state="ready"))
+        self.stub(w, "WCFG", new=self.tmp)
+        self.stub(c, "put")
+        fields = dict(revision=self.d["revision"], confirm="yes", current="password")
+        sock = Mock()
+        ctx = Mock()
+        ctx.__enter__ = Mock(return_value=sock)
+        ctx.__exit__ = Mock(return_value=False)
+        factory = Mock(return_value=ctx)
+        for change in (dict(revision="old"), dict(confirm="no")):
+            with self.assertRaises(ValueError):
+                w.request_notification_test(self.d, dict(fields, **change), factory)
+        w.check_password.return_value = False
+        with self.assertRaises(ValueError):
+            w.request_notification_test(self.d, fields, factory)
+        factory.assert_not_called()
+        w.check_password.return_value = True
+        self.assertIn("not confirmed", w.request_notification_test(self.d, fields, factory))
+        event = json.loads(sock.sendto.call_args.args[0])
+        self.assertEqual(event["kind"], "test_notification")
+        self.assertEqual(sock.sendto.call_args.args[1], c.NOTIFICATION_SOCKET)
+
     def test_notification_egress_is_narrow_and_excludes_inventory(self):
         entries = [dict(address="192.0.2.50", port=443),
                    dict(address=node["ip"], port=443), dict(address=ups["ip"], port=587),
@@ -790,7 +821,7 @@ class Release(unittest.TestCase):
         self.assertEqual(builder["bundled"](source), source)
         web_source = Path("src/pveups-web.py").read_text()
         self.assertEqual(builder["bundled"](web_source, builder["WEB_NAMES"]), web_source)
-        for name in ("configuration", "decision", "delivery", "health", "state", "cluster", "topology", "operations", "stages", "deadlines", "notifications", "notification_events", "notification_policy"):
+        for name in ("configuration", "decision", "delivery", "health", "state", "cluster", "topology", "operations", "stages", "deadlines", "notifications", "notification_events", "notification_policy", "notification_admin"):
             module("src/pveups_modules/" + name)
 
     def test_configurable_stages_keep_cluster_together_and_controller_last(self):

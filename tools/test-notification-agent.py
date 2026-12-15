@@ -47,6 +47,15 @@ class AgentTests(unittest.TestCase):
         sock.recvmsg.return_value = (raw, [], 0, None)
         self.assertIsNone(a.receive(sock, {1001}, 100))
 
+    def test_test_notification_requires_root_peer(self):
+        sock = Mock()
+        event = a.logic.make_event("test_notification", "UPS Control", "fixture", 100)
+        raw = json.dumps(event).encode()
+        for uid in (1001, 0):
+            sock.recvmsg.return_value = (raw, [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS,
+                                               struct.pack("3i", 123, uid, 1001))], 0, None)
+            self.assertEqual(a.receive(sock, {1001, 0}, 100), event if uid == 0 else None)
+
     def test_reject_malformed_stale_or_oversized(self):
         for event in (dict(self.event, severity="critical"), dict(self.event, subject="x\nbad"),
                       dict(self.event, at=10**12), dict(self.event, password="secret")):
