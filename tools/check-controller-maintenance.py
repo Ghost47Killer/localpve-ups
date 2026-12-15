@@ -87,7 +87,7 @@ def check_idle(state, web, update, monitor_owner, root_owner):
         if operation is not None and operation.get("state") != "completed":
             raise ReviewRefused("Update operation unresolved.")
     names = sorted(state.glob("automatic-operation-*.json")) + sorted(state.glob("manual-operation-*.json"))
-    for path in sorted(state.glob("target-delivery-*.json")):
+    for path in sorted(state.glob("target-delivery-*.json")) + sorted(state.glob("target-evidence-*.json")):
         evidence = safe_json(path, monitor_owner)
         if evidence.get("state") not in SAFE_DELIVERY:
             raise ReviewRefused("Unresolved shared target evidence; independently reconcile before migration.")
@@ -99,6 +99,9 @@ def check_idle(state, web, update, monitor_owner, root_owner):
         if journal.get("status") != "finished":
             raise ReviewRefused("Shutdown journal is unfinished or interrupted.")
         check_deliveries(journal.get("nodes"))
+    for path in sorted(state.glob("incident-evidence-*.json")):
+        record = safe_json(path, monitor_owner)
+        check_deliveries(record.get("delivery"))
     incident = safe_json(state / "incident.json", monitor_owner, optional=True)
     if incident is not None:
         records = incident.get("incidents", [])

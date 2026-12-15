@@ -5,6 +5,9 @@ def scoped_plan(c, state, readings, clock, recovery_blocked=False):
     readings = [(u["ip"], by_address.get(u["ip"])) for u in c["ups"]]
     scopes = state.setdefault("node_scopes", {})
     previous = state.get("sent")
+    # Runtime passes affected addresses; retain the bool contract for pure simulations.
+    def blocked(address):
+        return recovery_blocked if isinstance(recovery_blocked, bool) else address in recovery_blocked
     authorization = c["authorization"]
     targets, reasons = [], []
     attempts = {}
@@ -21,7 +24,7 @@ def scoped_plan(c, state, readings, clock, recovery_blocked=False):
                       authorization=authorization, retry_blocked=True)
         policy, selected = node_policy(c, n)
         relevant = [(a, r) for a, r in readings if not selected or a in selected]
-        trips = incident_step(policy, ns, relevant, clock, "cluster", recovery_blocked, allow_latched=True)
+        trips = incident_step(policy, ns, relevant, clock, "cluster", blocked(address), allow_latched=True)
         if not trips or n.get("policy_mode", "global") == "disabled":
             continue
         name = n.get("cluster", "")
@@ -57,7 +60,7 @@ def scoped_plan(c, state, readings, clock, recovery_blocked=False):
         selected = [node_policy(c, n)[1] for n in members]
         relevant = [r for a, r in readings if any(not ips or a in ips for ips in selected)]
         restored = bool(relevant) and all(utility_reading(r) for r in relevant)
-        if recovery_step(c, group_state, restored and not recovery_blocked, clock):
+        if recovery_step(c, group_state, restored and not any(blocked(n["ip"]) for n in members), clock):
             group_state["sent"] = None
         if name in triggered_groups and group_state["sent"] is None:
             targets.extend(members)

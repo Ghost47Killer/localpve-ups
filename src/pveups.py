@@ -1910,10 +1910,61 @@ def coordinator_boot():
     return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
 
+def coordinator_busy_scopes(config, worker=None):
+    """Snapshot affected leases without waiting or acquiring power authority.
+
+    Include manual work even if no automatic worker exists. Coordinated
+    memberships share recovery eligibility; a local host depends on the
+    controller-wide exclusive lease. Never block unrelated remote scopes
+    solely because another automatic future exists.
+    """
+    busy=set()
+    if worker:
+        for _, record, local in worker.pending:
+            busy.update(record.get("delivery",{}))
+            if local:
+                return {n["ip"] for n in config["nodes"]}
+    for n in config["nodes"]:
+        if n["ip"] in busy:
+            continue
+        locks=acquire_targets([n])
+        if locks is None:
+            busy.add(n["ip"])
+        else:
+            release_targets(locks)
+    groups={n.get("cluster") for n in config["nodes"] if n["ip"] in busy
+            and n.get("cluster") and cluster_mode(config,n["cluster"])=="coordinated"}
+    return busy | {n["ip"] for n in config["nodes"] if n.get("cluster") in groups}
+
+
+def coordinator_archive_previous(node, record):
+    """Preserve exact superseded evidence before replacing a target reservation.
+
+    Target lease serializes this file. Never overwrite an existing different
+    archive or evict unresolved evidence to make room. Resolved archival and
+    capacity administration belong to the explicit reconciliation workflow.
+    """
+    if record is None:
+        return
+    filename="target-evidence-"+ip(node["ip"])+"-"+record["operation_id"]+".json"
+    path=STATE/filename
+    if os.path.lexists(path):
+        st=path.lstat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or st.st_nlink!=1
+                or stat.S_IMODE(st.st_mode)!=0o600 or st.st_size>16384
+                or json.loads(path.read_text())!=record):
+            fail("Existing incident evidence archive differs; inspect before dispatch.")
+    else:
+        persist_json(STATE,record,filename)
+
+
 def coordinator_reserve(config, nodes, operation_id, mode):
     # Check all members under their target leases before publishing any intent.
     if any(coordinator_blocked(n) for n in nodes):
         fail("Shutdown held by shared incident evidence; verify the previous operation and utility recovery.")
+    # Archive every old reservation before publishing a single new one.
+    for n in nodes:
+        coordinator_archive_previous(n, coordinator_read(n["ip"]))
     boot = coordinator_boot()
     for n in nodes:
         name = n.get("cluster", "")
@@ -1951,7 +2002,7 @@ def coordinator_finish(nodes, operation_id, results):
         persist_json(STATE,r,coordinator_path(n["ip"]).name)
 
 
-def coordinator_recover(config, readings, clock, epoch, sample_started=None):
+def coordinator_recover(config, readings, clock, epoch, sample_started=None, blocked=()):
     """Only post-operation, continuously valid utility samples can release a latch.
 
     This releases same-outage suppression, not unresolved evidence. Enrollment
@@ -1977,7 +2028,7 @@ def coordinator_recover(config, readings, clock, epoch, sample_started=None):
             # A crash after intent is ambiguous, but verified fresh utility
             # establishes a new outage boundary; its evidence remains on disk.
             feeds=set(r["feeds"])|set(coordinator_feeds(config,n))
-            restored=bool(feeds) and all(utility_reading(by_address.get(a)) for a in feeds)
+            restored=n["ip"] not in blocked and bool(feeds) and all(utility_reading(by_address.get(a)) for a in feeds)
             if r.get("recovery_epoch")!=epoch or r.get("recovery_boot")!=boot or r.get("recovery_revision")!=config.get("revision"):
                 r.update(recovery=0,recovery_since=None,recovery_last=None,
                          recovery_epoch=epoch,recovery_boot=boot,recovery_revision=config.get("revision"))
@@ -2135,6 +2186,7 @@ class AutomaticDispatchWorker:
             except Exception:
                 record_delivery_results(record, "DELIVERY UNCONFIRMED — worker interrupted; no automatic retry")
                 LOG.warning("Shutdown worker interrupted; verify independently")
+            persist_incident_evidence(record)
             changed = True
         self.pending = active
         if changed:
@@ -2147,18 +2199,20 @@ def automatic_journal_name(incident_id):
     return "automatic-operation-" + incident_id + ".json"
 
 
+def persist_incident_evidence(record):
+    identity=record.get("incident_id")
+    if not isinstance(identity,str) or not re.fullmatch("[0-9a-f]{32}",identity):
+        fail("Invalid operation evidence identity.")
+    save_state(record,"incident-evidence-"+identity+".json")
+
+
 def prune_automatic_journals(state, worker):
-    # Only this monitor creates automatic journals; never prune live workers.
-    retained = {r.get("incident_id") for r in state.get("incidents", []) if isinstance(r, dict)}
-    if worker:
-        retained.update(r.get("incident_id") for _, r, _ in worker.pending)
-    for p in STATE.glob("automatic-operation-*.json"):
-        if re.fullmatch(r"automatic-operation-[0-9a-f]{32}\.json", p.name):
-            if p.stem.removeprefix("automatic-operation-") not in retained:
-                try:
-                    p.unlink(missing_ok=True)
-                except OSError:
-                    LOG.warning("Unable to prune old automatic operation journal")
+    # Recent history is presentation only. Preserve full operation journals,
+    # including old active references and unknown/unfinished records.
+    # Also archive pre-coordinator recent evidence before it can roll out.
+    for record in state.get("incidents",[]):
+        if isinstance(record,dict) and isinstance(record.get("incident_id"),str):
+            persist_incident_evidence(record)
 
 
 def launch_automatic(state, record, targets, mark, dispatch, worker=None, *, config):
@@ -2182,10 +2236,12 @@ def launch_automatic(state, record, targets, mark, dispatch, worker=None, *, con
                               result=None, attempt=record.get("attempts", {}).get(n["ip"], 1)) for n in targets}
         mark()
         state["sent"] = record
+        # Archive prior recent records before truncating the display history.
+        prune_automatic_journals(state, worker)
         state["incidents"] = (state.get("incidents", []) + [record])[-20:]
+        persist_incident_evidence(record)
         save_state(state)  # Durable intent before submitting a single operation.
         LOG.warning("Automatic graceful shutdown: %s", record["reasons"])
-        prune_automatic_journals(state, worker)
         def execute():
             journal = OperationJournal(targets, "automatic",
                 lambda data: publish_operation(data, automatic_journal_name(record["incident_id"])),
@@ -2203,6 +2259,7 @@ def launch_automatic(state, record, targets, mark, dispatch, worker=None, *, con
             locks = None
         else:
             record_delivery_results(record, execute())
+            persist_incident_evidence(record)
             save_state(state)
     finally:
         if locks is not None:
@@ -2713,6 +2770,9 @@ def scoped_plan(c, state, readings, clock, recovery_blocked=False):
     readings = [(u["ip"], by_address.get(u["ip"])) for u in c["ups"]]
     scopes = state.setdefault("node_scopes", {})
     previous = state.get("sent")
+    # Runtime passes affected addresses; retain the bool contract for pure simulations.
+    def blocked(address):
+        return recovery_blocked if isinstance(recovery_blocked, bool) else address in recovery_blocked
     authorization = c["authorization"]
     targets, reasons = [], []
     attempts = {}
@@ -2729,7 +2789,7 @@ def scoped_plan(c, state, readings, clock, recovery_blocked=False):
                       authorization=authorization, retry_blocked=True)
         policy, selected = node_policy(c, n)
         relevant = [(a, r) for a, r in readings if not selected or a in selected]
-        trips = incident_step(policy, ns, relevant, clock, "cluster", recovery_blocked, allow_latched=True)
+        trips = incident_step(policy, ns, relevant, clock, "cluster", blocked(address), allow_latched=True)
         if not trips or n.get("policy_mode", "global") == "disabled":
             continue
         name = n.get("cluster", "")
@@ -2765,7 +2825,7 @@ def scoped_plan(c, state, readings, clock, recovery_blocked=False):
         selected = [node_policy(c, n)[1] for n in members]
         relevant = [r for a, r in readings if any(not ips or a in ips for ips in selected)]
         restored = bool(relevant) and all(utility_reading(r) for r in relevant)
-        if recovery_step(c, group_state, restored and not recovery_blocked, clock):
+        if recovery_step(c, group_state, restored and not any(blocked(n["ip"]) for n in members), clock):
             group_state["sent"] = None
         if name in triggered_groups and group_state["sent"] is None:
             targets.extend(members)
@@ -2848,8 +2908,8 @@ def simulate_topology(config, phases):
 
 def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, sample_started=None):
     clock = now if clock is None else clock
-    coordinator_recover(c, readings, clock, state.get("coordinator_epoch", "legacy"), sample_started)
-    recovery_blocked = bool(worker and worker.pending)
+    recovery_blocked = coordinator_busy_scopes(c, worker)
+    coordinator_recover(c, readings, clock, state.get("coordinator_epoch", "legacy"), sample_started, recovery_blocked)
     targets, reasons, attempts, selected_groups, readings = scoped_plan(c, state, readings, clock, recovery_blocked)
     scopes, cluster_scopes = state["node_scopes"], state["cluster_scopes"]
     targets = coordinator_available(c, targets)
@@ -3175,7 +3235,9 @@ def monitor_loop(c, armed):
             # Use current inventory rather than the emptied automatic snapshot.
             try:
                 current = json.loads((CFG / "config.json").read_text())
-                coordinator_recover(current, readings, time.monotonic(), epoch, start)
+                if current.get("generation") == c.get("generation"):
+                    coordinator_recover(current, readings, time.monotonic(), epoch, start,
+                                        coordinator_busy_scopes(current, worker))
             except (OSError, ValueError, KeyError, RuntimeError, TypeError):
                 LOG.warning("Shared incident recovery unavailable; held evidence preserved.")
         try:

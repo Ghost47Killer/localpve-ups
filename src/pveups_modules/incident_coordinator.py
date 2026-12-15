@@ -79,10 +79,61 @@ def coordinator_boot():
     return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
 
+def coordinator_busy_scopes(config, worker=None):
+    """Snapshot affected leases without waiting or acquiring power authority.
+
+    Include manual work even if no automatic worker exists. Coordinated
+    memberships share recovery eligibility; a local host depends on the
+    controller-wide exclusive lease. Never block unrelated remote scopes
+    solely because another automatic future exists.
+    """
+    busy=set()
+    if worker:
+        for _, record, local in worker.pending:
+            busy.update(record.get("delivery",{}))
+            if local:
+                return {n["ip"] for n in config["nodes"]}
+    for n in config["nodes"]:
+        if n["ip"] in busy:
+            continue
+        locks=acquire_targets([n])
+        if locks is None:
+            busy.add(n["ip"])
+        else:
+            release_targets(locks)
+    groups={n.get("cluster") for n in config["nodes"] if n["ip"] in busy
+            and n.get("cluster") and cluster_mode(config,n["cluster"])=="coordinated"}
+    return busy | {n["ip"] for n in config["nodes"] if n.get("cluster") in groups}
+
+
+def coordinator_archive_previous(node, record):
+    """Preserve exact superseded evidence before replacing a target reservation.
+
+    Target lease serializes this file. Never overwrite an existing different
+    archive or evict unresolved evidence to make room. Resolved archival and
+    capacity administration belong to the explicit reconciliation workflow.
+    """
+    if record is None:
+        return
+    filename="target-evidence-"+ip(node["ip"])+"-"+record["operation_id"]+".json"
+    path=STATE/filename
+    if os.path.lexists(path):
+        st=path.lstat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or st.st_nlink!=1
+                or stat.S_IMODE(st.st_mode)!=0o600 or st.st_size>16384
+                or json.loads(path.read_text())!=record):
+            fail("Existing incident evidence archive differs; inspect before dispatch.")
+    else:
+        persist_json(STATE,record,filename)
+
+
 def coordinator_reserve(config, nodes, operation_id, mode):
     # Check all members under their target leases before publishing any intent.
     if any(coordinator_blocked(n) for n in nodes):
         fail("Shutdown held by shared incident evidence; verify the previous operation and utility recovery.")
+    # Archive every old reservation before publishing a single new one.
+    for n in nodes:
+        coordinator_archive_previous(n, coordinator_read(n["ip"]))
     boot = coordinator_boot()
     for n in nodes:
         name = n.get("cluster", "")
@@ -120,7 +171,7 @@ def coordinator_finish(nodes, operation_id, results):
         persist_json(STATE,r,coordinator_path(n["ip"]).name)
 
 
-def coordinator_recover(config, readings, clock, epoch, sample_started=None):
+def coordinator_recover(config, readings, clock, epoch, sample_started=None, blocked=()):
     """Only post-operation, continuously valid utility samples can release a latch.
 
     This releases same-outage suppression, not unresolved evidence. Enrollment
@@ -146,7 +197,7 @@ def coordinator_recover(config, readings, clock, epoch, sample_started=None):
             # A crash after intent is ambiguous, but verified fresh utility
             # establishes a new outage boundary; its evidence remains on disk.
             feeds=set(r["feeds"])|set(coordinator_feeds(config,n))
-            restored=bool(feeds) and all(utility_reading(by_address.get(a)) for a in feeds)
+            restored=n["ip"] not in blocked and bool(feeds) and all(utility_reading(by_address.get(a)) for a in feeds)
             if r.get("recovery_epoch")!=epoch or r.get("recovery_boot")!=boot or r.get("recovery_revision")!=config.get("revision"):
                 r.update(recovery=0,recovery_since=None,recovery_last=None,
                          recovery_epoch=epoch,recovery_boot=boot,recovery_revision=config.get("revision"))
