@@ -55,6 +55,7 @@ jobs:
           bash pveups-install.sh --self-test
           bash archive/installers/pveups-installer-v0.5.4.sh --self-test
           python3 tools/test-release.py
+          python3 tools/test-configuration-restore.py
           bash -n tools/pveups-host-cleanup.sh
           python3 tools/test-removal.py
       - name: Check generated firewall in a disposable network namespace

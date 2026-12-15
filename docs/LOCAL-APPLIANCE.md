@@ -120,3 +120,13 @@ Use the [removal and re-enrollment procedure](INSTALL.md#remove-and-re-enroll-a-
 ## Rollback
 
 The updater saves copies of replaced files under a root-only `/var/backups/pveups-pre-*` directory. On ordinary activation failure it restores originals, the previous guard and service settings. Do not assume crash-atomic rollback across power loss or recovery failure. Verify the marker, firewall, web listener, service health, host enrollments and monitoring independently. Restore the pre-update snapshot for an incomplete migration. Reconcile live host enrollments separately before reconnecting an older controller. A configuration backup contains secrets and does not replace the VM snapshot.
+
+## Offline policy export and restore (candidate)
+
+From the matching independently reviewed checkout on the controller console, disable automatic protection and stop the monitor using the normal management controls. Verify no remote shutdown or guest job is outstanding; resolve pending manual/update/incident evidence first. The tool takes the existing install, broker, controller and monitor/manual exclusion locks, never stops services or sends a shutdown request.
+
+- `sudo python3 -I tools/restore-configuration.py export` creates a root-only redacted policy JSON in `/var/backups/pveups`. IP inventory and policy are still private; SNMP credentials, raw receiver pins, enrollment IDs, keys and authorization are excluded.
+- `sudo python3 -I tools/restore-configuration.py plan BACKUP_FILENAME` accepts a local browser-created configuration tar.gz or exported policy JSON. Review the digest and scope. A changed endpoint identity, port, enrollment or receiver protocol is refused.
+- `sudo python3 -I tools/restore-configuration.py apply BACKUP_FILENAME --digest REVIEW_DIGEST --confirm-disarmed` revalidates the same revision and backup bytes, preserves current credentials and receiver trust, writes a private pre-restore configuration copy and atomically replaces only config.json with a new disarmed revision/generation. It never restores keys, TLS, user passwords, firewall settings, incident state, historical telemetry or an armed state. Restart monitoring through normal management, verify utility readings and every receiver, review dependencies and explicitly rearm.
+
+This is policy rollback for the same inventory, not bare-metal or full VM disaster recovery. Keep independent encrypted VM backups and reconcile receiver identities and outstanding jobs before restoring a VM snapshot. Never restore old incident state over newer evidence. No live use until the candidate has passed installed acceptance.
