@@ -1166,6 +1166,22 @@ class Release(unittest.TestCase):
         c.ssh.assert_not_called()
         c.sp.run.assert_not_called()
 
+    def test_simulation_injected_outcomes_and_recovery(self):
+        self.d.update(recovery_seconds=0)
+        def phase(source,outcome):
+            return dict(duration=20,charge=10,runtime=5,feeds={ups["ip"]:source},
+                        outcomes={node["ip"]:outcome})
+        report=c.simulate_topology(self.d,[phase("battery","uncertain"),phase("battery","accepted"),
+                                          phase("utility","accepted"),phase("battery","readiness_failed")])
+        self.assertIn("Total simulated shutdown batches: 2",report["events"][-1])
+        self.assertTrue(any("Synthetic delivery" in e and "uncertain" in e for e in report["events"]))
+        self.assertTrue(any("Synthetic delivery" in e and "readiness failed" in e for e in report["events"]))
+        with self.assertRaises(ValueError):
+            c.simulate_topology(self.d,[phase("battery","invented")])
+        self.assertFalse((self.tmp/"incident.json").exists())
+        c.ssh.assert_not_called()
+        c.sp.run.assert_not_called()
+
     def test_topology_simulation_cluster_members_share_stage(self):
         b=dict(node,ip="192.0.2.31",cluster="lab",policy_mode="disabled")
         a=dict(node,cluster="lab")

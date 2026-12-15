@@ -4135,13 +4135,16 @@ def scoped_plan(c, state, readings, clock, recovery_blocked=False):
 # BEGIN MODULE simulator.py
 """Synthetic timeline using the shared, side-effect-free scoped planner."""
 
+SIMULATION_OUTCOMES = ("accepted", "readiness_failed", "uncertain", "expired", "preflight_failed", "guest_barrier_failed")
+
+
 def simulate_topology(config, phases):
-    """Predict shutdown intent only; all simulated deliveries are assumed accepted.
+    """Predict shutdown intent with optional explicit synthetic outcomes.
 
     No live SSH/SNMP, subprocesses, state files, clock or global monkeypatches.
     """
-    if not 1 <= len(phases) <= 3:
-        raise ValueError("Use one to three simulation phases.")
+    if not 1 <= len(phases) <= 12:
+        raise ValueError("Use one to twelve simulation phases.")
     addresses = {u["ip"] for u in config["ups"]}
     if not addresses or not config["nodes"] or len(addresses)>20 or len(config["nodes"])>32:
         raise ValueError("Configure UPS devices and nodes before simulating.")
@@ -4149,19 +4152,25 @@ def simulate_topology(config, phases):
     poll = c["poll"]
     if type(poll) is not int or not 5 <= poll <= 60:
         raise ValueError("Invalid simulation poll.")
+    targets_known = {n["ip"] for n in config["nodes"]}
     # Validate all inputs before evaluating any phase.
     for phase in phases:
-        if (not isinstance(phase,dict) or set(phase)!={"duration","charge","runtime","feeds"}
+        if (not isinstance(phase,dict) or not {"duration","charge","runtime","feeds"} <= set(phase) <= {"duration","charge","runtime","feeds","outcomes"}
                 or type(phase["duration"]) is not int or not 5<=phase["duration"]<=3600
                 or type(phase["charge"]) is not int or not 0<=phase["charge"]<=100
                 or type(phase["runtime"]) is not int or not 0<=phase["runtime"]<=10080
                 or not isinstance(phase["feeds"],dict) or set(phase["feeds"])!=addresses
                 or any(v not in ("utility","battery","low","unknown") for v in phase["feeds"].values())):
             raise ValueError("Invalid simulated phase.")
+        outcomes = phase.get("outcomes", {})
+        if (not isinstance(outcomes,dict) or not set(outcomes) <= targets_known
+                or any(value not in SIMULATION_OUTCOMES for value in outcomes.values())):
+            raise ValueError("Invalid simulated delivery outcome.")
+    battery_since = {}
     state = {"history":{}, "sent":None}
     elapsed = 0
-    events = ["SIMULATION ONLY — starts with a fresh incident state; assumes every planned delivery is accepted instantly.",
-              "Real receiver, guest barrier, quorum, runtime reserve, deadline and network behavior are not simulated."]
+    events = ["SIMULATION ONLY — starts with a fresh incident state; delivery outcomes are injected, not observed.",
+              "Actual receiver timing, guest barriers, quorum, runtime reserve and deadlines are not simulated. Every injected result holds the scope until simulated recovery; automatic retry timing is deliberately not modeled."]
     count = 0
     for index, phase in enumerate(phases,1):
         ticks = (phase["duration"]+poll-1)//poll
@@ -4170,8 +4179,15 @@ def simulate_topology(config, phases):
             readings=[]
             for address, source in sorted(phase["feeds"].items()):
                 r = None
+                if source == "utility":
+                    battery_since.pop(address, None)
+                elif source == "unknown":
+                    # Unknown does not prove recovery or reset the outage clock.
+                    pass
+                else:
+                    battery_since.setdefault(address, elapsed)
                 if source != "unknown":
-                    r = dict(source=3 if source=="utility" else 5, seconds=0 if source=="utility" else tick*poll,
+                    r = dict(source=3 if source=="utility" else 5, seconds=0 if source=="utility" else elapsed-battery_since[address],
                              battery_status=3 if source=="low" else 2,
                              charge=100 if source=="utility" else phase["charge"],
                              runtime=120 if source=="utility" else phase["runtime"])
@@ -4192,7 +4208,11 @@ def simulate_topology(config, phases):
                     if reasons and len(events)<96:
                         events.append("Trigger: "+"; ".join(reasons)[:600])
                 for n in targets:
-                    state["node_scopes"][n["ip"]]["sent"]=True
+                    address=n["ip"]
+                    outcome=phase.get("outcomes",{}).get(address,"accepted")
+                    if len(events)<96:
+                        events.append("Synthetic delivery "+address+": "+outcome.replace("_"," ")+" (not physical evidence)")
+                    state["node_scopes"][address]["sent"]=True
                 for name in groups:
                     state["cluster_scopes"][name]["sent"]=True
             elapsed += poll

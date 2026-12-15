@@ -831,6 +831,8 @@ def topology_simulation_panel(csrf,s):
         for u in s["ups"]:
             fields += select("feed"+str(index)+"_"+u["ip"],u["name"]+" · "+u["ip"],
                 [("utility","Utility"),("battery","Battery"),("low","Low battery alarm"),("unknown","Unreachable")],default)
+        fields += select("fault"+str(index),"Synthetic delivery outcome for this phase",
+            [("accepted","Assume accepted"),("readiness_failed","Receiver not ready"),("uncertain","Uncertain transport"),("expired","Deadline expired"),("preflight_failed","Cluster preflight failed"),("guest_barrier_failed","Guest barrier failed")],"accepted")
         fields += '</div>'
     return '<section class="test-card"><h2>Configured topology simulation</h2>'+form(csrf,"topology_simulation",fields,"Simulate topology")+'</section>'
 
@@ -1595,7 +1597,8 @@ def perform(action, f):
         for index in range(3):
             k = str(index)
             phases.append(dict(duration=c.number(f["duration"+k],5,3600), charge=c.number(f["charge"+k],0,100),
-                runtime=c.number(f["runtime"+k],0,10080), feeds={u["ip"]:f["feed"+k+"_"+u["ip"]] for u in d["ups"]}))
+                runtime=c.number(f["runtime"+k],0,10080), feeds={u["ip"]:f["feed"+k+"_"+u["ip"]] for u in d["ups"]},
+                outcomes={n["ip"]:f.get("fault"+k,"accepted") for n in d["nodes"]}))
         return testing_save([c.simulate_topology(d, phases)])
     if action == "testing_run":
         return testing_action(c, d, f)
