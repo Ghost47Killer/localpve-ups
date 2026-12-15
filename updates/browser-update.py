@@ -30,6 +30,16 @@ class Blocked(RuntimeError):
     pass
 
 
+def require_receiver_idle():
+    try:
+        (CFG / ".receiver-maintenance.json").lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise Blocked("Cannot inspect receiver maintenance fence.") from exc
+    raise Blocked("Receiver maintenance active; updates blocked.")
+
+
 def checked_file(path, *, owner=0, limit=MAX_JSON):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         st = os.fstat(stream.fileno())
@@ -161,6 +171,10 @@ def pending_request():
 
 def status():
     try:
+        require_receiver_idle()
+    except Blocked:
+        return dict(state="receiver_maintenance")
+    try:
         private_dir(STATE)
         prior = operation_state()
         if prior in ("running", "failed"):
@@ -213,6 +227,7 @@ def stage(source, receipt, commit, run_id):
         raise Blocked("Stage from a normal trusted sudo administrator.")
     private_dir(STATE)
     with maintenance_locks():
+        require_receiver_idle()
         if operation_state() in ("running", "failed") or pending_request():
             raise Blocked("Existing maintenance operation needs inspection or completion.")
         current = installed()
@@ -234,6 +249,7 @@ def authorize(candidate, revision):
     if os.getuid() != 0:
         raise Blocked("Root broker authorization required.")
     private_dir(STATE)
+    require_receiver_idle()
     if operation_state() in ("running", "failed") or pending_request():
         raise Blocked("An existing maintenance operation must be resolved.")
     current = installed()
@@ -251,6 +267,7 @@ def apply():
         raise Blocked("Fixed maintenance service requires root.")
     private_dir(STATE)
     with maintenance_locks():
+        require_receiver_idle()
         current = installed()
         verifier = load_module(VERIFIER, "trusted_release_verifier")
         meta = read_json(STATE / "candidate.json")

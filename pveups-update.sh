@@ -144,6 +144,16 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 exec 9</usr/local/libexec
 flock -n 9 || die 'Another updater is already running.'
+# Refuse even malformed or dangling maintenance markers before opening egress.
+sudo python3 -I - <<'PYFENCE' || die 'Receiver maintenance active or fence unavailable; updates blocked.'
+from pathlib import Path
+try:
+    Path('/etc/pveups/.receiver-maintenance.json').lstat()
+except FileNotFoundError:
+    pass
+else:
+    raise SystemExit(1)
+PYFENCE
 echo "===== PVEUPS UPDATE | Installed: $installed ====="
 uid=$(id -u)
 dns=$(python3 -I - <<'PYDNS'

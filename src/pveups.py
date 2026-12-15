@@ -3113,6 +3113,10 @@ def finish_removal():
     import fcntl, secrets
 
     marker = CFG / ".removal"
+    if receiver_maintenance_active():
+        if os.path.lexists(marker):
+            fail("Receiver maintenance active; removal recovery blocked.")
+        return False
     if not marker.exists():
         return False
     a = ip(marker.read_text().strip())

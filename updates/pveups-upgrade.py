@@ -87,6 +87,15 @@ class MaintenanceBlocked(RuntimeError):
 
 
 def maintenance_preflight(c, w, data, running):
+    # Independent of candidate core version: a dangling or corrupt fence is still active.
+    try:
+        (c.CFG / ".receiver-maintenance.json").lstat()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise MaintenanceBlocked("Cannot inspect receiver maintenance fence.") from exc
+    else:
+        raise MaintenanceBlocked("Receiver maintenance active; updates blocked.")
     if data.get("protection") is True or data.get("authorization") or data.get("monitor_mode") == "cluster":
         raise MaintenanceBlocked("Disable automatic shutdown protection before installing updates.")
     # Existing automatic/manual workers hold this controller lease throughout
