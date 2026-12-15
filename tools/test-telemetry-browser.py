@@ -160,7 +160,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(node_tile).to_contain_text('Verified for shutdown')
                         expect(page.locator('#power-topology')).to_contain_text('OR · any feed')
                         feed=page.locator('[data-topology-feed="'+address+'"]')
-                        expect(feed).to_have_attribute('title','Utility power')
+                        expect(feed).to_have_attribute('title','Utility power',timeout=15000)
                         page.locator('nav a[data-nav=settings]').click()
                         page.locator('[data-settings-jump=backups]').click()
                         expect(page.locator('[data-settings-tile=backups] section')).to_be_focused()

@@ -4042,7 +4042,8 @@ document.addEventListener('click',e=>{
  if(b)refresh(true);
 });
 if(live)refresh();
-document.addEventListener('visibilitychange',()=>{if(document.hidden&&last)render({...last,telemetry:{}})});
+window.addEventListener('hashchange',()=>{if(!location.hash||['#dashboard','#ups'].includes(location.hash))refresh()});
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&last)render({...last,telemetry:{}});else if(!document.hidden)refresh()});
 for(const button of document.querySelectorAll('button[data-local-probe]')){
  const form=button.form;if(!form)continue;
  form.addEventListener('submit',async event=>{
