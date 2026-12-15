@@ -38,6 +38,7 @@ jobs:
         run: |
           python3 tools/test-signed-release.py
           python3 tools/test-browser-update.py
+          python3 tools/test-signed-update-recovery.py
       - name: Verify release updater launcher
         run: |
           bash -n pveups-update.sh

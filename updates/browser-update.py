@@ -31,13 +31,14 @@ class Blocked(RuntimeError):
 
 
 def require_receiver_idle():
-    try:
-        (CFG / ".receiver-maintenance.json").lstat()
-    except FileNotFoundError:
-        return
-    except OSError as exc:
-        raise Blocked("Cannot inspect receiver maintenance fence.") from exc
-    raise Blocked("Receiver maintenance active; updates blocked.")
+    for name in (".receiver-maintenance.json", ".update-recovery.json", ".update-write-in-progress"):
+        try:
+            (CFG / name).lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise Blocked("Cannot inspect maintenance fence.") from exc
+        raise Blocked("Maintenance active; updates blocked.")
 
 
 def checked_file(path, *, owner=0, limit=MAX_JSON):
@@ -156,7 +157,7 @@ def operation_state():
     if not path.exists():
         return None
     data = read_json(path)
-    if data.get("state") not in ("running", "failed", "completed"):
+    if data.get("state") not in ("running", "failed", "completed", "rolled_back"):
         raise Blocked("Invalid maintenance operation record.")
     return data["state"]
 

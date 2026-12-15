@@ -31,7 +31,8 @@ def maintenance_blocked(directory):
 
 
 def receiver_maintenance_active():
-    return maintenance_blocked(CFG)
+    return maintenance_blocked(CFG) or any(os.path.lexists(CFG / name)
+        for name in (".update-recovery.json", ".update-write-in-progress"))
 
 
 class MaintenanceRefused(ValueError):

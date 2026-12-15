@@ -145,14 +145,15 @@ trap 'exit 143' TERM
 exec 9</usr/local/libexec
 flock -n 9 || die 'Another updater is already running.'
 # Refuse even malformed or dangling maintenance markers before opening egress.
-sudo python3 -I - <<'PYFENCE' || die 'Receiver maintenance active or fence unavailable; updates blocked.'
+sudo python3 -I - <<'PYFENCE' || die 'Maintenance recovery or signed-only installation; console channel updater blocked.'
 from pathlib import Path
-try:
-    Path('/etc/pveups/.receiver-maintenance.json').lstat()
-except FileNotFoundError:
-    pass
-else:
-    raise SystemExit(1)
+for name in ('.receiver-maintenance.json', '.update-recovery.json', '.update-write-in-progress', '.signed-release.json'):
+    try:
+        (Path('/etc/pveups') / name).lstat()
+    except FileNotFoundError:
+        continue
+    else:
+        raise SystemExit(1)
 PYFENCE
 echo "===== PVEUPS UPDATE | Installed: $installed ====="
 uid=$(id -u)
