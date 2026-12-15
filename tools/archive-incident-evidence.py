@@ -118,7 +118,7 @@ def resolved_record(name, record, identity):
     return False
 
 
-def inventory(ctl):
+def inventory(ctl, identities=None):
     """Caller has exclusive monitor/manual/controller admission and config locks."""
     refs=set()
     for path in [ctl.state/"incident.json",ctl.state/"manual-operation.json",
@@ -129,13 +129,17 @@ def inventory(ctl):
     groups={}
     for path in sorted(ctl.state.iterdir()):
         match=FILE_NAME.fullmatch(path.name)
-        if match:
+        if match and (identities is None or match.group(1) in identities):
             groups.setdefault(match.group(1),[]).append(path)
     result={}
-    for identity,paths in groups.items():
-        if identity in refs:
+    total_bytes=total_files=0
+    for identity,paths in sorted(groups.items()):
+        if identity in refs or len(paths)>MAX_FILES-total_files:
             continue
+        # Do not retain the entire historical database in RAM just to choose
+        # a bounded export. Limit each group as well as the selected batch.
         members={}
+        group_bytes=0
         eligible=True
         for path in paths:
             raw,info=private_file(path,ctl.owner)
@@ -143,13 +147,19 @@ def inventory(ctl):
             # Exact byte read and parsed record must be the same snapshot.
             if json.loads(raw)!=record:
                 raise ValueError("Evidence changed while reading.")
-            if time.time()-info.st_mtime<MIN_AGE or not resolved_record(path.name,record,identity):
+            if (time.time()-info.st_mtime<MIN_AGE or not resolved_record(path.name,record,identity)
+                    or total_bytes+group_bytes+len(raw)>MAX_BYTES):
                 eligible=False
                 break
+            group_bytes+=len(raw)
             members[path.name]=dict(sha256=digest(raw),size=len(raw),raw=raw,
                                     identity=identity)
         if eligible:
             result[identity]=members
+            total_bytes+=group_bytes
+            total_files+=len(members)
+        if total_files>=MAX_FILES or total_bytes>=MAX_BYTES:
+            break
     return result
 
 
@@ -271,7 +281,7 @@ def compact(ctl,bundle,expected):
     prior=ctl.r["safe_json"](index,0,optional=True)
     if prior is not None and prior!=index_data:
         raise ValueError("Archive index differs.")
-    groups=inventory(ctl)
+    groups=inventory(ctl,{e["identity"] for e in manifest["files"].values()})
     wanted={}
     for name,entry in manifest["files"].items():
         path=ctl.state/name

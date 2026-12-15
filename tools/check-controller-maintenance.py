@@ -91,6 +91,7 @@ def check_idle(state, web, update, monitor_owner, root_owner, cfg=None, core=Non
     if cfg is not None:
         import hashlib
         import re
+        archived_ids=set()
         for path in sorted(cfg.glob("incident-archive-index-*.json")):
             index=safe_json(path,root_owner)
             manifest=index.get("manifest")
@@ -109,6 +110,24 @@ def check_idle(state, web, update, monitor_owner, root_owner, cfg=None, core=Non
                         or not isinstance(entry["sha256"],str) or not re.fullmatch("[0-9a-f]{64}",entry["sha256"])
                         or type(entry["size"]) is not int or not 0<entry["size"]<=MAX_JSON):
                     raise ReviewRefused("Invalid incident archive member index.")
+                archived_ids.add(entry["identity"])
+        def references(value):
+            if isinstance(value,dict):
+                for key,item in value.items():
+                    if key in ("id","incident_id","operation_id","outage_id") and isinstance(item,str):
+                        yield item
+                    elif key=="legacy_sources" and isinstance(item,list):
+                        yield from (x for x in item if isinstance(x,str))
+                    elif isinstance(item,(dict,list)):
+                        yield from references(item)
+            elif isinstance(value,list):
+                for item in value:
+                    yield from references(item)
+        if archived_ids:
+            for path in [state/"incident.json",state/"manual-operation.json",*state.glob("target-delivery-*.json")]:
+                current=safe_json(path,monitor_owner,optional=True)
+                if current is not None and archived_ids.intersection(references(current)):
+                    raise ReviewRefused("Current state references compacted operation evidence; restore and independently reconcile.")
     job = safe_json(web / ".manual-job.json", root_owner, optional=True)
     if job is not None and job.get("state") not in ("completed", "expired"):
         raise ReviewRefused("Manual authorization or operation unresolved.")

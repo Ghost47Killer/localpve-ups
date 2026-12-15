@@ -33,3 +33,5 @@ Review the exported archive path, digest and contents; make a separate verified 
     sudo python3 -I tools/archive-incident-evidence.py compact /mnt/incident-backup/incident-archive-DIGEST DIGEST --confirm-verified-backup
 
 Use the exact path and digest from export. If interrupted, rerun with the same archive and digest; do not remove the archive index. Only eligible resolved local evidence is compacted. Incomplete staging directories may remain for review. Maintain and independently verify offline backups; the controller retains a root-owned digest index, not the complete exported bytes. Never delete current target records, recent history, unresolved records, receipts or lock files. Restart monitoring deliberately after maintenance; automatic protection remains disarmed until separately authorized. This candidate has not passed physical acceptance.
+
+Archive batch raw payload is bounded to 64 MiB and 256 files in memory; compaction rechecks only the reviewed group identities. A restored snapshot that refers to compacted evidence is refused by maintenance review. Preserve the matching archive/index and independently reconcile before proceeding.
