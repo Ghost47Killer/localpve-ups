@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -45,7 +46,7 @@ def regular_bytes(path, limit, owner=None):
         return data
 
 
-def payload_bytes(root, name):
+def payload_bytes(root, name, owner=None):
     if name not in PAYLOADS:
         raise VerificationError("Unexpected payload.")
     path = root / name
@@ -54,7 +55,9 @@ def payload_bytes(root, name):
             break
         if parent.is_symlink() or not parent.is_dir():
             raise VerificationError("Unsafe payload directory.")
-    return regular_bytes(path, MAX_PAYLOAD)
+        if owner is not None and (parent.stat().st_uid != owner or parent.stat().st_mode & 0o022):
+            raise VerificationError("Unsafe payload directory permissions.")
+    return regular_bytes(path, MAX_PAYLOAD, owner)
 
 
 def verify_signature(public_key, manifest, signature):
@@ -122,11 +125,73 @@ def verify_bundle(directory, key_path, channel, installed_sequence, expected_com
         verify_signature(key, raw, signature)
         data = validate_manifest(raw, channel, installed_sequence, expected_commit, expected_run)
         for name, digest in data["payloads"].items():
-            if hashlib.sha256(payload_bytes(root, name)).hexdigest() != digest:
+            if hashlib.sha256(payload_bytes(root, name, owner)).hexdigest() != digest:
                 raise VerificationError("Signed payload hash mismatch: " + name)
         return data
     except (OSError, subprocess.SubprocessError) as exc:
         raise VerificationError("Release signature or payload unavailable.") from exc
+
+
+def verify_ci_record(record, commit, run_id):
+    """Check a CI record obtained through the trusted GitHub HTTPS API.
+
+    A caller must obtain it independently; a file included in the release
+    bundle is NOT independent evidence of successful regression.
+    """
+    expected = dict(id=run_id, head_sha=commit, status="completed", conclusion="success",
+                    event="push", head_branch="main", path=".github/workflows/lab-regression.yml")
+    if (not isinstance(record, dict) or any(record.get(k) != value for k, value in expected.items())
+            or record.get("name") not in ("Lab regression checks", "PVEUPS regression checks")
+            or not isinstance(record.get("repository"), dict)
+            or record["repository"].get("full_name") != "Ghost47Killer/localpve-ups"):
+        raise VerificationError("Regression has not passed for this exact release commit.")
+
+
+def copy_file(directory, name, data):
+    path = directory / name
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def stage_verified_bundle(source, staging_parent, key_path, channel, installed_sequence,
+                          expected_commit, expected_run, ci_record, *, owner=0):
+    """Copy only known bytes into fresh private staging, then verify the COPY.
+
+    This function neither executes downloaded programs nor changes installed
+    version/sequence. The trusted caller holds its maintenance lock throughout.
+    """
+    verify_ci_record(ci_record, expected_commit, expected_run)
+    source, parent = Path(source), Path(staging_parent)
+    if source.is_symlink() or not source.is_dir() or parent.is_symlink() or not parent.is_dir():
+        raise VerificationError("Unsafe source or staging directory.")
+    st = parent.stat()
+    if st.st_uid != owner or st.st_mode & 0o077 or os.getuid() != owner:
+        raise VerificationError("Staging parent must be private and owned by verifier.")
+    target = Path(tempfile.mkdtemp(prefix="verified-", dir=parent))
+    try:
+        for name, limit in (("release-manifest.json", MAX_MANIFEST), ("release-manifest.sig", 64)):
+            copy_file(target, name, regular_bytes(source / name, limit))
+        for name in sorted(PAYLOADS):
+            copy_file(target, name, payload_bytes(source, name))
+        data = verify_bundle(target, key_path, channel, installed_sequence, expected_commit, expected_run, owner=owner)
+        for subdir in (target / "src", target / "updates", target, parent):
+            sync_dir(subdir)
+        return target, data
+    except BaseException:
+        shutil.rmtree(target, ignore_errors=True)
+        raise
 
 
 if __name__ == "__main__":

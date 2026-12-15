@@ -92,6 +92,45 @@ class SignedRelease(unittest.TestCase):
         with self.assertRaises(v.VerificationError):
             self.verify()
 
+    def ci_record(self):
+        return dict(id=123, head_sha="a"*40, status="completed", conclusion="success",
+                    event="push", head_branch="main", path=".github/workflows/lab-regression.yml",
+                    name="PVEUPS regression checks", repository=dict(full_name="Ghost47Killer/localpve-ups"))
+
+    def stage(self, parent, record=None):
+        return v.stage_verified_bundle(self.root, parent, self.key, "development", 3,
+                                      "a"*40, 123, self.ci_record() if record is None else record,
+                                      owner=os.getuid())
+
+    def test_private_staging_is_verified_copy(self):
+        parent = self.root / "private"
+        parent.mkdir(mode=0o700)
+        target, data = self.stage(parent)
+        self.assertEqual(data, self.manifest)
+        (self.root / "src/pveups.py").write_bytes(b"changed after staging")
+        self.assertEqual(v.verify_bundle(target, self.key, "development", 3, "a"*40, 123,
+                                        owner=os.getuid()), self.manifest)
+        (target / "src").chmod(0o777)
+        with self.assertRaises(v.VerificationError):
+            v.verify_bundle(target, self.key, "development", 3, "a"*40, 123, owner=os.getuid())
+
+    def test_failed_staging_cleans_candidate(self):
+        parent = self.root / "private"
+        parent.mkdir(mode=0o700)
+        (self.root / "src/pveups.py").write_bytes(b"tampered")
+        with self.assertRaises(v.VerificationError):
+            self.stage(parent)
+        self.assertEqual(list(parent.iterdir()), [])
+
+    def test_exact_regression_receipt_required(self):
+        parent = self.root / "private"
+        parent.mkdir(mode=0o700)
+        for change in (dict(conclusion="failure"), dict(head_branch="dev"), dict(head_sha="b"*40),
+                       dict(id=124), dict(event="pull_request"), dict(repository={"full_name": "wrong/repo"})):
+            with self.subTest(change=change), self.assertRaises(v.VerificationError):
+                self.stage(parent, dict(self.ci_record(), **change))
+        self.assertEqual(list(parent.iterdir()), [])
+
     def test_untrusted_key_permissions(self):
         self.key.chmod(0o666)
         with self.assertRaises(v.VerificationError):
