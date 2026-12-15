@@ -624,6 +624,7 @@ class Release(unittest.TestCase):
         c.sp.run.return_value.returncode = 0
         w.cmd.return_value = "192.0.2.1:8443"
         old = dict(w.POLICY, ups=[ups], nodes=[], monitor_mode="ups")
+        w.monitor_command.side_effect = lambda *args, **kwargs: json.dumps(dict(at=c.time.time(), readings={ups["ip"]: utility}))
         files = [
             "auth.json",
             "tls.crt",
@@ -884,6 +885,31 @@ class Release(unittest.TestCase):
             c.monitor()
         self.assertIsNone(json.loads((self.tmp / "telemetry.json").read_text())["readings"][ups["ip"]])
         c.ssh.assert_not_called()
+
+    def test_update_preflight_requires_disarmed_fresh_utility(self):
+        config = dict(self.d, generation="fixture", protection=False)
+        now = c.time.time()
+        def telemetry(reading=utility, at=now, generation="fixture"):
+            w.monitor_command.return_value = json.dumps(dict(at=at, generation=generation, readings={ups["ip"]: reading}))
+        telemetry()
+        m.maintenance_preflight(c, w, config, True)
+        for unsafe in (dict(config, protection=True), dict(config, authorization="old"), dict(config, monitor_mode="cluster")):
+            with self.assertRaises(m.MaintenanceBlocked):
+                m.maintenance_preflight(c, w, unsafe, True)
+        for reading, at, generation in ((battery, now, "fixture"), (None, now, "fixture"),
+                                         (utility, now - 1000, "fixture"), (utility, now, "old")):
+            telemetry(reading, at, generation)
+            with self.assertRaises(m.MaintenanceBlocked):
+                m.maintenance_preflight(c, w, config, True)
+        telemetry()
+        with self.assertRaises(m.MaintenanceBlocked):
+            m.maintenance_preflight(c, w, config, False)
+        locks = c.acquire_targets([node])
+        try:
+            with self.assertRaises(m.MaintenanceBlocked):
+                m.maintenance_preflight(c, w, config, True)
+        finally:
+            c.release_targets(locks)
 
     def test_update_rollback(self):
         file = self.tmp / "app"

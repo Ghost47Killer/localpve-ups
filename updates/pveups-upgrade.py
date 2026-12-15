@@ -32,6 +32,7 @@ def migrate(data, enabled):
     d.pop("monitor_mode", None)
     d.pop("external_host", None)
     d.pop("authorization", None)
+    d.pop("manual_override", None)
     d.update(
         protection=False,
         monitor_enabled=d.get("monitor_enabled", enabled or not d["ups"]),
@@ -81,6 +82,38 @@ def transaction(c, changes, backup, activate, recover, repair=None):
         raise
 
 
+class MaintenanceBlocked(RuntimeError):
+    """An explicit, safe-to-display maintenance refusal."""
+
+
+def maintenance_preflight(c, w, data, running):
+    if data.get("protection") is True or data.get("authorization") or data.get("monitor_mode") == "cluster":
+        raise MaintenanceBlocked("Disable automatic shutdown protection before installing updates.")
+    # Existing automatic/manual workers hold this controller lease throughout
+    # dispatch. Do not create a root-owned lock in monitor-owned storage.
+    path = c.STATE / "shutdown-controller-host.lock"
+    if path.exists():
+        try:
+            with path.open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, OSError):
+            raise MaintenanceBlocked("A shutdown operation is active or its lease cannot be checked.") from None
+    if not data.get("ups"):
+        return
+    if not running:
+        raise MaintenanceBlocked("Start UPS monitoring and establish utility power before installing updates.")
+    try:
+        telemetry = json.loads(w.monitor_command("web-telemetry", timeout=10))
+        age = time.time() - telemetry["at"]
+        valid = (telemetry.get("generation") == data.get("generation")
+                 and 0 <= age < max(25, int(data["poll"]) * 3 + 10)
+                 and all(c.utility_reading(telemetry["readings"].get(u["ip"])) for u in data["ups"]))
+    except (ValueError, RuntimeError, OSError, KeyError, TypeError, AttributeError, sp.SubprocessError):
+        valid = False
+    if not valid:
+        raise MaintenanceBlocked("Updates require fresh utility-power readings from every configured UPS. No outage or unknown power state is permitted.")
+
+
 def upgrade(previous, target):
     c = module("pveups")
     w = module("pveups-web")
@@ -114,7 +147,9 @@ def upgrade(previous, target):
         raise RuntimeError("Version changed during download.")
     enabled = sp.run(["systemctl", "is-enabled", "--quiet", "pveups.service"]).returncode == 0
     running = w.active("pveups.service")
-    d = migrate(json.loads(config.read_text()), enabled or running)
+    original = json.loads(config.read_text())
+    maintenance_preflight(c, w, original, running)
+    d = migrate(original, enabled or running)
     w.validate_draft(d)
     settings = w.settings()
     pins = ""
@@ -185,6 +220,12 @@ def upgrade(previous, target):
             w.cmd(["systemctl", "start", "pveups.service"])
 
     try:
+        # Recheck immediately before the first service stop; downloads and backup
+        # preparation must not authorize installation on stale utility evidence.
+        maintenance_preflight(c, w, original, running)
+    except MaintenanceBlocked:
+        raise
+    try:
         w.cmd(["systemctl", "stop", "pveups.service", *services])
         transaction(c, changes, backup, activate, recover, repair)
     except BaseException:
@@ -204,6 +245,9 @@ if __name__ == "__main__":
                     raise RuntimeError("Unsafe broker lock.")
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             upgrade(*sys.argv[1:])
+    except MaintenanceBlocked as exc:
+        print("Update blocked:", str(exc), file=sys.stderr)
+        sys.exit(1)
     except Exception as exc:
         print(
             "Upgrade failed. Check service state from the console.", type(exc).__name__, file=sys.stderr
