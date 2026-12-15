@@ -1235,22 +1235,25 @@ def history_svg(data, metric, maximum, label):
         return 56 + 648*(at-start)/max(1,end-start)
     def y(value):
         return 12 + 148*(1-value/maximum)
-    out = '<svg viewBox="0 0 720 183" width="100%" role="img" aria-label="' + label + '">'
+    clip = "history-clip-" + str(metric)
+    out = '<svg class="history-plot" viewBox="0 0 720 183" width="100%" role="img" aria-label="' + esc(label) + '">'
+    out += '<defs><clipPath id="' + clip + '"><rect x="56" y="12" width="648" height="148"/></clipPath></defs>'
     for ratio in (0, .25, .5, .75, 1):
         yy = y(ratio*maximum)
         out += f'<path d="M56 {yy:.2f} H704" stroke="currentColor" opacity=".16"/><text x="49" y="{yy+4:.2f}" text-anchor="end" font-size="10" fill="currentColor">{ratio*maximum:g}</text>'
+    out += '<g clip-path="url(#' + clip + ')"><g data-history-plot="">'
     for row in data["rows"]:
         if row[1] in ("battery","unknown"):
             color = "#d97706" if row[1]=="battery" else "#94a3b8"
-            out += f'<path d="M{x(row[0]):.2f} 12 V160" stroke="{color}" opacity=".22"/>'
+            out += f'<path d="M{x(row[0]):.2f} 12 V160" stroke="{color}" opacity=".22" vector-effect="non-scaling-stroke"/>'
     for segment in history_segments(data,metric):
         if len(segment)==1:
             at,val=segment[0]
-            out += f'<circle cx="{x(at):.2f}" cy="{y(val):.2f}" r="2.5" fill="#36c5ad"/>'
+            out += f'<ellipse cx="{x(at):.2f}" cy="{y(val):.2f}" rx="2.5" ry="2.5" fill="#36c5ad"/>'
         else:
             points = " ".join(f"{x(at):.2f},{y(val):.2f}" for at,val in segment)
-            out += '<polyline points="'+points+'" fill="none" stroke="#36c5ad" stroke-width="2" stroke-linejoin="round"/>'
-    out += '<text x="56" y="177" font-size="11" fill="currentColor">Start</text><text x="704" y="177" text-anchor="end" font-size="11" fill="currentColor">End</text></svg>'
+            out += '<polyline points="'+points+'" fill="none" stroke="#36c5ad" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>'
+    out += '</g></g><text data-history-edge="start" x="56" y="177" font-size="10" fill="currentColor">Start</text><text data-history-edge="end" x="704" y="177" text-anchor="end" font-size="10" fill="currentColor">End</text></svg>'
     return out
 
 
@@ -2258,6 +2261,13 @@ section.error{border-color:var(--danger)}
 .history-ranges a[aria-current=page]{color:var(--accent);border-color:var(--accent);background:var(--soft);font-weight:650}
 .history-chart-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 .history-chart-grid section{min-width:0;margin:0}
+.history-zoom-controls{display:flex;gap:12px;align-items:end;flex-wrap:wrap;margin:12px 0}
+.history-zoom-controls[hidden]{display:none}
+.history-zoom-controls label{margin:0}
+.history-zoom-controls .history-pan{flex:1;min-width:150px}
+.history-zoom-controls input[type=range]{width:100%;margin:0;accent-color:var(--accent)}
+.history-zoom-controls select,.history-zoom-controls button{margin:0}
+.history-viewport{font-variant-numeric:tabular-nums}
 @media(max-width:1050px){.dashboard-primary{grid-template-columns:minmax(0,1fr)}.dashboard-primary .stats{grid-template-columns:repeat(4,minmax(0,1fr))}}
 @media(max-width:720px){.dashboard-secondary,.history-chart-grid{grid-template-columns:minmax(0,1fr)}.dashboard-primary .stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .tile{padding:10px 13px;background:var(--panel);border:1px solid var(--line);border-radius:7px;min-width:0}
@@ -3239,10 +3249,14 @@ def history_page(data, hours):
         out += '<p>Estimated retention at recent observed rate: '+esc(estimate)+' · Dropped samples (current monitor session): '+esc(dropped)+'</p>'
     if not data["rows"]:
         return wrap(out+'<p>No samples in this window.</p></section>',"UPS history")
-    out += '</section><div class="history-chart-grid">'
+    out += '<div id="history-zoom" class="history-zoom-controls" data-start="' + str(data["start"]) + '" data-end="' + str(data["end"]) + '" hidden>'
+    out += '<label>Zoom<select id="history-scale"><option value="1">Full range</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select></label>'
+    out += '<label class="history-pan">Position<input id="history-pan" type="range" min="0" max="1000" value="1000" disabled></label>'
+    out += '<button type="button" id="history-reset" class="secondary">Reset zoom</button></div><p class="history-viewport muted" id="history-viewport" role="status"></p>'
+    out += '<p class="muted">Zoom uses loaded, possibly downsampled observations. Select a shorter time range for higher detail.</p></section><div class="history-chart-grid">'
     for index,title,maximum in ((2,"Battery charge (%)",100),(3,"Runtime (minutes)",max(10,max((r[3] or 0 for r in data["rows"]),default=0))),(4,"Load (%)",max(100,max((r[4] or 0 for r in data["rows"]),default=0))),(5,"Input voltage (V)",max(250,max((r[5] or 0 for r in data["rows"]),default=0)))):
         out += '<section><h2>'+title+'</h2>'+history_svg(data,index,maximum,title)+'</section>'
-    return wrap(out+'</div>',"UPS history")
+    return wrap(out+'</div>',"UPS history").replace('</head>','<script src="/history.js" defer></script></head>',1)
 
 
 def history_events_page(data,hours):
@@ -4040,6 +4054,35 @@ function apply(theme){root.dataset.theme=theme==='light'?'light':'dark';try{loca
 try{apply(localStorage.getItem('pveups-theme')||'dark')}catch{apply('dark')}
 document.addEventListener('DOMContentLoaded',()=>{apply(root.dataset.theme||'dark');const b=document.getElementById('theme-toggle');if(b)b.addEventListener('click',()=>apply(root.dataset.theme==='dark'?'light':'dark'));});
 })();"""
+UI_HISTORY_JS = r"""(function(){
+'use strict';
+const controls=document.getElementById('history-zoom'),scale=document.getElementById('history-scale'),pan=document.getElementById('history-pan'),reset=document.getElementById('history-reset'),status=document.getElementById('history-viewport');
+if(!controls||!scale||!pan||!reset||!status)return;
+const start=Number(controls.dataset.start),end=Number(controls.dataset.end),span=end-start;
+if(!Number.isFinite(span)||span<=0||!Number.isFinite(start)||!Number.isFinite(end))return;
+const plots=Array.from(document.querySelectorAll('.history-plot'));
+if(!plots.length)return;
+const utc=t=>new Date(t*1000).toISOString().slice(0,16).replace('T',' ')+' UTC';
+function render(){
+ const factor=[1,2,4,8].includes(Number(scale.value))?Number(scale.value):1;
+ const pos=Math.max(0,Math.min(1,Number(pan.value)/1000));
+ const fraction=(1-1/factor)*pos,first=start+span*fraction,last=first+span/factor;
+ const left=56+648*fraction;
+ for(const svg of plots){
+  const plot=svg.querySelector('[data-history-plot]');
+  if(!plot)continue;
+  plot.setAttribute('transform','translate('+(56-factor*left)+' 0) scale('+factor+' 1)');
+  for(const dot of plot.querySelectorAll('ellipse'))dot.setAttribute('rx',String(2.5/factor));
+  const a=svg.querySelector('[data-history-edge="start"]'),b=svg.querySelector('[data-history-edge="end"]');
+  if(a)a.textContent=utc(first);if(b)b.textContent=utc(last);
+ }
+ pan.disabled=factor===1;pan.setAttribute('aria-valuetext',utc(first)+' to '+utc(last));
+ status.textContent='Visible range: '+utc(first)+' — '+utc(last);
+}
+scale.addEventListener('change',render);pan.addEventListener('input',render);
+reset.addEventListener('click',()=>{scale.value='1';pan.value='1000';render()});
+controls.hidden=false;render();
+})();"""
 UI_LOG_JS = r"""(function(){
 'use strict';
 const form=document.querySelector('#events form input[name="action"][value="logs"]')?.form;
@@ -4454,7 +4497,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
             return
-        if self.path in ("/appearance.js", "/layout.js", "/events.js"):
+        if self.path in ("/appearance.js", "/layout.js", "/events.js", "/history.js"):
             if not self.valid_host():
                 return self.send("Invalid Host", 400)
             if self.path != "/appearance.js":
@@ -4462,7 +4505,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if not csrf or initial:
                     return self.send("Unauthorized", 401)
             payload = (
-                {"/appearance.js": UI_THEME_JS, "/layout.js": UI_LAYOUT_JS, "/events.js": UI_LOG_JS}[
+                {"/appearance.js": UI_THEME_JS, "/layout.js": UI_LAYOUT_JS, "/events.js": UI_LOG_JS, "/history.js": UI_HISTORY_JS}[
                     self.path
                 ]
             ).encode("utf-8")

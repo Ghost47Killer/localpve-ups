@@ -213,3 +213,5 @@ Final configuration recovery integration: reusable redacted policy rollback thro
 UI milestone started on dev/v1.0.3-ui from merged main 9ca06fe9. Responsive dashboard primary columns, 14-day history device tiles and range navigation, two-column graph view. Existing authenticated endpoints, confirmation forms and dispatch engine unchanged. Full regression and installed visual acceptance pending. Production channel unchanged.
 
 UI tranche 2: operation cards with per-state counts and conservative result labels; grouped dependency nodes with exact feed chips reflecting existing live observations, stage/assignment policy and controller-last labels; ordered stage preview. No new authorization, backend changes or power actions. Existing browser and release checks remain required; physical state is never inferred from delivery.
+
+UI tranche 3: synchronized horizontal history zoom and pan, fixed axes, UTC viewport labels and reset. No extra history reads or interpolation. Authenticated script route follows existing session checks. Browser verification pending.
