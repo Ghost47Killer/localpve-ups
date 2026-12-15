@@ -339,22 +339,22 @@ class Release(unittest.TestCase):
         self.assertEqual(c.guarded_power.call_args.kwargs["deadline"], 136)
 
     def test_native_deadline_tightens_during_readiness(self):
-        now = [100]
+        now = [150]
         initial = [(ups["ip"], dict(battery, runtime=10))]
-        # New estimate is anchored to its original sample start, not readiness completion.
+        # Later-stage dispatch while a newer, bounded collection completes.
         samples = [initial, 100]
         def ready(*args, **kwargs):
-            now[0] = 109
-            samples[:] = [[(ups["ip"], dict(battery, runtime=1))], 70]
+            now[0] = 155
+            samples[:] = [[(ups["ip"], dict(battery, runtime=1))], 110]
             return True
         self.stub(c, "receiver_ready", side_effect=ready)
         self.stub(c, "guarded_power", return_value=(0, "PVEUPS_ACCEPTED_V1"))
         self.stub(c, "latest_runtime_sample", side_effect=lambda cfg: tuple(samples))
         cfg = dict(self.d, authorization="test", _native_battery_limit=True,
-                   _poweroff_deadline=136, _sample_started=100, _initial_readings=initial)
+                   poll=15, _poweroff_deadline=186, _sample_started=100, _initial_readings=initial)
         with patch.object(c.time, "monotonic", side_effect=lambda: now[0]):
             c.live_dispatch(cfg)
-        self.assertEqual(c.guarded_power.call_args.kwargs["deadline"], 130)
+        self.assertEqual(c.guarded_power.call_args.kwargs["deadline"], 170)
 
     def test_manual_numbered_cluster_authorization(self):
         self.d["clusters"] = {"7": dict(mode="independent")}
@@ -578,6 +578,26 @@ class Release(unittest.TestCase):
                         self.assertEqual(events[-1], ("power",))
                         self.assertTrue(all(value.startswith("NATIVE DEADLINE FALLBACK")
                                             for _, value in result))
+
+    def test_cluster_membership_change_after_preflight(self):
+        nodes = [dict(node, cluster="lab"), dict(node, ip="192.0.2.31", cluster="lab")]
+        initial = ("cluster", ("pve1","pve2"), ((node["ip"],"pve1"),("192.0.2.31","pve2")))
+        changed = ("other", ("pve1","pve2"), initial[2])
+        for fallback in ("hold","native"):
+            with self.subTest(fallback=fallback), patch.object(c.time,"monotonic",return_value=100), \
+                 patch.object(c,"cluster_preflight",side_effect=[initial,changed]), \
+                 patch.object(c,"guests_stopped",return_value=True), \
+                 patch.object(c,"guarded_request",return_value=(0,"PVEUPS_GUEST_STOP_ACCEPTED_V1")), \
+                 patch.object(c,"live_dispatch",return_value=[(node["ip"],"SENT — ACCEPTED")]) as send:
+                cfg = dict(self.d, nodes=nodes, clusters={"lab":dict(mode="coordinated",deadline=180,
+                                    reserve=60,fallback=fallback,outside=True)})
+                result = c.coordinated_dispatch(cfg,"lab",nodes)
+                if fallback == "hold":
+                    send.assert_not_called()
+                    self.assertIn("NOT SENT", str(result))
+                else:
+                    send.assert_called_once()
+                    self.assertIn("NATIVE DEADLINE FALLBACK", str(result))
 
     def test_guarded_guest_request_expired_or_busy_key_never_sends(self):
         import fcntl

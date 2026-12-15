@@ -149,62 +149,68 @@ def operation_reconcile(path):
 
 
 def reconcile_automatic_startup():
-    """Monitor admission lock is held; no previous automatic worker can run."""
-    journals={}
-    for path in sorted(STATE.glob("automatic-operation-*.json")):
-        if not re.fullmatch(r"automatic-operation-[0-9a-f]{32}\.json",path.name):
+    """Monitor admission held; stream historical records, never replay them.
+
+    The immutable history remains separate from current reservations. One
+    bounded journal and incident are resident at a time, rather than retaining
+    the complete archive in RAM.
+    """
+    for path in STATE.glob("automatic-operation-*.json"):
+        if not re.fullmatch(r"automatic-operation-[0-9a-f]{32}\.json", path.name):
             continue
-        record=operation_reconcile(path)
-        if automatic_journal_name(record.get("id"))!=path.name:
+        record = operation_reconcile(path)
+        if automatic_journal_name(record.get("id")) != path.name:
             fail("Automatic operation identity differs.")
-        journals[record["id"]]=record
-    state=read_state()
-    records={}
-    for path in sorted(STATE.glob("incident-evidence-*.json")):
-        if not re.fullmatch(r"incident-evidence-[0-9a-f]{32}\.json",path.name):
+    state = read_state()
+    changed = False
+    def reconcile_record(record):
+        nonlocal changed
+        identity = record.get("incident_id")
+        operation_owner_path(identity)
+        if operation_active({"id": identity}):
+            return
+        delivery = record.get("delivery", {})
+        if not isinstance(delivery, dict):
+            fail("Invalid incident delivery evidence.")
+        modified = False
+        journal = None
+        for address, target in delivery.items():
+            if not isinstance(target, dict):
+                fail("Invalid incident target evidence.")
+            if target.get("state") != "dispatching":
+                continue
+            if journal is None:
+                path = STATE / automatic_journal_name(identity)
+                journal = operation_read(path) if os.path.lexists(path) else {}
+                if journal and journal.get("id") != identity:
+                    fail("Automatic operation identity differs.")
+            known = journal.get("nodes", {}).get(address, {})
+            if (known.get("enrollment_id") == target.get("enrollment_id")
+                    and known.get("state") == "accepted"):
+                target.update(state="accepted", result=known.get("result"))
+            else:
+                target.update(state="uncertain", result="Operation interrupted; verify independently")
+            modified = True
+        if modified:
+            record["results"] = [(address, target.get("result")) for address, target in delivery.items()]
+            record["reconciled_at"] = time.time()
+            persist_incident_evidence(record)
+            changed = True
+        for scope in state.get("node_scopes", {}).values():
+            ref = scope.get("sent")
+            if isinstance(ref, dict) and ref.get("incident_id") == identity:
+                scope["retry_blocked"] = True
+                changed = True
+    for path in STATE.glob("incident-evidence-*.json"):
+        if not re.fullmatch(r"incident-evidence-[0-9a-f]{32}\.json", path.name):
             continue
-        record=operation_read(path)
-        identity=record.get("incident_id")
-        if path.name!="incident-evidence-"+str(identity)+".json":
+        record = operation_read(path)
+        if path.name != "incident-evidence-" + str(record.get("incident_id")) + ".json":
             fail("Incident evidence identity differs.")
-        records[identity]=[record]
-    for record in [state.get("sent"),*state.get("incidents",[])]:
-        if isinstance(record,dict) and isinstance(record.get("incident_id"),str):
-            records.setdefault(record["incident_id"],[]).append(record)
-    changed=False
-    for identity,copies in records.items():
-        if operation_active({"id":identity}):
-            continue
-        journal=journals.get(identity,{})
-        for record in copies:
-            delivery=record.get("delivery",{})
-            if not isinstance(delivery,dict):
-                fail("Invalid incident delivery evidence.")
-            modified=False
-            for address,target in delivery.items():
-                if not isinstance(target,dict):
-                    fail("Invalid incident target evidence.")
-                if target.get("state")!="dispatching":
-                    continue
-                known=journal.get("nodes",{}).get(address,{})
-                if (known.get("enrollment_id")==target.get("enrollment_id")
-                        and known.get("state")=="accepted"):
-                    target.update(state="accepted",result=known.get("result"))
-                else:
-                    target.update(state="uncertain",result="Operation interrupted; verify independently")
-                modified=True
-            if modified:
-                record["results"]=[(address,target.get("result")) for address,target in delivery.items()]
-                record["reconciled_at"]=time.time()
-                persist_incident_evidence(record)
-                changed=True
-        # Never grant the bounded readiness retry merely because an old
-        # operation is visible after restart.
-        for scope in state.get("node_scopes",{}).values():
-            ref=scope.get("sent")
-            if isinstance(ref,dict) and ref.get("incident_id")==identity:
-                scope["retry_blocked"]=True
-                changed=True
+        reconcile_record(record)
+    for record in [state.get("sent"), *state.get("incidents", [])]:
+        if isinstance(record, dict) and isinstance(record.get("incident_id"), str):
+            reconcile_record(record)
     if changed:
         save_state(state)
 
@@ -223,7 +229,7 @@ def reconcile_manual_history(*, all_archives=False):
             # Preserve pre-coordinator latest history before overwriting it.
             save_state(record,archive.name)
     if all_archives:
-        for path in sorted(STATE.glob("manual-operation-*.json")):
+        for path in STATE.glob("manual-operation-*.json"):
             if re.fullmatch(r"manual-operation-[0-9a-f]{32}\.json",path.name):
                 operation_reconcile(path)
 
@@ -236,4 +242,3 @@ def reconcile_manual_startup():
         except BlockingIOError:
             return
         reconcile_manual_history(all_archives=True)
-

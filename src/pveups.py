@@ -1457,16 +1457,23 @@ def cluster_identity(n):
 
 
 # BEGIN MODULE cluster.py
-def cluster_ready(c, name, nodes, settings, identify, parallel):
+def cluster_snapshot(c, name, nodes, settings, identify, parallel):
+    """Return the verified cluster identity and enrolled address-to-name mapping."""
     spec = settings(c, name)
     if not spec.get("outside") or any(n.get("local") for n in nodes) or len(nodes) < 2:
-        return False
+        return None
     identities = parallel(nodes, identify)
-    if any(x is None for x in identities):
-        return False
+    if len(identities) != len(nodes) or any(x is None for x in identities):
+        return None
     cluster, names, _ = identities[0]
-    return (len(names) == len(nodes) and all(x[:2] == (cluster, names) for x in identities)
-            and set(x[2] for x in identities) == set(names))
+    if (len(names) != len(nodes) or not all(x[:2] == (cluster, names) for x in identities)
+            or set(x[2] for x in identities) != set(names)):
+        return None
+    return cluster, names, tuple(sorted((n["ip"], x[2]) for n, x in zip(nodes, identities)))
+
+
+def cluster_ready(c, name, nodes, settings, identify, parallel):
+    return cluster_snapshot(c, name, nodes, settings, identify, parallel) is not None
 
 
 def cluster_budget(c, nodes, readings, reserve, policy, validate):
@@ -1500,8 +1507,9 @@ def cluster_budget(c, nodes, readings, reserve, policy, validate):
 # END MODULE cluster.py
 
 
-def cluster_preflight(c, name, nodes):
-    return cluster_ready(c, name, nodes, cluster_settings, cluster_identity, parallel)
+def cluster_preflight(c, name, nodes, *, snapshot=False):
+    identity = cluster_snapshot(c, name, nodes, cluster_settings, cluster_identity, parallel)
+    return identity if snapshot else identity is not None
 
 
 
@@ -1599,6 +1607,43 @@ def latest_battery_cutoff(c, nodes, reserve):
     return battery_cutoff(c, nodes, readings, sampled_at, reserve)
 
 
+def checkpoint_battery_clock(c, state, boot, clock, wall):
+    """Rebase persisted limits without granting a new outage budget on reboot.
+
+    A wall clock cannot prove downtime; use it only as a conservative deduction
+    from the last monotonic remainder. Missing/backwards/inconsistent time
+    expires old timing authority. Durable operation latches are independent.
+    """
+    records = state.setdefault("battery_cutoffs", {})
+    old_boot = state.get("battery_cutoff_boot")
+    prior = state.get("battery_cutoff_checkpoint", {})
+    def finite(value):
+        return type(value) in (int, float) and math.isfinite(value)
+    valid = (isinstance(prior, dict) and prior.get("boot") == old_boot
+             and prior.get("reliable") is True
+             and all(finite(x) for x in (prior.get("mono"), prior.get("wall"), clock, wall)))
+    reliable = finite(clock) and finite(wall)
+    if old_boot and old_boot != boot:
+        elapsed = wall - prior["wall"] if valid else -1
+        def translated(value):
+            if not finite(value) or not valid or elapsed < 0:
+                return clock
+            return clock + value - prior["mono"] - elapsed
+        for rec in records.values():
+            for key in ("cutoff", "positive_cutoff", "stage_cutoff", "retry_stage_cutoff"):
+                if rec.get(key) is not None:
+                    rec[key] = translated(rec[key])
+            for estimate in rec.get("feed_cutoffs", {}).values():
+                estimate["cutoff"] = translated(estimate["cutoff"])
+                estimate.update(recovery=0, recovery_since=None, recovery_last=None)
+            rec.update(recovery=0, recovery_since=None, recovery_last=None)
+    elif old_boot == boot and records and prior:
+        reliable = (valid and wall >= prior["wall"] and clock >= prior["mono"]
+                    and abs((wall-prior["wall"])-(clock-prior["mono"])) <= max(10, c["poll"]*2))
+    state["battery_cutoff_boot"] = boot
+    state["battery_cutoff_checkpoint"] = dict(boot=boot, mono=clock, wall=wall, reliable=reliable)
+
+
 def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked):
     """Keep per-feed estimates and a nonrenewable limit after eligibility.
 
@@ -1609,10 +1654,8 @@ def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked):
     boot = state.get("clock_boot_id")
     if not boot:
         return {}
-    if state.get("battery_cutoff_boot") != boot:
-        state["battery_cutoff_boot"] = boot
-        state["battery_cutoffs"] = {}
-    records = state.setdefault("battery_cutoffs", {})
+    checkpoint_battery_clock(c, state, boot, clock, time.time())
+    records = state["battery_cutoffs"]
     if (sample_started is None or not 0 <= sample_started <= clock
             or clock - sample_started > max(25, c["poll"] * 3 + 10)):
         return {a: r["cutoff"] for a, r in records.items()
@@ -1769,7 +1812,8 @@ def coordinated_dispatch(c, name, nodes, readings=()):
     if journal:
         for n in nodes:
             journal.update(n["ip"], "cluster_preflight")
-    if not cluster_preflight(c, name, nodes):
+    identity = cluster_preflight(c, name, nodes, snapshot=True)
+    if not identity:
         LOG.warning("Cluster %s coordinated shutdown preflight failed; no shutdown sent", name)
         return outcome("NOT SENT — coordinated preflight failed: receiver, membership, HA, quorum or controller placement")
     def refresh_deadline():
@@ -1778,6 +1822,21 @@ def coordinated_dispatch(c, name, nodes, readings=()):
         if cutoff is not None:
             end = min(end, cutoff - POWEROFF_WINDOW)
     refresh_deadline()
+    # Two bounded read-only SSH queries per enrolled member in parallel.
+    recheck_window = 2 * SSH_WINDOW
+    def revalidate():
+        refresh_deadline()
+        if not time_for_request(end, time.monotonic(), recheck_window):
+            return False
+        try:
+            current = cluster_preflight(c, name, nodes, snapshot=True)
+        except Exception:
+            current = None
+        refresh_deadline()
+        if current != identity or not current or time.monotonic() > end:
+            LOG.warning("Cluster %s late membership/quorum/HA revalidation failed", name)
+            return False
+        return True
     def request(n):
         if journal:
             journal.update(n["ip"], "guest_shutdown_requested")
@@ -1793,13 +1852,16 @@ def coordinated_dispatch(c, name, nodes, readings=()):
         if not group:
             continue
         refresh_deadline()
-        if not time_for_request(end, time.monotonic(), SSH_WINDOW + FINAL_BARRIER_WINDOW):
+        if late and not revalidate():
+            complete = False
+            break
+        if not time_for_request(end, time.monotonic(), SSH_WINDOW + FINAL_BARRIER_WINDOW + recheck_window):
             complete = False
             break
         parallel(group, request)
         while True:
             refresh_deadline()
-            if not time_for_request(end, time.monotonic(), SSH_WINDOW + FINAL_BARRIER_WINDOW):
+            if not time_for_request(end, time.monotonic(), SSH_WINDOW + FINAL_BARRIER_WINDOW + recheck_window):
                 complete = False
                 break
             try:
@@ -1819,10 +1881,10 @@ def coordinated_dispatch(c, name, nodes, readings=()):
             if all(v is True for v in stopped):
                 break
             refresh_deadline()
-            if not time_for_request(end, time.monotonic(), SSH_WINDOW + FINAL_BARRIER_WINDOW):
+            if not time_for_request(end, time.monotonic(), SSH_WINDOW + FINAL_BARRIER_WINDOW + recheck_window):
                 complete = False
                 break
-            time.sleep(min(2, max(0, end - time.monotonic() - SSH_WINDOW - FINAL_BARRIER_WINDOW)))
+            time.sleep(min(2, max(0, end - time.monotonic() - SSH_WINDOW - FINAL_BARRIER_WINDOW - recheck_window)))
         if not complete:
             break
     if complete:
@@ -1831,7 +1893,7 @@ def coordinated_dispatch(c, name, nodes, readings=()):
             for n in nodes:
                 journal.update(n["ip"], "final_barrier_check")
         verified = []
-        if time_for_request(end, time.monotonic(), FINAL_BARRIER_WINDOW):
+        if time_for_request(end, time.monotonic(), FINAL_BARRIER_WINDOW + recheck_window):
             try:
                 verified = parallel(nodes, guests_stopped)
             except Exception:
@@ -1839,7 +1901,7 @@ def coordinated_dispatch(c, name, nodes, readings=()):
         # A new battery estimate may invalidate otherwise successful responses.
         refresh_deadline()
         complete = (len(verified)==len(nodes) and all(v is True for v in verified)
-                    and time.monotonic() <= end)
+                    and time.monotonic() <= end and revalidate())
         if journal:
             for n in nodes:
                 journal.update(n["ip"], "final_barrier_verified" if complete else "final_barrier_failed")
@@ -2994,62 +3056,68 @@ def operation_reconcile(path):
 
 
 def reconcile_automatic_startup():
-    """Monitor admission lock is held; no previous automatic worker can run."""
-    journals={}
-    for path in sorted(STATE.glob("automatic-operation-*.json")):
-        if not re.fullmatch(r"automatic-operation-[0-9a-f]{32}\.json",path.name):
+    """Monitor admission held; stream historical records, never replay them.
+
+    The immutable history remains separate from current reservations. One
+    bounded journal and incident are resident at a time, rather than retaining
+    the complete archive in RAM.
+    """
+    for path in STATE.glob("automatic-operation-*.json"):
+        if not re.fullmatch(r"automatic-operation-[0-9a-f]{32}\.json", path.name):
             continue
-        record=operation_reconcile(path)
-        if automatic_journal_name(record.get("id"))!=path.name:
+        record = operation_reconcile(path)
+        if automatic_journal_name(record.get("id")) != path.name:
             fail("Automatic operation identity differs.")
-        journals[record["id"]]=record
-    state=read_state()
-    records={}
-    for path in sorted(STATE.glob("incident-evidence-*.json")):
-        if not re.fullmatch(r"incident-evidence-[0-9a-f]{32}\.json",path.name):
+    state = read_state()
+    changed = False
+    def reconcile_record(record):
+        nonlocal changed
+        identity = record.get("incident_id")
+        operation_owner_path(identity)
+        if operation_active({"id": identity}):
+            return
+        delivery = record.get("delivery", {})
+        if not isinstance(delivery, dict):
+            fail("Invalid incident delivery evidence.")
+        modified = False
+        journal = None
+        for address, target in delivery.items():
+            if not isinstance(target, dict):
+                fail("Invalid incident target evidence.")
+            if target.get("state") != "dispatching":
+                continue
+            if journal is None:
+                path = STATE / automatic_journal_name(identity)
+                journal = operation_read(path) if os.path.lexists(path) else {}
+                if journal and journal.get("id") != identity:
+                    fail("Automatic operation identity differs.")
+            known = journal.get("nodes", {}).get(address, {})
+            if (known.get("enrollment_id") == target.get("enrollment_id")
+                    and known.get("state") == "accepted"):
+                target.update(state="accepted", result=known.get("result"))
+            else:
+                target.update(state="uncertain", result="Operation interrupted; verify independently")
+            modified = True
+        if modified:
+            record["results"] = [(address, target.get("result")) for address, target in delivery.items()]
+            record["reconciled_at"] = time.time()
+            persist_incident_evidence(record)
+            changed = True
+        for scope in state.get("node_scopes", {}).values():
+            ref = scope.get("sent")
+            if isinstance(ref, dict) and ref.get("incident_id") == identity:
+                scope["retry_blocked"] = True
+                changed = True
+    for path in STATE.glob("incident-evidence-*.json"):
+        if not re.fullmatch(r"incident-evidence-[0-9a-f]{32}\.json", path.name):
             continue
-        record=operation_read(path)
-        identity=record.get("incident_id")
-        if path.name!="incident-evidence-"+str(identity)+".json":
+        record = operation_read(path)
+        if path.name != "incident-evidence-" + str(record.get("incident_id")) + ".json":
             fail("Incident evidence identity differs.")
-        records[identity]=[record]
-    for record in [state.get("sent"),*state.get("incidents",[])]:
-        if isinstance(record,dict) and isinstance(record.get("incident_id"),str):
-            records.setdefault(record["incident_id"],[]).append(record)
-    changed=False
-    for identity,copies in records.items():
-        if operation_active({"id":identity}):
-            continue
-        journal=journals.get(identity,{})
-        for record in copies:
-            delivery=record.get("delivery",{})
-            if not isinstance(delivery,dict):
-                fail("Invalid incident delivery evidence.")
-            modified=False
-            for address,target in delivery.items():
-                if not isinstance(target,dict):
-                    fail("Invalid incident target evidence.")
-                if target.get("state")!="dispatching":
-                    continue
-                known=journal.get("nodes",{}).get(address,{})
-                if (known.get("enrollment_id")==target.get("enrollment_id")
-                        and known.get("state")=="accepted"):
-                    target.update(state="accepted",result=known.get("result"))
-                else:
-                    target.update(state="uncertain",result="Operation interrupted; verify independently")
-                modified=True
-            if modified:
-                record["results"]=[(address,target.get("result")) for address,target in delivery.items()]
-                record["reconciled_at"]=time.time()
-                persist_incident_evidence(record)
-                changed=True
-        # Never grant the bounded readiness retry merely because an old
-        # operation is visible after restart.
-        for scope in state.get("node_scopes",{}).values():
-            ref=scope.get("sent")
-            if isinstance(ref,dict) and ref.get("incident_id")==identity:
-                scope["retry_blocked"]=True
-                changed=True
+        reconcile_record(record)
+    for record in [state.get("sent"), *state.get("incidents", [])]:
+        if isinstance(record, dict) and isinstance(record.get("incident_id"), str):
+            reconcile_record(record)
     if changed:
         save_state(state)
 
@@ -3068,7 +3136,7 @@ def reconcile_manual_history(*, all_archives=False):
             # Preserve pre-coordinator latest history before overwriting it.
             save_state(record,archive.name)
     if all_archives:
-        for path in sorted(STATE.glob("manual-operation-*.json")):
+        for path in STATE.glob("manual-operation-*.json"):
             if re.fullmatch(r"manual-operation-[0-9a-f]{32}\.json",path.name):
                 operation_reconcile(path)
 

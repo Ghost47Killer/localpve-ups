@@ -63,6 +63,43 @@ def latest_battery_cutoff(c, nodes, reserve):
     return battery_cutoff(c, nodes, readings, sampled_at, reserve)
 
 
+def checkpoint_battery_clock(c, state, boot, clock, wall):
+    """Rebase persisted limits without granting a new outage budget on reboot.
+
+    A wall clock cannot prove downtime; use it only as a conservative deduction
+    from the last monotonic remainder. Missing/backwards/inconsistent time
+    expires old timing authority. Durable operation latches are independent.
+    """
+    records = state.setdefault("battery_cutoffs", {})
+    old_boot = state.get("battery_cutoff_boot")
+    prior = state.get("battery_cutoff_checkpoint", {})
+    def finite(value):
+        return type(value) in (int, float) and math.isfinite(value)
+    valid = (isinstance(prior, dict) and prior.get("boot") == old_boot
+             and prior.get("reliable") is True
+             and all(finite(x) for x in (prior.get("mono"), prior.get("wall"), clock, wall)))
+    reliable = finite(clock) and finite(wall)
+    if old_boot and old_boot != boot:
+        elapsed = wall - prior["wall"] if valid else -1
+        def translated(value):
+            if not finite(value) or not valid or elapsed < 0:
+                return clock
+            return clock + value - prior["mono"] - elapsed
+        for rec in records.values():
+            for key in ("cutoff", "positive_cutoff", "stage_cutoff", "retry_stage_cutoff"):
+                if rec.get(key) is not None:
+                    rec[key] = translated(rec[key])
+            for estimate in rec.get("feed_cutoffs", {}).values():
+                estimate["cutoff"] = translated(estimate["cutoff"])
+                estimate.update(recovery=0, recovery_since=None, recovery_last=None)
+            rec.update(recovery=0, recovery_since=None, recovery_last=None)
+    elif old_boot == boot and records and prior:
+        reliable = (valid and wall >= prior["wall"] and clock >= prior["mono"]
+                    and abs((wall-prior["wall"])-(clock-prior["mono"])) <= max(10, c["poll"]*2))
+    state["battery_cutoff_boot"] = boot
+    state["battery_cutoff_checkpoint"] = dict(boot=boot, mono=clock, wall=wall, reliable=reliable)
+
+
 def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked):
     """Keep per-feed estimates and a nonrenewable limit after eligibility.
 
@@ -73,10 +110,8 @@ def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked):
     boot = state.get("clock_boot_id")
     if not boot:
         return {}
-    if state.get("battery_cutoff_boot") != boot:
-        state["battery_cutoff_boot"] = boot
-        state["battery_cutoffs"] = {}
-    records = state.setdefault("battery_cutoffs", {})
+    checkpoint_battery_clock(c, state, boot, clock, time.time())
+    records = state["battery_cutoffs"]
     if (sample_started is None or not 0 <= sample_started <= clock
             or clock - sample_started > max(25, c["poll"] * 3 + 10)):
         return {a: r["cutoff"] for a, r in records.items()

@@ -57,6 +57,18 @@ class Tests(unittest.TestCase):
         self.assertEqual(c.runtime_budget(c1,[dict(n,ups_policy="any")],[(a,r(0)),(b,r(10))],0),0)
         self.assertEqual(c.runtime_budget(c1,[n,dict(n,ups_policy="any")],[(a,r(0)),(b,r(10))],0),0)
 
+    def test_reboot_preserves_remaining_stage_and_battery_budget(self):
+        for new_wall, expected in ((1010, 76), (900, 50), (2000, -914)):
+            with self.subTest(wall=new_wall):
+                state = dict(battery_cutoff_boot="old",
+                    battery_cutoff_checkpoint=dict(boot="old", mono=100, wall=1000, reliable=True),
+                    battery_cutoffs={"node": dict(stage_cutoff=136, cutoff=700,
+                                                  positive_cutoff=700, feed_cutoffs={"a":{"cutoff":700}})})
+                c.checkpoint_battery_clock(dict(poll=5), state, "new", 50, new_wall)
+                self.assertEqual(state["battery_cutoffs"]["node"]["stage_cutoff"], expected)
+                if new_wall == 900:
+                    self.assertEqual(state["battery_cutoffs"]["node"]["positive_cutoff"],50)
+
     def test_native_manual_uses_bounded_window(self):
         nodes=[node("192.0.2.2",cluster="lab")]
         with patch.object(c.time,"monotonic",return_value=100),patch.object(c,"live_dispatch",return_value=[]) as native:

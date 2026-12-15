@@ -68,6 +68,34 @@ class Archive(unittest.TestCase):
         self.assertEqual(a["compact"](self.ctl, bundle, digest)["compacted"], 1)
         self.assertFalse(any(p.exists() for p in paths))
 
+    def test_archived_operation_owner_lifecycle(self):
+        import fcntl
+        accepted = self.record("a"*32)
+        self.record("b"*32, "uncertain")
+        owner = self.ctl.state / ("operation-owner-" + "a"*32 + ".lock")
+        held = self.ctl.state / ("operation-owner-" + "b"*32 + ".lock")
+        for p in (owner, held):
+            p.touch(mode=0o600)
+        bundle, digest = self.export()
+        with owner.open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(BlockingIOError):
+                a["compact"](self.ctl, bundle, digest)
+            self.assertTrue(accepted.exists())
+        self.assertEqual(a["compact"](self.ctl, bundle, digest)["ownership_files_removed"], 1)
+        self.assertFalse(owner.exists())
+        self.assertTrue(held.exists())
+
+    def test_restored_reference_refuses_repeated_compaction(self):
+        p = self.record("a"*32)
+        bundle, digest = self.export()
+        a["compact"](self.ctl, bundle, digest)
+        state = self.ctl.state / "incident.json"
+        state.write_text(json.dumps({"sent":{"incident_id":"a"*32}}))
+        state.chmod(0o600)
+        with self.assertRaises(ValueError):
+            a["compact"](self.ctl, bundle, digest)
+
     def test_changed_evidence_refused(self):
         p = self.record("a"*32)
         bundle, digest = self.export()

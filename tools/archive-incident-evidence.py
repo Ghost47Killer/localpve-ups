@@ -118,14 +118,19 @@ def resolved_record(name, record, identity):
     return False
 
 
-def inventory(ctl, identities=None):
-    """Caller has exclusive monitor/manual/controller admission and config locks."""
+def active_references(ctl):
     refs=set()
     for path in [ctl.state/"incident.json",ctl.state/"manual-operation.json",
                  *sorted(ctl.state.glob("target-delivery-*.json"))]:
         if os.path.lexists(path):
             record=ctl.r["safe_json"](path,ctl.owner)
             add_refs(record,refs)
+    return refs
+
+
+def inventory(ctl, identities=None):
+    """Caller has exclusive monitor/manual/controller admission and config locks."""
+    refs=active_references(ctl)
     groups={}
     for path in sorted(ctl.state.iterdir()):
         match=FILE_NAME.fullmatch(path.name)
@@ -270,6 +275,26 @@ def export(ctl,directory):
                 deleted=0,bytes=sum(e["size"] for e in selected.values()))
 
 
+@contextlib.contextmanager
+def archived_owner(ctl, operation_id):
+    """Hold a verified inactive ownership inode until compaction completes."""
+    path = ctl.state / ("operation-owner-" + operation_id + ".lock")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        yield None
+        return
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != ctl.owner
+                or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size != 0):
+            raise ValueError("Unsafe operation ownership record.")
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not os.path.samestat(info, path.lstat()):
+            raise ValueError("Operation ownership inode changed.")
+        yield path
+
+
 def compact(ctl,bundle,expected):
     if not ARCHIVE_NAME.fullmatch(bundle.name):
         raise ValueError("Invalid archive directory name.")
@@ -281,7 +306,16 @@ def compact(ctl,bundle,expected):
     prior=ctl.r["safe_json"](index,0,optional=True)
     if prior is not None and prior!=index_data:
         raise ValueError("Archive index differs.")
-    groups=inventory(ctl,{e["identity"] for e in manifest["files"].values()})
+    identities = {e["identity"] for e in manifest["files"].values()}
+    if identities & active_references(ctl):
+        raise ValueError("Archive operation is now referenced by active/recent state.")
+    groups=inventory(ctl,identities)
+    # Check even previously compacted groups: restored or new local records
+    # may not be silently ignored during a repeated compaction.
+    for path in ctl.state.iterdir():
+        match=FILE_NAME.fullmatch(path.name)
+        if match and match.group(1) in identities and path.name not in manifest["files"]:
+            raise ValueError("Operation group changed since export.")
     wanted={}
     for name,entry in manifest["files"].items():
         path=ctl.state/name
@@ -299,19 +333,28 @@ def compact(ctl,bundle,expected):
     # The complete archive is verified again before durable index publication.
     if verify_bundle(bundle)!=(manifest,archive_digest):
         raise ValueError("Archive changed during review.")
-    if prior is None:
-        ctl.c["put"](index,json.dumps(index_data,sort_keys=True)+"\n",0o600)
-    # Crash after index publication or any unlink is safe: the verified bundle
-    # retains all bytes; repeat compact with the same index to finish.
-    for name,entry in wanted.items():
-        raw,_=private_file(ctl.state/name,ctl.owner)
-        if digest(raw)!=entry["sha256"]:
-            raise ValueError("Local evidence changed before compaction.")
-        (ctl.state/name).unlink()
-        sync_dir(ctl.state)
+    # Admission exclusions are held by the CLI, and ownership locks add
+    # per-operation exclusion. A partially deleted group remains resumable.
+    with contextlib.ExitStack() as stack:
+        owners = [stack.enter_context(archived_owner(ctl, operation_id))
+                  for operation_id in sorted(identities)]
+        if prior is None:
+            ctl.c["put"](index,json.dumps(index_data,sort_keys=True)+"\n",0o600)
+        for name,entry in wanted.items():
+            raw,_=private_file(ctl.state/name,ctl.owner)
+            if digest(raw)!=entry["sha256"]:
+                raise ValueError("Local evidence changed before compaction.")
+            (ctl.state/name).unlink()
+            sync_dir(ctl.state)
+        removed=0
+        for path in owners:
+            if path is not None:
+                path.unlink()
+                sync_dir(ctl.state)
+                removed+=1
     return dict(compacted=len(wanted),archive=str(bundle),digest=archive_digest,
                 reclaimed_bytes=sum(e["size"] for e in wanted.values()),
-                unresolved_deleted=0)
+                ownership_files_removed=removed,unresolved_deleted=0)
 
 
 def main():
