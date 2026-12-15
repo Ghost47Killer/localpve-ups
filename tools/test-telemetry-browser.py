@@ -18,9 +18,13 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
         ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.load_cert_chain(cert,key)
         config={'bind':'127.0.0.1','interface':'lo','clients':'127.0.0.1/32','ssh_enabled':True}
         status=dict(status,settings=config,monitor=True,mode='ups')
-        if production: status=dict(status,revision='revision',nodes=[{'ip':'192.0.2.20','name':'Fixture PVE','pinned':True,'local':False,'receiver':'live'}],firewall=True)
+        if production: status=dict(status,policy=dict(status['policy'],history_days=30),revision='revision',nodes=[{'ip':'192.0.2.20','name':'Fixture PVE','pinned':True,'local':False,'receiver':'live'}],firewall=True)
         if delivery: status=dict(status,nodes=[{'ip':'192.0.2.20','name':'Fixture PVE','pinned':True,'local':True}],firewall=True)
         address=status['ups'][0]['ip']
+        if production:
+            import runpy
+            from types import SimpleNamespace
+            ns['CORE']=SimpleNamespace(**runpy.run_path('src/pveups.py'))
         mode={'age':2,'failure':False,'running':True,'missing':False}
         calls=[]
         def rpc(action,fields=None):
@@ -38,6 +42,16 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
             if production and action=='manual_shutdown':
                 assert fields in (dict(ip='192.0.2.20',revision='revision',review='yes',confirm='yes'),dict(ip='cluster:fixture',revision='revision',review='yes',confirm='yes'))
                 return 'SYNTHETIC — ACCEPTED'
+            if production and action=='history':
+                assert fields==dict(ip=address,hours='24'),fields
+                return dict(address=address,start=0,end=360,bucket_seconds=60,rows=[
+                    [1,'utility',100,55,11,119],[60,'battery',80,40,11,0],
+                    [120,'unknown',None,None,None,None],[180,'battery',40,20,11,0]])
+            if production and action=='topology_simulation':
+                assert fields['feed0_'+address]=='utility',fields
+                assert fields['feed1_'+address]=='battery',fields
+                assert fields['feed2_'+address]=='utility',fields
+                return 'SYNTHETIC — planned shutdown only'
             if production and action=='logs':
                 assert fields['category'] in ('monitor','shutdown','web','firewall','all')
                 return 'INFO Fixture '+fields['category']+' log'
@@ -76,6 +90,9 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         assert icon.status==200 and icon.headers['content-type']=='image/svg+xml'
                         assert '<svg' in icon.text()
                     assert page.request.get(origin+'/pveups-local-telemetry').status==401
+                    if production:
+                        assert page.request.get(origin+'/pveups-history?ip='+address+'&hours=24',max_redirects=0).status==303
+                        assert 'history' not in calls
                     page.locator('input[name=username]').fill('admin')
                     page.locator('input[name=password]').fill('test password 12345')
                     page.locator('form[action="/login"] button').click()
@@ -102,6 +119,20 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(page.locator('#event-log')).to_contain_text('Fixture monitor log')
                         page.locator('#event-category').select_option('firewall')
                         expect(page.locator('#event-log')).to_contain_text('Fixture firewall log')
+                        page.locator('nav a[data-nav=history]').click()
+                        expect(page.locator('#history')).to_be_visible()
+                        page.locator('#history').get_by_role('link',name='24 hours graph').click()
+                        expect(page.get_by_role('heading',name='Battery charge (%)')).to_be_visible()
+                        expect(page.locator('svg[aria-label="Battery charge (%)"] polyline')).to_have_count(1)
+                        export=page.request.get(origin+'/pveups-history?ip='+address+'&hours=24')
+                        assert export.status==200 and 'attachment' in export.headers['content-disposition']
+                        assert 'unknown,,,,' in export.text()
+                        page.locator('a[href="/#history"]').click()
+                        expect(page.locator('#history')).to_be_visible()
+                        page.locator('nav a[data-nav=testing]').click()
+                        page.get_by_role('button',name='Simulate topology').click()
+                        expect(page.locator('[data-result-route=testing]')).to_contain_text('SYNTHETIC')
+                        assert 'manual_shutdown' not in calls
                         page.locator('nav a[data-nav=dashboard]').click()
                         node_tile=page.locator('#dashboard-nodes')
                         expect(node_tile).to_contain_text('Fixture PVE')
@@ -116,11 +147,11 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(node_tile).to_be_visible()
                         for width in (390,1360):
                             page.set_viewport_size({'width':width,'height':844})
-                            for route in ('ups','protection','policy','testing','events','settings','dashboard'):
+                            for route in ('ups','protection','policy','testing','events','history','settings','dashboard'):
                                 page.evaluate('route=>location.hash=route',route)
                                 area=page.locator('#'+route)
                                 expect(area).to_be_visible()
-                                assert area.evaluate('x=>x.getBoundingClientRect().top>=document.querySelector("header").getBoundingClientRect().bottom')
+                                assert area.evaluate('x=>x.getBoundingClientRect().top>=document.querySelector("header").getBoundingClientRect().bottom'), (width,route,area.bounding_box(),page.locator('header').bounding_box())
                                 assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
                             assert page.locator('.topology small').first.evaluate('x=>getComputedStyle(x).display==="block"')
                         page.locator('#dashboard [data-dialog=add-ups]').click()
@@ -351,7 +382,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                     server.sessions.clear()
                     expect(page.locator('form[action="/login"]')).to_be_visible(timeout=12000)
                     assert not errors,errors
-                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry','manual_shutdown','save_ups','save_assignments','remove_node','logs'} if production else {'status','telemetry'}),calls
+                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry','manual_shutdown','save_ups','save_assignments','remove_node','logs','history','topology_simulation'} if production else {'status','telemetry'}),calls
                     browser.close()
             finally: server.shutdown();worker.join(5)
     print('PASS: actual authenticated HTTPS + browser DOM, clock skew, genuine staleness, missing reading, broker failure/recovery, stopped monitoring, session expiry; no physical transport.')
