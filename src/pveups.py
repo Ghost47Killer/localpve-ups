@@ -2049,6 +2049,83 @@ def coordinator_available(config, targets):
     groups={n.get("cluster") for n in targets if n["ip"] in held
             and n.get("cluster") and cluster_mode(config,n["cluster"])=="coordinated"}
     return [n for n in targets if n["ip"] not in held and n.get("cluster") not in groups]
+
+
+def automatic_units(config, members):
+    """Independent remote nodes, complete coordinated groups, exclusive local.
+
+    The stage planner remains authoritative for ordering. Never quietly shrink
+    a coordinated group when inventory or shared evidence changes.
+    """
+    groups = {}
+    units = []
+    for node in members:
+        name = node.get("cluster", "")
+        if name and cluster_mode(config, name) == "coordinated":
+            if name not in groups:
+                groups[name] = []
+                units.append(groups[name])
+            groups[name].append(node)
+        else:
+            units.append([node])
+    for name, group in groups.items():
+        expected = {n["ip"] for n in config["nodes"] if n.get("cluster") == name}
+        if {n["ip"] for n in group} != expected:
+            fail("Incomplete coordinated shutdown scheduling unit.")
+        if any(n.get("local") for n in group):
+            fail("Coordinated shutdown cannot include the controller host.")
+    return units
+
+
+def acquire_automatic_batch(config, targets, busy, worker=None):
+    """Lease every independent unit separately; preserve ordered stages.
+
+    A busy peer cannot poison a same-stage independent unit. A deferred
+    earlier stage prevents admission of later stages until another poll.
+    The controller host is considered only in a separate exclusive batch
+    after remote targets are no longer eligible and remote work has ended.
+    Return only nodes actually admitted, with their live lease handles.
+    """
+    locks = []
+    admitted = []
+    busy_stages = {effective_stage(config, n) for n in config["nodes"]
+                   if n["ip"] in busy}
+    remote_planned = any(not n.get("local") for n in targets)
+    try:
+        for stage, members in stage_batches(config, targets):
+            if any(s < stage for s in busy_stages):
+                break
+            if stage == 9 and (remote_planned or admitted):
+                break
+            deferred = False
+            for unit in automatic_units(config, members):
+                if (any(n["ip"] in busy for n in unit)
+                        or (worker is not None and not worker.can_start(unit))):
+                    deferred = True
+                    continue
+                acquired = acquire_targets(unit)
+                if acquired is None:
+                    deferred = True
+                    continue
+                try:
+                    if any(coordinator_blocked(n) for n in unit):
+                        deferred = True
+                        continue
+                    locks.extend(acquired)
+                    acquired = None
+                    admitted.extend(unit)
+                finally:
+                    if acquired is not None:
+                        release_targets(acquired)
+            if deferred:
+                # Admit other same-stage units first, but do not overtake a
+                # contended earlier stage. No intent written for deferred units.
+                break
+        selected = {n["ip"] for n in admitted}
+        return [n for n in targets if n["ip"] in selected], locks
+    except BaseException:
+        release_targets(locks)
+        raise
 # END MODULE incident_coordinator.py
 
 
@@ -2215,26 +2292,24 @@ def prune_automatic_journals(state, worker):
             persist_incident_evidence(record)
 
 
-def launch_automatic(state, record, targets, mark, dispatch, worker=None, *, config):
-    if worker is not None and not worker.can_start(targets):
-        save_state(state)
-        return
-    locks = acquire_targets(targets)
-    if locks is None:
-        LOG.warning("Overlapping shutdown in progress; automatic target deferred before dispatch")
+def launch_automatic(state, record, targets, mark, dispatch, worker=None, *, config, busy=()):
+    planned = len(targets)
+    targets, locks = acquire_automatic_batch(config, targets, busy, worker)
+    if len(targets) != planned:
+        LOG.warning("Automatic shutdown: %s admitted, %s deferred by lease or stage",
+                    len(targets), planned-len(targets))
+    if not targets:
+        release_targets(locks)
         save_state(state)
         return
     try:
         import secrets
-        if any(coordinator_blocked(n) for n in targets):
-            LOG.warning("Shared incident evidence changed; defer automatic batch before dispatch")
-            save_state(state)
-            return
+        record["attempts"] = {n["ip"]:record.get("attempts",{}).get(n["ip"],1) for n in targets}
         record["incident_id"] = secrets.token_hex(16)
         coordinator_reserve(config, targets, record["incident_id"], "automatic")
         record["delivery"] = {n["ip"]: dict(state="dispatching", enrollment_id=n.get("enrollment_id"),
                               result=None, attempt=record.get("attempts", {}).get(n["ip"], 1)) for n in targets}
-        mark()
+        mark(targets)
         state["sent"] = record
         # Archive prior recent records before truncating the display history.
         prune_automatic_journals(state, worker)
@@ -2247,7 +2322,7 @@ def launch_automatic(state, record, targets, mark, dispatch, worker=None, *, con
                 lambda data: publish_operation(data, automatic_journal_name(record["incident_id"])),
                 operation_id=record["incident_id"])
             try:
-                results = dispatch(journal)
+                results = dispatch(journal, targets)
                 journal.finish(results, delivery_status)
                 coordinator_finish(targets, record["incident_id"], results)
                 return results
@@ -2923,15 +2998,18 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
         return
     record = dict(at=now, reasons=reasons, results="Dispatch started — delivery unconfirmed",
                   decision_at=clock, clock_boot_id=state.get("clock_boot_id"), attempts=attempts)
-    def mark():
-        for n in targets:
+    def mark(admitted):
+        for n in admitted:
             scopes[n["ip"]]["sent"] = dict(incident_id=record["incident_id"], at=now)
             scopes[n["ip"]]["retry_blocked"] = False
+        admitted_groups = {n.get("cluster") for n in admitted}
         for name in selected_groups:
-            cluster_scopes[name]["sent"] = True
+            if name in admitted_groups:
+                cluster_scopes[name]["sent"] = True
     snapshot = dict(c, nodes=list(c["nodes"]), _batch_started=time.monotonic())
     return launch_automatic(state, record, targets, mark,
-                            lambda journal: dispatch_scopes(dict(snapshot, _journal=journal), targets, readings), worker, config=c)
+                            lambda journal, admitted: dispatch_scopes(dict(snapshot, _journal=journal), admitted, readings),
+                            worker, config=c, busy=recovery_blocked)
 
 
 def automatic_step(c, state, readings, now, worker=None, clock=None, sample_started=None):
