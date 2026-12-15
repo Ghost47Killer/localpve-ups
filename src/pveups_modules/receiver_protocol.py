@@ -84,14 +84,27 @@ def read_ledger(path, owner):
                 or set(record)!={"verb","issued","expires","state"}
                 or record["verb"] not in VERBS or record["state"] not in ("intent","accepted","uncertain")
                 or type(record["issued"]) is not int or type(record["expires"]) is not int
+                or not 0<=record["issued"]<record["expires"]<10**12
                 or not 1<=record["expires"]-record["issued"]<=MAX_TTL):
             raise Refused("Invalid receiver record.")
     return data
 
 
+def ledger_summary(records):
+    """Read-only capacity diagnostics. No expiry-based deletion or replay."""
+    counts = {state: 0 for state in ("accepted", "intent", "uncertain")}
+    for record in records.values():
+        counts[record["state"]] += 1
+    return dict(records=len(records), capacity=MAX_RECORDS,
+                remaining=max(0, MAX_RECORDS-len(records)),
+                warning=len(records)*100 >= MAX_RECORDS*80,
+                full=len(records)>=MAX_RECORDS, unresolved=counts["intent"]+counts["uncertain"],
+                states=counts)
+
+
 def save_ledger(directory, data):
     raw=json.dumps(data,sort_keys=True,separators=(",",":")).encode()
-    if len(raw)>MAX_STATE:
+    if len(data)>MAX_RECORDS or len(raw)>MAX_STATE:
         raise Refused("Receiver ledger exceeds limit.")
     fd,name=tempfile.mkstemp(prefix=".requests-",dir=directory)
     try:

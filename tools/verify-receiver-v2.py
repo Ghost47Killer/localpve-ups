@@ -197,6 +197,7 @@ def inspect_host(source, target, host_pin, key_pin, *, revoked):
                             for name, data in generated.items()},
         "ledger_records": len(records),
         "ledger_unresolved": sum(r["state"] != "accepted" for r in records.values()),
+        "ledger_capacity": protocol["ledger_summary"](records),
         "clock_synchronized": True,
         "migration_authorized": False,
     }

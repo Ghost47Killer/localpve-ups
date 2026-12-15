@@ -82,5 +82,42 @@ class ProtocolTests(unittest.TestCase):
                          runner=self.run_command,owner=os.getuid()),"PVEUPS_V2_UNCERTAIN")
         self.run_command.assert_not_called()
 
+    def test_full_ledger_never_evicts_and_duplicate_still_acknowledged(self):
+        from unittest.mock import patch
+        with patch.object(r, "MAX_RECORDS", 2):
+            self.assertEqual(self.execute(), "PVEUPS_V2_ACCEPTED")
+            second = r.encode_request("guest-stop", "b"*32, 100)
+            self.assertEqual(self.execute(second), "PVEUPS_V2_ACCEPTED")
+            path = self.root / "requests.json"
+            original = path.read_bytes()
+            self.assertTrue(r.ledger_summary(r.read_ledger(path, os.getuid()))["full"])
+            self.assertEqual(self.execute(), "PVEUPS_V2_ACCEPTED")
+            self.now = 10000
+            with self.assertRaises(r.Refused):
+                self.execute(r.encode_request("poweroff", "c"*32, self.now))
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(self.run_command.call_count, 2)
+
+    def test_capacity_warning_and_unresolved_count(self):
+        from unittest.mock import patch
+        with patch.object(r, "MAX_RECORDS", 5):
+            records = {str(i): {"state": state} for i, state in enumerate(
+                ("accepted", "accepted", "intent", "uncertain"))}
+            result = r.ledger_summary(records)
+            self.assertEqual(result["remaining"], 1)
+            self.assertTrue(result["warning"])
+            self.assertFalse(result["full"])
+            self.assertEqual(result["unresolved"], 2)
+
+    def test_invalid_ledger_timestamp_refuses_without_reset(self):
+        path = self.root / "requests.json"
+        path.write_text(json.dumps({self.ident: dict(verb="poweroff", issued=-30, expires=0, state="accepted")}))
+        path.chmod(0o600)
+        original = path.read_bytes()
+        with self.assertRaises(r.Refused):
+            self.execute()
+        self.assertEqual(path.read_bytes(), original)
+        self.run_command.assert_not_called()
+
 if __name__=="__main__":
     unittest.main(verbosity=2)

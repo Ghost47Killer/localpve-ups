@@ -151,6 +151,20 @@ class FixtureHostFiles:
         if identity != self.identity or self.guard_callback(identity) is not True:
             raise FileMigrationRefused("Maintenance guard refused.")
 
+    def verify_untouched_v1(self, identity):
+        """No journal recovery: prove the original state, never repair it."""
+        self.guard(identity)
+        for name, data in self.old.items():
+            if self._get(name) != data:
+                raise FileMigrationRefused("Original enrollment changed; manual review required.")
+        if self._get("helper", missing=True) is not None or os.path.lexists(self.ledger):
+            raise FileMigrationRefused("Unexpected v2 artifacts; manual review required.")
+        backup = self._read(self.snapshot, 0o600, missing=True)
+        if backup is not None and backup != self.backup_bytes:
+            raise FileMigrationRefused("Unexpected orphaned backup; manual review required.")
+        if self.verify_callback(1) is not True or self.drain_callback() is not True:
+            raise FileMigrationRefused("Original policy or receiver drain not verified.")
+
     def backup(self, identity):
         self.guard(identity)
         for name, data in self.old.items():

@@ -147,5 +147,54 @@ class Tests(unittest.TestCase):
         self.assertTrue(self.fenced())
 
 
+    def interrupt_before_journal(self, backup):
+        def stop(journal, adapter, identity):
+            if backup:
+                adapter.backup(identity)
+            raise RuntimeError("Interrupted before host journal")
+        self.a.migration["migrate"] = stop
+        with self.assertRaises(RuntimeError):
+            self.a.migrate()
+        self.assertTrue(self.fenced())
+        self.assertIsNone(self.a.journal.read())
+
+    def test_abort_before_host_journal(self):
+        self.interrupt_before_journal(False)
+        recovered = self.reopen()
+        recovered.abort_unstarted()
+        self.assertFalse(self.fenced())
+        self.assertEqual(recovered.read_config()["nodes"][0]["receiver_protocol"], 1)
+        self.assertNotEqual(recovered.read_config()["revision"], REV)
+
+    def test_abort_after_backup_retains_original_bytes(self):
+        self.interrupt_before_journal(True)
+        backup = self.a.adapter.snapshot.read_bytes()
+        self.reopen().abort_unstarted()
+        self.assertEqual(self.a.adapter.snapshot.read_bytes(), backup)
+        self.assertFalse(self.fenced())
+
+    def test_abort_refuses_unknown_artifact(self):
+        self.interrupt_before_journal(False)
+        path = self.a.adapter._path("helper")
+        path.write_bytes(b"unexpected")
+        path.chmod(0o755)
+        with self.assertRaises(ValueError):
+            self.reopen().abort_unstarted()
+        self.assertTrue(self.fenced())
+
+    def test_abort_refuses_failed_remote_check(self):
+        self.interrupt_before_journal(True)
+        self.remote_ok = False
+        with self.assertRaises(r["RehearsalRefused"]):
+            self.reopen().abort_unstarted()
+        self.assertTrue(self.fenced())
+
+    def test_abort_refuses_existing_journal(self):
+        self.a.migrate()
+        with self.assertRaises(r["RehearsalRefused"]):
+            self.reopen().abort_unstarted()
+        self.assertTrue(self.fenced())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

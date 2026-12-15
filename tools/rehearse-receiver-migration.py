@@ -154,7 +154,35 @@ class MigrationRehearsal:
                 raise RehearsalRefused("Matching maintenance fence required.")
             self.migration["rollback"](self.journal, self.adapter, self.identity)
 
+    def abort_unstarted(self):
+        """Explicitly cancel only a fence whose host has not begun migration.
+
+        Hold both controller locks and host journal lock until the original
+        state, the original protocol and independent receiver checks agree.
+        Retain any orphaned backup; never remove a journal or retry a write.
+        """
+        with self.lease.exclusive(), self.journal.locked():
+            if not self.guard(self.identity) or self.journal.read() is not None:
+                raise RehearsalRefused("Not an unstarted matching migration.")
+            if self.read_config() not in (self.original, self.selected_config(1)):
+                raise RehearsalRefused("Unexpected controller protocol or configuration.")
+            self.adapter.verify_untouched_v1(self.identity)
+            if self.remote_check(1, self.adapter) is not True:
+                raise RehearsalRefused("Original receiver not independently verified.")
+            updated = self.selected_config(1)
+            if self.read_config() != updated:
+                self.atomic(self.path, updated)
+            def verify_release(_):
+                if not self.guard(self.identity) or self.read_config() != updated or self.journal.read() is not None:
+                    return False
+                self.adapter.verify_untouched_v1(self.identity)
+                return self.remote_check(1, self.adapter) is True
+            self.lease.release(self.revision, self.enrollment, self.identity, verify_release)
+            return updated["revision"]
+
     def finish(self, protocol):
+        if type(protocol) is not int or protocol not in (1, 2):
+            raise RehearsalRefused("Unknown receiver protocol.")
         # Explicit completion, separate from host transaction. If interrupted
         # after publishing config, repeat only this verification/finalization;
         # neither migration nor power commands are replayed.
