@@ -388,19 +388,78 @@ def browser_upgrade(core):
     print("Recovery-aware bootstrap verified. Existing channel, sequence and public trust anchor preserved.")
 
 
-def manual_worker_install(core):
-    current_config()
-    path=LIB/"pveups-web.py"
-    if read_regular(path,root=True)!=read_regular(ROOT/"src/pveups-web.py"):
+def worker_review():
+    config = current_config()
+    if config.get("protection") is not False or config.get("manual_override"):
+        raise RuntimeError("Disarm protection and clear readiness override before worker maintenance.")
+    path = LIB / "pveups-web.py"
+    if read_regular(path, root=True) != read_regular(ROOT / "src/pveups-web.py"):
         raise RuntimeError("Reviewed checkout must match installed web runtime.")
-    web=load(path,"installed_web")
-    unit=UNITS/web.MANUAL_WORKER_SERVICE
-    checked_target(unit)
-    if unit.exists() and read_regular(unit,root=True)!=web.MANUAL_WORKER_UNIT.encode():
-        raise RuntimeError("Existing manual worker unit differs.")
-    core.put(unit,web.MANUAL_WORKER_UNIT)
-    run("systemctl","daemon-reload")
+    web = load(path, "installed_web")
+    job = web.read_manual_job()
+    # Even an apparently expired queued job needs explicit reconciliation.
+    # Never discard or revive pending/uncertain power authorization.
+    if job and job.get("state") not in ("completed", "expired"):
+        raise RuntimeError("Unresolved manual job; inspect evidence before maintenance.")
+    unit = UNITS / web.MANUAL_WORKER_SERVICE
+    if os.path.lexists(unit):
+        exact_provision_file(unit, web.MANUAL_WORKER_UNIT.encode(), 0o644)
+    return web, unit
+
+
+def worker_unit_state(web, unit):
+    """Require an idle, unmodified unit or a positively identified absent unit."""
+    names = ("LoadState", "ActiveState", "SubState", "Job", "FragmentPath",
+             "DropInPaths", "NeedDaemonReload")
+    reply = run("systemctl", "show", *("--property=" + name for name in names),
+                web.MANUAL_WORKER_SERVICE, check=False)
+    fields = {}
+    for line in reply.stdout.splitlines():
+        key, sep, value = line.partition("=")
+        if not sep or key not in names or key in fields:
+            raise RuntimeError("Unexpected worker unit inspection result.")
+        fields[key] = value
+    if set(fields) != set(names) or fields["ActiveState"] != "inactive" or fields["SubState"] != "dead" or fields["Job"] not in ("", "0") or fields["DropInPaths"]:
+        raise RuntimeError("Manual worker active, queued or overridden; refuse maintenance.")
+    if fields["LoadState"] == "not-found" and not fields["FragmentPath"]:
+        return "absent"
+    if reply.returncode == 0 and fields["LoadState"] == "loaded" and fields["FragmentPath"] == str(unit):
+        return "stale" if fields["NeedDaemonReload"] != "no" else "loaded"
+    raise RuntimeError("Unexpected effective manual worker unit.")
+
+
+def manual_worker_install(core):
+    web, unit = worker_review()
+    state = worker_unit_state(web, unit)
+    if state != "absent" and not os.path.lexists(unit):
+        raise RuntimeError("Stale removed unit; finish removal before provisioning.")
+    if not os.path.lexists(unit):
+        core.put(unit, web.MANUAL_WORKER_UNIT)
+    run("systemctl", "daemon-reload")
+    exact_provision_file(unit, web.MANUAL_WORKER_UNIT.encode(), 0o644)
+    if worker_unit_state(web, unit) != "loaded":
+        raise RuntimeError("Manual worker effective unit verification failed.")
     print("Manual shutdown worker provisioned; no shutdown queued.")
+
+
+def manual_worker_remove(core):
+    web, unit = worker_review()
+    # The caller holds the same broker locks used for queueing and consumption.
+    # Do not stop a running worker, cancel a job, or remove any delivery record.
+    worker_unit_state(web, unit)
+    if os.path.lexists(unit):
+        exact_provision_file(unit, web.MANUAL_WORKER_UNIT.encode(), 0o644)
+        unit.unlink()
+        fd = os.open(UNITS, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    # Repeating the command after an interrupted reload is safe.
+    run("systemctl", "daemon-reload")
+    if worker_unit_state(web, unit) != "absent":
+        raise RuntimeError("Manual worker remains loaded; inspect trusted console.")
+    print("Optional manual worker removed. Existing manual evidence retained; synchronous confirmation flow remains available.")
 
 
 def main():
@@ -410,6 +469,7 @@ def main():
     notify.add_argument("config", type=Path)
     actions.add_parser("disable-notifications")
     actions.add_parser("manual-worker")
+    actions.add_parser("remove-manual-worker")
     upgrade = actions.add_parser("upgrade-browser-bootstrap")
     upgrade.add_argument("--confirm-reviewed-bootstrap",action="store_true",required=True)
     browser = actions.add_parser("browser-update")
@@ -434,6 +494,8 @@ def main():
                 notification_disable(core)
             elif args.action == "manual-worker":
                 manual_worker_install(core)
+            elif args.action == "remove-manual-worker":
+                manual_worker_remove(core)
             else:
                 browser_install(core, args.public_key, args.channel, args.sequence, resume=args.resume)
     except Exception:

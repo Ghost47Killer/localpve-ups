@@ -93,6 +93,53 @@ class ProvisionTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     p.resume_browser_provision(core,baseline,files,resume=True)
 
+    def test_manual_worker_remove_preserves_evidence_and_resumes_reload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            unit = root / "pveups-manual-worker.service"
+            unit.write_text("reviewed unit")
+            web = Mock(MANUAL_WORKER_SERVICE=unit.name, MANUAL_WORKER_UNIT="reviewed unit")
+            evidence = root / "job.json"
+            evidence.write_text("retained")
+            with patch.multiple(p, UNITS=root), \
+                 patch.object(p, "worker_review", return_value=(web, unit)), \
+                 patch.object(p, "exact_provision_file"), \
+                 patch.object(p, "worker_unit_state", return_value="loaded"), \
+                 patch.object(p, "run", side_effect=RuntimeError("reload interrupted")):
+                with self.assertRaises(RuntimeError):
+                    p.manual_worker_remove(Mock())
+            self.assertFalse(unit.exists())
+            self.assertEqual(evidence.read_text(), "retained")
+            with patch.multiple(p, UNITS=root), \
+                 patch.object(p, "worker_review", return_value=(web, unit)), \
+                 patch.object(p, "worker_unit_state", side_effect=["stale","absent"]), \
+                 patch.object(p, "run"):
+                p.manual_worker_remove(Mock())
+            self.assertEqual(evidence.read_text(), "retained")
+
+    def test_worker_unit_state_refuses_busy_and_overridden(self):
+        unit = Path("/etc/systemd/system/pveups-manual-worker.service")
+        web = Mock(MANUAL_WORKER_SERVICE=unit.name)
+        fields = dict(LoadState="loaded", ActiveState="inactive", SubState="dead",
+                      Job="", FragmentPath=str(unit), DropInPaths="", NeedDaemonReload="no")
+        def result(values):
+            return Mock(returncode=0, stdout="\n".join(k+"="+v for k,v in values.items()))
+        with patch.object(p, "run", return_value=result(fields)):
+            self.assertEqual(p.worker_unit_state(web, unit), "loaded")
+        for change in (dict(Job="42"), dict(ActiveState="activating"), dict(DropInPaths="/bad"),
+                       dict(FragmentPath="/other"), dict(SubState="running")):
+            with patch.object(p, "run", return_value=result(dict(fields, **change))), self.assertRaises(RuntimeError):
+                p.worker_unit_state(web, unit)
+
+    def test_worker_review_refuses_pending_authorization(self):
+        for state in ("queued","running","uncertain"):
+            web=Mock()
+            web.read_manual_job.return_value={"state":state}
+            with patch.object(p,"current_config",return_value={"protection":False}), \
+                 patch.object(p,"read_regular",return_value=b"matching"), \
+                 patch.object(p,"load",return_value=web), self.assertRaises(RuntimeError):
+                p.worker_review()
+
     def test_source_symlink_and_oversize_rejected(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
