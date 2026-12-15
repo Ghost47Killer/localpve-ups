@@ -405,6 +405,14 @@ class Release(unittest.TestCase):
         self.assertIn("NOT SENT",str(c.coordinated_dispatch(self.d,"lab",self.d["nodes"])))
         self.assertEqual(c.live_dispatch.call_count,1)
 
+    def test_guest_deadline_reserves_poweroff_window_and_never_extends(self):
+        self.assertEqual(c.guest_deadline(100, 180, 80, 70), 114)
+        self.assertEqual(c.guest_deadline(100, 180, None), 280)
+        self.assertEqual(c.tighten_guest_deadline(114, 105, 40), 109)
+        self.assertEqual(c.tighten_guest_deadline(114, 105, 300), 114)
+        self.assertTrue(c.time_for_request(114, 106))
+        self.assertFalse(c.time_for_request(114, 107))
+
     def test_coordinated_deadline_hold_and_fallback(self):
         self.d.update(clusters={"lab": dict(mode="coordinated", deadline=30, reserve=60, fallback="hold", outside=True)})
         self.stub(c, "cluster_preflight", return_value=True)
@@ -716,7 +724,7 @@ class Release(unittest.TestCase):
         self.assertEqual(builder["bundled"](source), source)
         web_source = Path("src/pveups-web.py").read_text()
         self.assertEqual(builder["bundled"](web_source, builder["WEB_NAMES"]), web_source)
-        for name in ("configuration", "decision", "delivery", "health", "state", "cluster", "topology", "operations", "stages"):
+        for name in ("configuration", "decision", "delivery", "health", "state", "cluster", "topology", "operations", "stages", "deadlines"):
             module("src/pveups_modules/" + name)
 
     def test_configurable_stages_keep_cluster_together_and_controller_last(self):
