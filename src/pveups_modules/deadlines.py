@@ -22,3 +22,16 @@ def tighten_guest_deadline(end, now, current_budget):
 
 def time_for_request(end, now, window=SSH_WINDOW):
     return now + window <= end
+
+
+def final_dispatch_deadline(start, guest_end, now, emergency=False):
+    """Final readiness and power request share one bounded window.
+
+    Explicit native fallback retains one immediate emergency window if the
+    estimated battery budget has already been exhausted. This is not a
+    guarantee that physical power will remain available.
+    """
+    end = min(guest_end + POWEROFF_WINDOW, now + POWEROFF_WINDOW)
+    if emergency and guest_end <= start:
+        end = min(start + POWEROFF_WINDOW, now + POWEROFF_WINDOW)
+    return end

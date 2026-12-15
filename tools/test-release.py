@@ -453,6 +453,30 @@ class Release(unittest.TestCase):
                          (0, "PVEUPS_GUEST_STOP_ACCEPTED_V1"))
         c.ssh.assert_called_once_with(target, "guest-stop-v1")
 
+    def test_final_poweroff_window_is_bounded_and_expired_is_not_retryable(self):
+        self.assertEqual(c.final_dispatch_deadline(100,130,120),156)
+        self.assertEqual(c.final_dispatch_deadline(100,130,140),166)
+        self.assertEqual(c.final_dispatch_deadline(100,80,105,emergency=True),136)
+        self.assertEqual(c.final_dispatch_deadline(100,80,140,emergency=True),136)
+        self.assertEqual(c.delivery_status("NOT SENT — shutdown request deadline expired"),"expired")
+        self.stub(c,"receiver_ready",return_value=True)
+        self.stub(c,"guarded_power",return_value=(0,"PVEUPS_ACCEPTED_V1"))
+        self.assertIn("deadline expired",c.deliver(node,deadline=c.time.monotonic()-1))
+        c.receiver_ready.assert_not_called()
+        c.guarded_power.assert_not_called()
+        deadline=c.time.monotonic()+36
+        self.assertIn("SENT — ACCEPTED",c.deliver(node,deadline=deadline))
+        c.receiver_ready.assert_called_once_with(node,deadline=deadline)
+        c.guarded_power.assert_called_once_with(node,None,deadline=deadline)
+
+    def test_deadline_checked_before_each_readiness_attempt(self):
+        allow=Mock(side_effect=[True,True,False])
+        transport=Mock(return_value=(255,""))
+        pause=Mock()
+        self.assertFalse(c.check_receiver(node,transport,c.CAPABILITY,pause,can_probe=allow))
+        transport.assert_called_once_with(node,"capabilities-v1")
+        pause.assert_called_once_with(2)
+
     def test_guest_deadline_reserves_poweroff_window_and_never_extends(self):
         self.assertEqual(c.guest_deadline(100, 180, 80, 70), 114)
         self.assertEqual(c.guest_deadline(100, 180, None), 280)

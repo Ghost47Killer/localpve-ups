@@ -1,14 +1,18 @@
-def check_receiver(n, ssh, capability, sleep, attempts=3):
+def check_receiver(n, ssh, capability, sleep, attempts=3, can_probe=None):
     """Read-only capability retries. Never send a power-changing request."""
     if n.get("receiver") != "live" or not n.get("hostkey"):
         return False
     for attempt in range(attempts):
+        if can_probe is not None and not can_probe():
+            return False
         try:
             if ssh(n, "capabilities-v1") == (0, capability):
                 return True
         except Exception:
             pass
         if attempt + 1 < attempts:
+            if can_probe is not None and not can_probe():
+                return False
             sleep(2)
     return False
 
@@ -26,6 +30,8 @@ def deliver_once(n, authorization, ready, power, progress=None):
         result = power(n, authorization)
         if result is None:
             return "NOT SENT — inventory changed"
+        if result == "deadline":
+            return "NOT SENT — shutdown request deadline expired"
         if accepted_power(n, result):
             return "SENT — ACCEPTED — physical poweroff unverified"
     except Exception:
@@ -45,6 +51,8 @@ def delivery_status(message):
         return "readiness_failed"
     if message.startswith("NOT SENT — inventory changed"):
         return "not_sent"
+    if message.startswith("NOT SENT — shutdown request deadline expired"):
+        return "expired"
     if message.startswith("NOT SENT — coordinated preflight failed") or message.startswith("NOT SENT — cluster receiver preflight failed"):
         return "preflight_failed"
     if message.startswith("HOST POWEROFF NOT SENT"):

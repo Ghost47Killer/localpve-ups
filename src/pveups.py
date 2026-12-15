@@ -1179,22 +1179,33 @@ def guarded_request(n, authorization, command, *, deadline=None):
         return ssh(n, wire)
 
 
-def guarded_power(n, authorization):
-    return guarded_request(n, authorization, POWER)
+def guarded_power(n, authorization, *, deadline=None):
+    if deadline is None:
+        return guarded_request(n, authorization, POWER)
+    if not time_for_request(deadline, time.monotonic()):
+        return "deadline"
+    result = guarded_request(n, authorization, POWER, deadline=deadline)
+    if result is None and not time_for_request(deadline, time.monotonic()):
+        return "deadline"
+    return result
 
 
 # BEGIN MODULE delivery.py
-def check_receiver(n, ssh, capability, sleep, attempts=3):
+def check_receiver(n, ssh, capability, sleep, attempts=3, can_probe=None):
     """Read-only capability retries. Never send a power-changing request."""
     if n.get("receiver") != "live" or not n.get("hostkey"):
         return False
     for attempt in range(attempts):
+        if can_probe is not None and not can_probe():
+            return False
         try:
             if ssh(n, "capabilities-v1") == (0, capability):
                 return True
         except Exception:
             pass
         if attempt + 1 < attempts:
+            if can_probe is not None and not can_probe():
+                return False
             sleep(2)
     return False
 
@@ -1212,6 +1223,8 @@ def deliver_once(n, authorization, ready, power, progress=None):
         result = power(n, authorization)
         if result is None:
             return "NOT SENT — inventory changed"
+        if result == "deadline":
+            return "NOT SENT — shutdown request deadline expired"
         if accepted_power(n, result):
             return "SENT — ACCEPTED — physical poweroff unverified"
     except Exception:
@@ -1231,6 +1244,8 @@ def delivery_status(message):
         return "readiness_failed"
     if message.startswith("NOT SENT — inventory changed"):
         return "not_sent"
+    if message.startswith("NOT SENT — shutdown request deadline expired"):
+        return "expired"
     if message.startswith("NOT SENT — coordinated preflight failed") or message.startswith("NOT SENT — cluster receiver preflight failed"):
         return "preflight_failed"
     if message.startswith("HOST POWEROFF NOT SENT"):
@@ -1268,29 +1283,52 @@ def retryable_readiness(record, node, clock, boot_id):
 # END MODULE delivery.py
 
 
-def receiver_ready(n, attempts=3):
+def receiver_ready(n, attempts=3, *, deadline=None):
+    def can_probe():
+        # Preserve room for the final bounded power request, not merely the probe.
+        return deadline is None or time_for_request(deadline, time.monotonic(), 2 * SSH_WINDOW)
     if receiver_protocol(n) == 2:
         if n.get("receiver") != "live" or not n.get("hostkey"):
             return False
         for attempt in range(attempts):
+            if not can_probe():
+                return False
             if v2_capability(n, ssh):
                 return True
             if attempt + 1 < attempts:
+                if not can_probe():
+                    return False
                 time.sleep(2)
         return False
-    return check_receiver(n, ssh, CAPABILITY, time.sleep, attempts)
+    return check_receiver(n, ssh, CAPABILITY, time.sleep, attempts, can_probe=can_probe)
 
 
-def deliver(n, authorization=None):
-    return deliver_once(n, authorization, receiver_ready, guarded_power)
+def deliver(n, authorization=None, *, deadline=None):
+    if deadline is None:
+        return deliver_once(n, authorization, receiver_ready, guarded_power)
+    if not time_for_request(deadline, time.monotonic(), 2 * SSH_WINDOW):
+        return "NOT SENT — shutdown request deadline expired"
+    result = deliver_once(n, authorization, lambda node: receiver_ready(node, deadline=deadline),
+                          lambda node, auth: guarded_power(node, auth, deadline=deadline))
+    if result.startswith("NOT SENT — capability") and not time_for_request(deadline, time.monotonic(), 2 * SSH_WINDOW):
+        return "NOT SENT — shutdown request deadline expired"
+    return result
 
 
-def journal_delivery(n, authorization, journal, override=False):
+def journal_delivery(n, authorization, journal, override=False, *, deadline=None):
     if override and (not n.get("hostkey") or n.get("receiver") != "live" or receiver_protocol(n) == 2):
         result = "NOT SENT — inventory changed"
+    elif deadline is not None and not time_for_request(deadline, time.monotonic(), 2 * SSH_WINDOW):
+        result = "NOT SENT — shutdown request deadline expired"
     else:
         ready = (lambda node: True) if override else receiver_ready
-        result = deliver_once(n, authorization, ready, guarded_power, journal.update)
+        power = guarded_power
+        if deadline is not None:
+            ready = lambda node: receiver_ready(node, deadline=deadline)
+            power = lambda node, auth: guarded_power(node, auth, deadline=deadline)
+        result = deliver_once(n, authorization, ready, power, journal.update)
+        if deadline is not None and result.startswith("NOT SENT — capability") and not time_for_request(deadline, time.monotonic(), 2 * SSH_WINDOW):
+            result = "NOT SENT — shutdown request deadline expired"
     journal.update(n["ip"], delivery_status(result), result)
     return result
 
@@ -1298,7 +1336,13 @@ def journal_delivery(n, authorization, journal, override=False):
 def live_dispatch(c, deliver_one=deliver):
     def target(n):
         journal = c.get("_journal")
-        outcome = (journal_delivery(n, c.get("authorization"), journal) if journal else deliver(n, c.get("authorization"))) if deliver_one is deliver else deliver_one(n)
+        deadline = c.get("_poweroff_deadline")
+        if deliver_one is not deliver:
+            outcome = deliver_one(n)
+        elif deadline is None:
+            outcome = journal_delivery(n, c.get("authorization"), journal) if journal else deliver(n, c.get("authorization"))
+        else:
+            outcome = journal_delivery(n, c.get("authorization"), journal, deadline=deadline) if journal else deliver(n, c.get("authorization"), deadline=deadline)
         if deliver_one is deliver:
             LOG.warning("Shutdown %s %s", n["ip"], outcome)
         return n["ip"], outcome
@@ -1417,6 +1461,19 @@ def tighten_guest_deadline(end, now, current_budget):
 
 def time_for_request(end, now, window=SSH_WINDOW):
     return now + window <= end
+
+
+def final_dispatch_deadline(start, guest_end, now, emergency=False):
+    """Final readiness and power request share one bounded window.
+
+    Explicit native fallback retains one immediate emergency window if the
+    estimated battery budget has already been exhausted. This is not a
+    guarantee that physical power will remain available.
+    """
+    end = min(guest_end + POWEROFF_WINDOW, now + POWEROFF_WINDOW)
+    if emergency and guest_end <= start:
+        end = min(start + POWEROFF_WINDOW, now + POWEROFF_WINDOW)
+    return end
 # END MODULE deadlines.py
 
 
@@ -1492,7 +1549,8 @@ def coordinated_dispatch(c, name, nodes, readings=()):
         LOG.warning("Cluster %s deadline reached — explicitly authorized native fallback; guests may be forced by Proxmox", name)
     else:
         LOG.warning("Cluster %s all guests verified stopped; requesting parallel physical poweroff", name)
-    results = live_dispatch(dict(c, nodes=nodes))
+    power_end = final_dispatch_deadline(start, end, time.monotonic(), emergency=not complete)
+    results = live_dispatch(dict(c, nodes=nodes, _poweroff_deadline=power_end))
     if not complete:
         results = [(a, "NATIVE DEADLINE FALLBACK — " + result) for a, result in results]
     return results
