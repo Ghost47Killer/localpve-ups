@@ -11,7 +11,7 @@ All findings are open until their remediation and independent reproduction are v
 
 | ID | Severity | Current disposition | Required result | Resolution commit / independent evidence |
 | --- | --- | --- | --- | --- |
-| H-03 | High | OPEN — first implementation | Shared durable per-enrollment manual/automatic delivery and outage reconciliation; accepted/ambiguous sends cannot be scheduled again in the same outage | Pending |
+| H-03 | High | IN PROGRESS — shared runtime gate integrated; legacy/recovery reconciliation pending | Shared durable per-enrollment manual/automatic delivery and outage reconciliation; accepted/ambiguous sends cannot be scheduled again in the same outage | Pending |
 | H-02 | High | OPEN | Recovery blocked only by the affected target/cluster/dependency; independent second outage triggers | Pending |
 | H-01 | High | OPEN | Busy A cannot prevent independently eligible B from dispatching in the same poll; coordinated groups remain atomic and local host last | Pending |
 | H-04 | High | OPEN | Bounded display history never destroys running, interrupted, uncertain, latched or unresolved evidence; no silent capacity eviction | Pending |
@@ -29,6 +29,10 @@ Commits #44–#46 are outside the audit:
 - #46 [68691aae](https://github.com/Ghost47Killer/localpve-ups/commit/68691aaeb366534c577cdd2b60bfbbe620529b89) allows the standard Debian sticky lock directory while checking lock inode ownership.
 
 Current-source cross-check: launch_automatic still leases the whole target batch and keeps only 20 incident records; scoped_automatic_step still uses global worker.pending; run_manual_operation still creates a separate fixed manual journal; prune_automatic_journals still deletes records not in recent history/pending workers; local_telemetry still uses monitor.lock for automatic activity; history_read still uses the aggregation join. These confirm the affected architecture remains, not a fresh reproduction of Codex's experiments. No finding is closed by #44–#46. M-03 remains a coverage issue, not proof the current barrier is broken.
+
+## Latest implementation
+
+H-03/L-01 production-intended shared incident coordinator first tranche: per-target durable reservation before manual or automatic power/guest dispatch, checked under existing target leases; atomic outcome while lease held; both entry paths hold accepted/ambiguous same-outage evidence, definite non-send remains subject to prior readiness/authorization rules. Automatic selection omits held targets and whole affected coordinated groups, with a second check after acquiring locks. Fresh utility recovery uses union of recorded and current dependencies, post-operation samples, monitor epoch/boot/revision, and existing recovery duration, even while monitoring is disarmed. Recovery is a new-outage boundary, not proof of physical shutdown or operator resolution. Unique manual journals retained alongside latest view; maintenance reads archived manual journals and current shared evidence. Current limitations: older pre-coordinator manual journals need migration/reconciliation; pending/ambiguous history can still be lost when current record is replaced, automatic pruning H-04 and capacity/reconciliation pending; global worker recovery H-02 and batch contention H-01 pending; no-UPS or enrollment-mismatch latches require reviewed recovery path not yet implemented. H-03 IN PROGRESS, not independently verified. No new fixture-only work. Existing regression retained. #46 push browser assertion at tools/test-telemetry-browser.py:290 observed two manual_shutdown RPC calls (PR passed); browser cause not yet resolved. No physical acceptance, live actions or production promotion.
 
 ## Active milestone: incident coordination (P0, supersedes earlier migration-first sequence)
 
