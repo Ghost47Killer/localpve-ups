@@ -32,6 +32,11 @@ class AgentTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             a.validate_destinations([dict(self.dest, url="https://evil.test")])
 
+    def test_invalid_transport_config_rejected_before_egress(self):
+        for changes in (dict(port=22), dict(path="//other"), dict(token="bad\nvalue")):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                a.validate_destinations([dict(self.dest, **changes)])
+
     def test_kernel_peer_credentials_required(self):
         sock = Mock()
         raw = json.dumps(self.event).encode()

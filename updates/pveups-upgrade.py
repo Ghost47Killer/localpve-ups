@@ -169,7 +169,7 @@ def upgrade(previous, target, *, signed_release=None):
             pins += n["ip"] + " " + c.keyline(n["hostkey"]) + "\n"
     if set(pins.splitlines()) != set(known.read_text().splitlines()):
         raise RuntimeError("Check configured SSH pins.")
-    rules = "delete table inet pveups_guard\n" + c.firewall_text(d, settings)
+    rules = "delete table inet pveups_guard\n" + c.firewall_text(d, settings, c.read_notification_policy())
     prior = c.capture(["nft", "list", "table", "inet", "pveups_guard"])
     restore = "delete table inet pveups_guard\n" + prior + "\n"
     for batch in (rules, restore):

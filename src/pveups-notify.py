@@ -60,7 +60,7 @@ def validate_destinations(data):
             raise ValueError("Unsupported notification transport.")
         if not required <= set(dest) <= allowed:
             raise ValueError("Invalid notification fields.")
-        transport.endpoint(dest)
+        (transport.webhook_config if kind == "webhook" else transport.email_config)(dest)
         # Destination changes cannot redirect old queued messages.
         public = {k: v for k, v in dest.items() if k not in ("token", "username", "password", "enabled", "minimum")}
         generation = hashlib.sha256(json.dumps(public, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]

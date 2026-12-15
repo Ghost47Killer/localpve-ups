@@ -64,13 +64,21 @@ class PinnedHTTPS(http.client.HTTPSConnection):
             raise
 
 
-def webhook(config, event, connection=PinnedHTTPS):
+def webhook_config(config):
     address, hostname, port = endpoint(config)
+    if port != 443:
+        raise ValueError("HTTPS webhooks must use port 443.")
     path = config["path"]
     if (not isinstance(path, str) or not 1 <= len(path) <= 1024 or not path.startswith("/")
             or path.startswith("//") or "\\" in path or "#" in path
             or any(ord(c) < 33 or ord(c) > 126 for c in path)):
         raise ValueError("Invalid webhook path.")
+    secret(config.get("token", ""))
+    return address, hostname, port, path
+
+
+def webhook(config, event, connection=PinnedHTTPS):
+    address, hostname, port, path = webhook_config(config)
     body = message_bytes(event)
     headers = {"Content-Type": "application/json", "Idempotency-Key": event["id"]}
     if config.get("token"):
@@ -127,7 +135,7 @@ def mailbox(value):
     return value
 
 
-def email(config, event, smtp=PinnedSMTP, smtps=PinnedSMTPS):
+def email_config(config):
     address, hostname, port = endpoint(config)
     mode = config["mode"]
     if (mode, port) not in (("tls", 465), ("starttls", 587)):
@@ -140,6 +148,11 @@ def email(config, event, smtp=PinnedSMTP, smtps=PinnedSMTPS):
     username, password = secret(config.get("username", "")), secret(config.get("password", ""))
     if bool(username) != bool(password):
         raise ValueError("Incomplete SMTP credentials.")
+    return address, hostname, port, mode, sender, recipients, username, password
+
+
+def email(config, event, smtp=PinnedSMTP, smtps=PinnedSMTPS):
+    address, hostname, port, mode, sender, recipients, username, password = email_config(config)
     body = message_bytes(event)
     msg = EmailMessage()
     msg["From"], msg["To"] = sender, ", ".join(recipients)

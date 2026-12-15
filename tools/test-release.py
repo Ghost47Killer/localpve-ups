@@ -746,6 +746,27 @@ class Release(unittest.TestCase):
         c.live_dispatch.assert_called_once()
         self.assertIn("unconfirmed", c.read_state()["sent"]["results"])
 
+    def test_notification_egress_is_narrow_and_excludes_inventory(self):
+        entries = [dict(address="192.0.2.50", port=443),
+                   dict(address=node["ip"], port=443), dict(address=ups["ip"], port=587),
+                   dict(address=settings["bind"], port=465)]
+        rules = c.firewall_text(self.d, settings, entries)
+        self.assertIn('meta skuid "pveups-notify" ip daddr 192.0.2.50 tcp dport 443 accept', rules)
+        for address in (node["ip"], ups["ip"], settings["bind"]):
+            self.assertNotIn('meta skuid "pveups-notify" ip daddr ' + address, rules)
+        self.assertNotIn("pveups-notify", c.firewall_text(self.d, settings))
+        path = self.tmp / "egress.json"
+        path.write_text(json.dumps(entries))
+        path.chmod(0o600)
+        self.assertEqual(c.read_notification_policy(path, owner=os.getuid()), entries)
+        path.chmod(0o666)
+        self.assertEqual(c.read_notification_policy(path, owner=os.getuid()), [])
+        path.chmod(0o600)
+        path.write_text('[{"address":"192.0.2.50","port":22}]')
+        self.assertEqual(c.read_notification_policy(path, owner=os.getuid()), [])
+        path.unlink()
+        self.assertEqual(c.read_notification_policy(path, owner=os.getuid()), [])
+
     def test_notification_socket_is_nonblocking_and_optional(self):
         sock = Mock()
         context = Mock()
@@ -769,7 +790,7 @@ class Release(unittest.TestCase):
         self.assertEqual(builder["bundled"](source), source)
         web_source = Path("src/pveups-web.py").read_text()
         self.assertEqual(builder["bundled"](web_source, builder["WEB_NAMES"]), web_source)
-        for name in ("configuration", "decision", "delivery", "health", "state", "cluster", "topology", "operations", "stages", "deadlines", "notifications", "notification_events"):
+        for name in ("configuration", "decision", "delivery", "health", "state", "cluster", "topology", "operations", "stages", "deadlines", "notifications", "notification_events", "notification_policy"):
             module("src/pveups_modules/" + name)
 
     def test_configurable_stages_keep_cluster_together_and_controller_last(self):
