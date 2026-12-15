@@ -2224,6 +2224,22 @@ small,.small{font-size:11px}
 section.error{border-color:var(--danger)}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}
 .summary-grid{grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:10px}
+.dashboard-primary{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);gap:12px;align-items:start;margin-bottom:12px}
+.dashboard-primary>div{min-width:0}
+.dashboard-primary .ups-grid{grid-template-columns:repeat(auto-fit,minmax(min(270px,100%),1fr))}
+.dashboard-primary #dashboard-nodes{margin:0}
+.dashboard-primary .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+.dashboard-secondary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start}
+.dashboard-secondary>section{min-width:0}
+.dashboard-secondary #power-topology{grid-column:1/-1}
+.history-card-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(310px,100%),1fr));gap:12px}
+.history-ranges{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}
+.history-ranges a{display:inline-flex;align-items:center;padding:6px 10px;border:1px solid var(--line);border-radius:6px;background:var(--field);font-size:12px}
+.history-ranges a[aria-current=page]{color:var(--accent);border-color:var(--accent);background:var(--soft);font-weight:650}
+.history-chart-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.history-chart-grid section{min-width:0;margin:0}
+@media(max-width:1050px){.dashboard-primary{grid-template-columns:minmax(0,1fr)}.dashboard-primary .stats{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media(max-width:720px){.dashboard-secondary,.history-chart-grid{grid-template-columns:minmax(0,1fr)}.dashboard-primary .stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .tile{padding:10px 13px;background:var(--panel);border:1px solid var(--line);border-radius:7px;min-width:0}
 .metric{font-size:21px;font-weight:660;margin:3px 0}
 .row,.actions,.toolbar,.panelhead{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
@@ -3157,12 +3173,27 @@ def browser_update_panel(csrf, s):
     return out + '<p class="muted">Signed update not available. The trusted console must provision the maintenance service, owner public key and staged release.</p><button disabled type="button">Update UPS Control</button>'
 
 
+HISTORY_RANGE_OPTIONS = ((1,"1 hour"),(6,"6 hours"),(24,"24 hours"),(168,"7 days"),
+                         (336,"14 days"),(720,"30 days"),(2160,"90 days"))
+
+
+def history_range_links(address, selected=None, timeline=False):
+    route = "/pveups-history-events" if timeline else "/pveups-history-view"
+    out = '<div class="history-ranges" role="navigation" aria-label="History range">'
+    for hours, label in HISTORY_RANGE_OPTIONS:
+        query = urllib.parse.urlencode(dict(ip=address, hours=hours))
+        current = ' aria-current="page"' if hours == selected else ''
+        out += '<a href="' + route + '?' + esc(query) + '"' + current + '>' + label + '</a>'
+    return out + '</div>'
+
+
 def history_page(data, hours):
     import datetime
     def utc(at):
         return datetime.datetime.fromtimestamp(at, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     query = urllib.parse.urlencode(dict(ip=data["address"],hours=hours))
     out = '<div class="toolbar"><h1>UPS history · '+esc(data["address"])+'</h1><div class="actions"><a href="/#history">Back to history</a> <a href="/pveups-history?'+esc(query)+'">Export CSV</a> <a href="/pveups-history-events?'+esc(query)+'">Recorded timeline</a></div></div>'
+    out += history_range_links(data["address"], hours)
     out += '<section><p>'+esc(utc(data["start"]))+' — '+esc(utc(data["end"]))+'</p><p class="muted">Observed samples only. Amber markers = on battery; grey = unknown. Blank sections are missing data, not utility power. Longer windows are downsampled.</p>'
     diag=data.get("diagnostics")
     if diag:
@@ -3175,10 +3206,10 @@ def history_page(data, hours):
         out += '<p>Estimated retention at recent observed rate: '+esc(estimate)+' · Dropped samples (current monitor session): '+esc(dropped)+'</p>'
     if not data["rows"]:
         return wrap(out+'<p>No samples in this window.</p></section>',"UPS history")
-    out += '</section>'
+    out += '</section><div class="history-chart-grid">'
     for index,title,maximum in ((2,"Battery charge (%)",100),(3,"Runtime (minutes)",max(10,max((r[3] or 0 for r in data["rows"]),default=0))),(4,"Load (%)",max(100,max((r[4] or 0 for r in data["rows"]),default=0))),(5,"Input voltage (V)",max(250,max((r[5] or 0 for r in data["rows"]),default=0)))):
         out += '<section><h2>'+title+'</h2>'+history_svg(data,index,maximum,title)+'</section>'
-    return wrap(out,"UPS history")
+    return wrap(out+'</div>',"UPS history")
 
 
 def history_events_page(data,hours):
@@ -3187,6 +3218,7 @@ def history_events_page(data,hours):
         return datetime.datetime.fromtimestamp(at,datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     query=urllib.parse.urlencode(dict(ip=data["address"],hours=hours))
     out='<div class="toolbar"><h1>Recorded power timeline · '+esc(data["address"])+'</h1><a href="/pveups-history-view?'+esc(query)+'">Back to graphs</a></div><section>'
+    out+=history_range_links(data["address"],hours,timeline=True)
     out+='<p>'+esc(utc(data["start"]))+' — '+esc(utc(data["end"]))+'</p><p class="muted">Retained observations, not exact outage start/end times or a replay of shutdown decisions. Data gaps and unavailable readings do not prove recovery.</p>'
     if data["truncated"]:
         out+='<p class="warn">First 512 recorded changes shown. Use a shorter history range for more detail.</p>'
@@ -3227,13 +3259,17 @@ def history_panel(s):
     if not s.get("policy", {}).get("history_days"):
         return out + '<p>History recording is disabled. Enable retention in Settings → Monitoring preferences.</p></section></div>'
     out += '<p class="muted">Samples are collected once per minute and on power-source changes. Retention is capped at 6,000,000 samples across all UPS devices (14-day baseline for 20 UPS units). Exports contain bounded, downsampled readings, not interpolated data.</p>'
+    out += '<div class="history-card-grid">'
     for u in s.get("ups", []):
-        out += '<h3>' + esc(u["name"]) + '</h3><div class="actions">'
-        for hours,label in ((1,"1 hour"),(6,"6 hours"),(24,"24 hours"),(168,"7 days"),(336,"14 days"),(720,"30 days"),(2160,"90 days")):
-            query = urllib.parse.urlencode({"ip":u["ip"],"hours":hours})
-            out += '<a href="/pveups-history-view?' + esc(query) + '">' + label + ' graph</a> '
-        out += '</div>'
-    return out + "</section></div>"
+        out += '<article class="tile"><h3>' + esc(u["name"]) + '</h3><small>' + esc(u["ip"]) + '</small>'
+        out += history_range_links(u["ip"])
+        query = urllib.parse.urlencode(dict(ip=u["ip"],hours=336))
+        out += '<div class="actions"><a href="/pveups-history-events?' + esc(query) + '">14-day timeline</a>'
+        out += '<a href="/pveups-history?' + esc(query) + '">14-day CSV</a></div></article>'
+    if not s.get("ups"):
+        out += '<p class="muted">No UPS devices configured.</p>'
+    return out + "</div></section></div>"
+
 
 
 def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
@@ -3295,13 +3331,15 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + "</div></div></div>"
     )
     out += (
-        '<div class="grid ups-grid" id="local-live-telemetry" aria-live="polite"></div><p class="muted small" id="local-telemetry-note">Loading live readings…</p>'
+        '<div class="dashboard-primary"><div><div class="panelhead"><h2>UPS devices</h2><a href="#ups">Manage UPS</a></div>'
+        '<div class="grid ups-grid" id="local-live-telemetry" aria-live="polite"></div><p class="muted small" id="local-telemetry-note">Loading live readings…</p></div><div>'
     )
-    out += dashboard_nodes(s)
-    out += power_topology(s)
+    out += dashboard_nodes(s) + '</div></div>'
+    out += '<div class="dashboard-secondary">'
     out += '<section><h2>Shutdown operation status</h2><div id="operation-progress" aria-live="polite">No recent operation loaded.</div><small class="muted">Accepted is not proof of physical poweroff. A running record may survive interruption; check timestamps and host console.</small></section>'
     out += '<section><h2>Shutdown timing diagnostics</h2><div id="deadline-diagnostics" aria-live="polite">Waiting for retained timing evidence.</div><small class="muted">Estimates from the last valid decision, not authorization or guaranteed battery life. Readiness, cluster checks and new samples may shorten dispatch time.</small><p id="startup-reconciliation" class="muted small"></p></section>'
     out += '<section><h2>Operational health</h2><p id="receiver-health">Waiting for scheduled receiver checks.</p><p id="incident-storage-health" role="status">Checking incident storage capacity.</p><small class="muted">UPS data is checked continuously. Receiver checks are read-only and scheduled when utility is stable. Authorization alone does not prove readiness.</small></section>'
+    out += power_topology(s) + '</div>'
     out += (
         '<section><div class="panelhead"><h2>Shutdown protection</h2><span id="dashboard-protection" class="badge">'
         + ("Enabled" if enabled else "Off")

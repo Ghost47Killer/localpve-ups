@@ -1149,6 +1149,9 @@ class Release(unittest.TestCase):
         self.assertEqual(w.history_segments(data,2),[[(1,100),(60,80)],[(180,50)],[(500,100)]])
         self.assertEqual(w.history_svg(data,2,100,"Charge").count("<polyline"),1)
         self.assertIn("Export CSV",w.history_page(data,24))
+        self.assertIn('class="history-chart-grid"',w.history_page(data,24))
+        self.assertIn('aria-current="page">24 hours',w.history_range_links(ups["ip"],24))
+        self.assertIn("/pveups-history-events?",w.history_range_links(ups["ip"],336,timeline=True))
         self.assertIn("No samples",w.history_page(dict(data,rows=[]),24))
 
     def test_topology_simulator_respects_redundant_feeds_and_rearm(self):
