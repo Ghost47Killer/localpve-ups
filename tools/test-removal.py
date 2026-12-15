@@ -120,6 +120,22 @@ class Host(unittest.TestCase):
             self.assertEqual(self.calls,[])
             path.unlink()
 
+    def test_host_maintenance_lock_excludes_concurrent_console_actions(self):
+        import os
+        lock = runpy.run_path("tools/host-receiver-migration.py")["maintenance_lock"]
+        path = self.root / "maintenance.lock"
+        with lock(path, owner=os.geteuid()):
+            with self.assertRaises(BlockingIOError):
+                with lock(path, owner=os.geteuid()):
+                    self.fail("Concurrent maintenance admitted")
+        with lock(path, owner=os.geteuid()):
+            pass
+        path.unlink()
+        path.symlink_to(self.auth)
+        with self.assertRaises(OSError):
+            with lock(path, owner=os.geteuid()):
+                self.fail("Symlink lock admitted")
+
     def test_v2_retirement_resumes_without_reactivating_key(self):
         retire=runpy.run_path("tools/retire-receiver-v2.py")["retire"]
         ledger=self.root/"var/lib/pveups-host-v2"; ledger.mkdir()
@@ -140,7 +156,7 @@ class Host(unittest.TestCase):
         archive=dict(locked=lambda *args:nullcontext(),
                      private_bytes=lambda path,*args:path.read_bytes(),sync=Mock())
         drain=Mock(side_effect=RuntimeError("interrupted"))
-        migration=dict(drain=drain)
+        migration=dict(drain=drain,maintenance_lock=nullcontext)
         core=dict(AUTHKEY=self.auth,put=put)
         with patch.dict(retire.__globals__,STATE=ledger):
             with self.assertRaises(RuntimeError):
