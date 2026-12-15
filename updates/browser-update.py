@@ -1,0 +1,239 @@
+"""Trusted offline-staged browser maintenance bootstrap.
+
+This is a separately provisioned, root-owned component, not downloaded or
+executed by a browser. The root administrator stages a signed candidate
+using an independently obtained exact-main CI receipt. The browser can
+request only the fixed apply service; all metadata and bytes are rechecked.
+"""
+import argparse
+import contextlib
+import fcntl
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import tempfile
+import time
+
+CFG = Path("/etc/pveups")
+STATE = Path("/var/lib/pveups-maintenance")
+LIB = Path("/usr/local/libexec")
+KEY = CFG / "update-signing-public.pem"
+VERIFIER = LIB / "pveups-verify-release.py"
+SERVICE = "pveups-browser-update.service"
+MAX_JSON = 65536
+
+
+class Blocked(RuntimeError):
+    pass
+
+
+def checked_file(path, *, owner=0, limit=MAX_JSON):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        st = os.fstat(stream.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != owner or st.st_mode & 0o022 or st.st_nlink != 1:
+            raise Blocked("Unsafe maintenance file.")
+        data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise Blocked("Maintenance file exceeds size limit.")
+        return data
+
+
+def private_dir(path, owner=0):
+    st = path.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != owner or st.st_mode & 0o077:
+        raise Blocked("Maintenance staging directory is not private.")
+
+
+def load_module(path, name):
+    checked_file(path, limit=4 * 1024 * 1024)
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def read_json(path):
+    return json.loads(checked_file(path))
+
+
+def atomic_json(path, data):
+    fd, name = tempfile.mkstemp(prefix=".maintenance-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump(data, stream, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+        d = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(d)
+        finally:
+            os.close(d)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def installed():
+    version = checked_file(CFG / ".managed").decode().strip()
+    commit = checked_file(CFG / ".revision").decode().strip()
+    state = read_json(CFG / ".signed-release.json")
+    if (not isinstance(state, dict) or set(state) != {"schema", "channel", "version", "commit", "sequence"}
+            or type(state["schema"]) is not int or state["schema"] != 1
+            or state["channel"] not in ("development", "production")
+            or not isinstance(version, str) or not re.fullmatch(r"[1-9][0-9]{0,3}\.[0-9]{1,4}\.[0-9]{1,4}", version)
+            or not re.fullmatch(r"[0-9a-f]{40}", commit)
+            or state["version"] != version or state["commit"] != commit
+            or type(state["sequence"]) is not int or not 0 <= state["sequence"] < 2**63):
+        raise Blocked("Signed-update trust state has not been provisioned or no longer matches installation.")
+    return state
+
+
+def semver(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,3}\.[0-9]{1,4}\.[0-9]{1,4}", value):
+        raise Blocked("Invalid signed version.")
+    return tuple(map(int, value.split(".")))
+
+
+def candidate_details(meta, current, clock):
+    required = {"schema", "directory", "channel", "commit", "run_id", "sequence", "version",
+                "previous", "previous_commit", "previous_sequence", "staged_at", "ci"}
+    if not isinstance(meta, dict) or set(meta) != required or type(meta["schema"]) is not int or meta["schema"] != 1:
+        raise Blocked("Invalid staged update metadata.")
+    if not isinstance(meta["directory"], str) or not re.fullmatch(r"verified-[a-z0-9_]{8}", meta["directory"]):
+        raise Blocked("Invalid staged update directory.")
+    if (meta["channel"] != current["channel"] or meta["previous"] != current["version"]
+            or meta["previous_commit"] != current["commit"] or meta["previous_sequence"] != current["sequence"]
+            or type(meta["sequence"]) is not int or not current["sequence"] < meta["sequence"] < 2**63
+            or not isinstance(meta["commit"], str) or not re.fullmatch(r"[0-9a-f]{40}", meta["commit"])
+            or type(meta["run_id"]) is not int or not 0 < meta["run_id"] < 2**63
+            or semver(meta["version"]) < semver(current["version"])):
+        raise Blocked("Candidate does not match current channel/version/revision or would replay a release.")
+    if type(meta["staged_at"]) not in (int, float) or not 0 <= clock - meta["staged_at"] <= 86400:
+        raise Blocked("Staged update expired; restage from trusted console.")
+    return meta
+
+
+def verify_candidate(meta, current, verifier):
+    candidate_details(meta, current, time.time())
+    path = STATE / meta["directory"]
+    verifier.verify_ci_record(meta["ci"], meta["commit"], meta["run_id"])
+    manifest = verifier.verify_bundle(path, KEY, current["channel"], current["sequence"], meta["commit"], meta["run_id"])
+    if any(manifest[k] != meta[k] for k in ("schema", "channel", "commit", "run_id", "sequence", "version")):
+        raise Blocked("Signed manifest and staged metadata differ.")
+    return path, manifest
+
+
+def status():
+    try:
+        private_dir(STATE)
+        current = installed()
+        verifier = load_module(VERIFIER, "trusted_release_verifier")
+        meta = read_json(STATE / "candidate.json")
+        verify_candidate(meta, current, verifier)
+        return dict(state="ready", version=meta["version"], commit=meta["commit"],
+                    sequence=meta["sequence"], candidate=meta["commit"] + ":" + str(meta["sequence"]))
+    except Exception:
+        return dict(state="unavailable")
+
+
+@contextlib.contextmanager
+def maintenance_locks():
+    with contextlib.ExitStack() as stack:
+        # Serialize with the existing console updater, configuration broker
+        # and installer. The root service waits briefly for the initiating
+        # broker request to return, not indefinitely.
+        fd = os.open(LIB, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, fd)
+        handles = [fd]
+        for path in ("/run/lock/pveups-web-broker.lock", "/run/pveups-web-broker.lock"):
+            fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            stack.callback(os.close, fd)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+                raise Blocked("Unsafe maintenance lock.")
+            handles.append(fd)
+        end = time.monotonic() + 15
+        for fd in handles:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= end:
+                        raise Blocked("Another maintenance operation is active.")
+                    time.sleep(0.25)
+        yield
+
+
+def stage(source, receipt, commit, run_id):
+    # Explicit console-only root authorization; no browser upload or input
+    # path. The trusted administrator obtains the receipt independently.
+    if os.getuid() != 0 or not os.environ.get("SUDO_USER") or os.environ.get("SUDO_USER") == "root":
+        raise Blocked("Stage from a normal trusted sudo administrator.")
+    private_dir(STATE)
+    with maintenance_locks():
+        current = installed()
+        verifier = load_module(VERIFIER, "trusted_release_verifier")
+        ci = read_json(receipt)
+        path, manifest = verifier.stage_verified_bundle(source, STATE, KEY, current["channel"], current["sequence"],
+                                                        commit, run_id, ci)
+        meta = {k: manifest[k] for k in ("schema", "channel", "commit", "run_id", "sequence", "version")}
+        meta.update(directory=path.name, previous=current["version"], previous_commit=current["commit"],
+                    previous_sequence=current["sequence"], staged_at=time.time(), ci=ci)
+        candidate_details(meta, current, time.time())
+        atomic_json(STATE / "candidate.json", meta)
+        return status()
+
+
+def apply():
+    if os.getuid() != 0:
+        raise Blocked("Fixed maintenance service requires root.")
+    private_dir(STATE)
+    with maintenance_locks():
+        current = installed()
+        verifier = load_module(VERIFIER, "trusted_release_verifier")
+        meta = read_json(STATE / "candidate.json")
+        path, _ = verify_candidate(meta, current, verifier)
+        # Persist before invoking a signed migration. Never auto-retry an
+        # interrupted installation; the console must inspect managed state.
+        last = STATE / "operation.json"
+        if last.exists() and read_json(last).get("state") == "running":
+            raise Blocked("Prior update may have been interrupted; inspect from console.")
+        atomic_json(last, dict(state="running", version=meta["version"], commit=meta["commit"], at=time.time()))
+        try:
+            migration = load_module(path / "updates/pveups-upgrade.py", "verified_pveups_upgrade")
+            migration.upgrade(current["version"], meta["version"], signed_release=meta)
+            if installed()["commit"] != meta["commit"] or installed()["sequence"] != meta["sequence"]:
+                raise Blocked("Installed signed release marker did not match.")
+            atomic_json(last, dict(state="completed", version=meta["version"], commit=meta["commit"], at=time.time()))
+        except BaseException:
+            atomic_json(last, dict(state="failed", version=meta["version"], commit=meta["commit"], at=time.time()))
+            raise
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Offline staged UPS Control maintenance")
+    subs = parser.add_subparsers(dest="action", required=True)
+    subs.add_parser("status")
+    subs.add_parser("apply")
+    prepare = subs.add_parser("stage")
+    prepare.add_argument("source", type=Path)
+    prepare.add_argument("receipt", type=Path)
+    prepare.add_argument("commit")
+    prepare.add_argument("run_id", type=int)
+    args = parser.parse_args()
+    try:
+        if os.getuid() != 0:
+            raise Blocked("Trusted root maintenance bootstrap required.")
+        if args.action == "status":
+            print(json.dumps(status()))
+        elif args.action == "stage":
+            print(json.dumps(stage(args.source, args.receipt, args.commit, args.run_id)))
+        else:
+            apply()
+    except Exception:
+        parser.exit(1, "Maintenance blocked or failed; inspect trusted console and operation state.\n")

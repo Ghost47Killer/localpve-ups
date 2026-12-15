@@ -19,7 +19,9 @@ jobs:
           python3 tools/test-notification-worker.py
           python3 tools/test-notification-agent.py
       - name: Verify owner-signed release primitives
-        run: python3 tools/test-signed-release.py
+        run: |
+          python3 tools/test-signed-release.py
+          python3 tools/test-browser-update.py
       - name: Verify release updater launcher
         run: |
           bash -n pveups-update.sh

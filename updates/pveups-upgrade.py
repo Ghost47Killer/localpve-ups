@@ -114,13 +114,14 @@ def maintenance_preflight(c, w, data, running):
         raise MaintenanceBlocked("Updates require fresh utility-power readings from every configured UPS. No outage or unknown power state is permitted.")
 
 
-def upgrade(previous, target):
+def upgrade(previous, target, *, signed_release=None):
     c = module("pveups")
     w = module("pveups-web")
     w.CORE = c
     c.root()
     c.vm_only()
-    c.administrator()
+    if signed_release is None:
+        c.administrator()
     if (
         previous not in (PREVIOUS, "1.0.0", "1.0.1", "1.0.2")
         or target != c.VERSION
@@ -184,7 +185,28 @@ def upgrade(previous, target):
         config: json.dumps(d, indent=2) + "\n",
         mark: target + "\n",
     }
-    repair = {p: (0o755 if p.suffix == '.py' else 0o644, 0) for p in changes if p not in (config, mark)}
+    if signed_release is not None:
+        # Only the trusted, independently signature-verifying maintenance
+        # bootstrap calls this keyword-only path; the console CLI never does.
+        previous_state = c.CFG / ".signed-release.json"
+        revision = c.CFG / ".revision"
+        checked(previous_state)
+        checked(revision)
+        prior_signed = json.loads(previous_state.read_text())
+        data = signed_release
+        if (data["version"] != target or data["previous"] != previous
+                or data["previous_commit"] != revision.read_text().strip()
+                or data["previous_commit"] != prior_signed["commit"]
+                or prior_signed["version"] != previous
+                or data["previous_sequence"] != prior_signed["sequence"]
+                or not data["sequence"] > prior_signed["sequence"]):
+            raise MaintenanceBlocked("Signed release no longer matches installed state.")
+        changes[revision] = data["commit"] + "\n"
+        changes[previous_state] = json.dumps(
+            {k: data[k] for k in ("schema", "channel", "version", "commit", "sequence")},
+            sort_keys=True) + "\n"
+    repair = {p: (0o755 if p.suffix == '.py' else 0o644, 0)
+              for p in changes if p not in (config, mark, c.CFG / ".revision", c.CFG / ".signed-release.json")}
     for p in changes:
         try:
             checked(p)
@@ -244,6 +266,8 @@ if __name__ == "__main__":
                 if os.fstat(fd).st_uid != 0:
                     raise RuntimeError("Unsafe broker lock.")
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if len(sys.argv) != 3:
+                raise RuntimeError("Expected previous and target version only.")
             upgrade(*sys.argv[1:])
     except MaintenanceBlocked as exc:
         print("Update blocked:", str(exc), file=sys.stderr)
