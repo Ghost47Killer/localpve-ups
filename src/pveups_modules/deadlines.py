@@ -118,7 +118,7 @@ def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked):
     return result
 
 
-def retain_stage_cutoffs(c, state, targets, clock, sample_started):
+def retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts=None):
     """Allocate once per eligible target/outage, before nonblocking admission.
 
     Stage windows are cumulative within the initial eligible batch. A later
@@ -131,6 +131,7 @@ def retain_stage_cutoffs(c, state, targets, clock, sample_started):
     if state.get("battery_cutoff_boot") != state["clock_boot_id"]:
         return {}
     records = state["battery_cutoffs"]
+    attempts = attempts or {}
     allocated = 0
     for stage, members in stage_batches(c, targets):
         window = stage_window(c, members, cluster_mode, cluster_settings)
@@ -139,8 +140,14 @@ def retain_stage_cutoffs(c, state, targets, clock, sample_started):
             name = n.get("cluster", "")
             own_window = window if name and cluster_mode(c, name) == "coordinated" else POWEROFF_WINDOW
             rec = records.setdefault(address, dict(cutoff=None, feeds=coordinator_feeds(c, n), recovery=0))
-            # Never replace an already allocated window, including after a
-            # partial admission or a definite pre-send failure.
+            # The initial stage allocation never renews. The planner may
+            # separately authorize exactly one native readiness retry, with
+            # matching enrollment, definite non-send and fresh battery evidence.
             rec.setdefault("stage_cutoff", clock + allocated + own_window)
+            if attempts.get(address) == 2 and own_window == POWEROFF_WINDOW:
+                rec.setdefault("retry_stage_cutoff", clock + allocated + POWEROFF_WINDOW)
         allocated += window
-    return {n["ip"]: records[n["ip"]]["stage_cutoff"] for n in targets}
+    return {n["ip"]: records[n["ip"]].get(
+                "retry_stage_cutoff", records[n["ip"]]["stage_cutoff"])
+            if attempts.get(n["ip"]) == 2 else records[n["ip"]]["stage_cutoff"]
+            for n in targets}

@@ -32,6 +32,8 @@ Current-source cross-check: launch_automatic still leases the whole target batch
 
 ## Latest implementation
 
+#66 retry deadline correction: original native stage expires after 36 seconds, while existing bounded readiness retry becomes eligible after 45 seconds. Allocate a separate non-renewing retry stage cutoff only for planner-authorized attempt 2; preserve original stage and retained battery limits. Existing enrollment, definite non-send, fresh-runtime and retry eligibility checks remain authoritative. Exact-head CI and independent acceptance pending. No live actions.
+
 #65 M-03 acceptance coverage: add twelve offline negative-policy subcases for restarted guest, transport exception, missing response, late response, tightened battery limit, and non-boolean response, each under Hold and Native fallback. Assert distinct final verification, failed journal phase, absence of verified phase and correct dispatch policy. Production runtime unchanged. M-03 implementation and coverage candidate complete pending CI and independent Codex verification; #63/#64 workflows still running at observation. No live actions.
 
 #64 deadline module consolidation: move battery_cutoff, latest_battery_cutoff, retain_battery_cutoffs and retain_stage_cutoffs unchanged into existing deadlines.py authoring module; deterministic bundled runtime retains the same functions and signatures. No change to delivery or timing semantics. #63 push/PR CI still in progress at observation. Exact-head CI pending; no live actions.
