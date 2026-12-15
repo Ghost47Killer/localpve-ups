@@ -7,10 +7,10 @@
 - Repository: Ghost47Killer/localpve-ups
 - Integration branch: main, last verified commit 6c739f8aa093df622848e8948ed00ab49d17da4c (runtime v1.0.2 development).
 - Working branch: dev/v1.0.3-reliability; draft PR #7: https://github.com/Ghost47Killer/localpve-ups/pull/7
-- Last code checkpoint before this documentation refresh: 469fe014a6848265792623d2eb9c16a40439ac73, 34 commits ahead and 0 behind main, 55 changed files.
+- Last code checkpoint before audit import: 68691aaeb366534c577cdd2b60bfbbe620529b89 (46 commits before audit documentation).
 - Production channel remains v0.5.4, commit 2a97fdf4d77d97263c0333dd11bb4cae131fcd46, run 49164291676. Do not change release-channel.json, runtime version or release pins merely because the branch is called v1.0.3.
 - Last verified complete green development regression and Codex audit checkpoint: 5b19a65b5e24547b8796d5abfd71298f0b8bcf07, https://github.com/Ghost47Killer/localpve-ups/actions/runs/49612886008 (push and PR passed).
-- Last code checkpoint regression: https://github.com/Ghost47Killer/localpve-ups/actions/runs/49604320833. Core, checksum, receiver, notification, history, installer, migration and firewall stages passed; browser stages were not complete at the last observation. Recheck exact current head after this documentation commit. Do not claim green from another SHA.
+- Last code checkpoint regression at audit import: pull_request run 49616148623: completed/success; push run 49616134329: completed/failure. Recheck exact current head; do not claim green from another SHA.
 - Reference project: https://github.com/ffind-dev/pve-ups (comparison baseline v4.5.1 / 8dd55a38f224dedef2129599ce88135f8a807d82). Reverify upstream before claiming current parity. We seek equivalent useful non-HA features, not identical internals or wholesale copying.
 
 ## Goal and boundaries
@@ -33,6 +33,12 @@ A single active, dedicated Debian 13 controller (VM outside the protected coordi
 | Async manual | Optional fixed systemd worker, durable two-minute revision-bound authorization, one use, recheck, no replay, progress. Existing synchronous path retained if not provisioned and no unresolved state. Actual systemd lifecycle pending. |
 | Receiver v2 | Closed request expiry (max 30 s, client normally 15 s), clock tolerance, fsynced intent ledger, duplicate/collision/uncertain handling, explicit controller protocol selection and ACK without downgrade, generated forced shell/helper/exact sudo, read-only host preflight. **No migration installer, selection UI or field deployment yet.** V2 Send Anyway disabled pending safe clock check. |
 | Release | Draft only; no live changes, no production signing key, no version promotion. |
+
+## Active audit-driven milestone — incident coordination (takes precedence)
+
+Codex completed a partial independent audit at 5b19a65b (43 commits). Read the original [audit report](../docs/CODEX-AUDIT-V1.0.3.md) and the authoritative [remediation tracker](../docs/CODEX-REMEDIATION-V1.0.3.md) before implementing anything. Four reproduced High findings H-01 through H-04, four Medium, one Low; no Critical confirmed, not exhaustive. The current code baseline is 68691aaeb366534c577cdd2b60bfbbe620529b89 (46 commits); changes #44–#46 are outside the audit and do not close these findings. CI at import: pull_request run 49616148623: completed/success; push run 49616134329: completed/failure.
+
+Immediate implementation order: H-03 shared incident reconciliation (L-01 coordinator extraction), H-02 scope-specific recovery, H-01 independent contention scheduling, H-04 durable unresolved evidence, M-02 restart ownership, M-03 final barrier acceptance. Physical acceptance blocked until P0 verified. Further migration/UI/optional feature expansion temporarily subordinate to this milestone. Continue production-intended code and existing CI, no fixture-only detours; independent reproduced scenarios remain acceptance criteria. Keep PR #7 draft and production unchanged.
 
 ## Latest P0 tranche
 
