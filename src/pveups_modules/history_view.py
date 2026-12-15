@@ -35,8 +35,8 @@ def checked_history(data, address):
         fields={"total_rows","max_rows","oldest","newest","address_oldest","address_newest",
                 "estimated_days","configured_days","dropped_session"}
         if (not isinstance(diag,dict) or set(diag)!=fields
-                or type(diag["total_rows"]) is not int or not 0<=diag["total_rows"]<=250000
-                or diag["max_rows"]!=250000
+                or type(diag["total_rows"]) is not int or not 0<=diag["total_rows"]<=6000000
+                or diag["max_rows"]!=6000000
                 or any(v is not None and (type(v) is not int or not 0<=v<2**53)
                        for v in (diag["oldest"],diag["newest"],diag["address_oldest"],diag["address_newest"],diag["dropped_session"]))
                 or diag["configured_days"] is not None and (type(diag["configured_days"]) is not int or not 1<=diag["configured_days"]<=90)

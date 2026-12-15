@@ -178,3 +178,8 @@ Added explicit unresolved receiver disposition, separated incident storage/recov
 
 ## Next independent audit preparation
 Use docs/NEXT-AUDIT-CHECKPOINT.md for the consolidated audit inventory and exact-head acceptance contract and docs/UPS-RUNTIME-COMPATIBILITY.md for telemetry compatibility. Receiver refusal support diagnostics and shared clock provider added, quantization coverage expanded. Verify latest push and PR CI, independent audit, real installed acceptance and soak; code status is not release approval. Keep PR #7 draft and production unchanged.
+
+
+## Owner baseline / third audit import — 2026-12-15
+
+Third audit at `7674d338bb1fd8405212cf0f625851ed21dae36e` archived in `docs/CODEX-AUDIT-3-V1.0.3-7674d338.md`. Owner requires 20 UPS and 14 days of history as deployment baseline. This tranche raises core/web/simulator inventory limits, SQLite capacity to 6M rows / 1 GiB database pages, and fresh configuration default to 14 days. Existing explicit history settings remain unchanged. Full operational scale acceptance remains pending. H-07, H-08 and M-10 remain open; complete deployment features before another independent Codex audit. Production unchanged.

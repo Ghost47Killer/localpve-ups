@@ -57,6 +57,36 @@ class HistoryTests(unittest.TestCase):
         writer.submit([(self.a,None)],103)
         self.assertEqual(writer.queue.get_nowait()[0][0][2],"unknown")
 
+    def test_twenty_ups_fourteen_days_capacity(self):
+        # Include the oldest boundary and every possible five-second poll.
+        devices = h.HISTORY_BASELINE_UPS
+        days = h.HISTORY_BASELINE_DAYS
+        now = 1800000000
+        span = days * 86400
+        self.assertGreaterEqual(h.HISTORY_MAX_ROWS, devices * (span // 5 + 1))
+        store = h.HistoryStore(self.path)
+        try:
+            self.assertGreaterEqual(store.db.execute("PRAGMA max_page_count").fetchone()[0] *
+                                    store.db.execute("PRAGMA page_size").fetchone()[0], h.HISTORY_MAX_BYTES)
+            # Real full baseline minute-resolution dataset (403,220 rows).
+            for day in range(days):
+                start = now - span + day * 86400
+                store.append(((at, "192.0.2.%d" % addr, "utility", 100, 60, 10, 119)
+                              for at in range(start, start + 86400, 60)
+                              for addr in range(1, devices + 1)), start + 86399, days)
+            store.append(((now, "192.0.2.%d" % addr, "battery", 99, 59, 10, 119)
+                          for addr in range(1, devices + 1)), now, days)
+            self.assertEqual(store.db.execute("SELECT count(*) FROM samples").fetchone()[0],
+                             devices * (span // 60 + 1))
+            for addr in ("192.0.2.1", "192.0.2.20"):
+                for window in h.HISTORY_WINDOWS:
+                    result = h.history_read(self.path, addr, window, now, retention=days)
+                    self.assertTrue(result["rows"])
+                    self.assertEqual(result["diagnostics"]["address_oldest"], now - span)
+                    self.assertEqual(result["diagnostics"]["max_rows"], h.HISTORY_MAX_ROWS)
+        finally:
+            store.close()
+
     def test_recorded_timeline_keeps_short_transition_and_gap(self):
         store=h.HistoryStore(self.path)
         try:

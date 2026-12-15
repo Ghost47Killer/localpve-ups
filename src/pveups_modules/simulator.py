@@ -8,7 +8,7 @@ def simulate_topology(config, phases):
     if not 1 <= len(phases) <= 3:
         raise ValueError("Use one to three simulation phases.")
     addresses = {u["ip"] for u in config["ups"]}
-    if not addresses or not config["nodes"] or len(addresses)>16 or len(config["nodes"])>32:
+    if not addresses or not config["nodes"] or len(addresses)>20 or len(config["nodes"])>32:
         raise ValueError("Configure UPS devices and nodes before simulating.")
     c = dict(config, authorization="simulation")
     poll = c["poll"]

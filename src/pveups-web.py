@@ -36,7 +36,7 @@ LIB = Path("/usr/local/libexec")
 SOCKET = "/run/pveups-web-broker.sock"
 PORT = 8443
 LIMIT = 65536
-POLICY = {"poll": 5, "charge": 30, "runtime": 10, "confirm": 3, "loss_timeout": 0, "recovery_seconds": 300, "max_battery_seconds": 0, "health_interval": 3600, "history_days": 0}
+POLICY = {"poll": 5, "charge": 30, "runtime": 10, "confirm": 3, "loss_timeout": 0, "recovery_seconds": 300, "max_battery_seconds": 0, "health_interval": 3600, "history_days": 14}
 CORE = None
 
 
@@ -151,8 +151,8 @@ def ups_metadata(value):
 
 
 def validate_draft(d):
-    if len(d["ups"]) > 16 or len(d["nodes"]) > 32:
-        fail("Maximum 16 UPS units and 32 nodes.")
+    if len(d["ups"]) > 20 or len(d["nodes"]) > 32:
+        fail("Maximum 20 UPS units and 32 nodes.")
     ips = [addr(x["ip"]) for x in d["ups"] + d["nodes"]]
     if len(ips) != len(set(ips)):
         fail("Duplicate or overlapping endpoint.")
@@ -1190,8 +1190,8 @@ def checked_history(data, address):
         fields={"total_rows","max_rows","oldest","newest","address_oldest","address_newest",
                 "estimated_days","configured_days","dropped_session"}
         if (not isinstance(diag,dict) or set(diag)!=fields
-                or type(diag["total_rows"]) is not int or not 0<=diag["total_rows"]<=250000
-                or diag["max_rows"]!=250000
+                or type(diag["total_rows"]) is not int or not 0<=diag["total_rows"]<=6000000
+                or diag["max_rows"]!=6000000
                 or any(v is not None and (type(v) is not int or not 0<=v<2**53)
                        for v in (diag["oldest"],diag["newest"],diag["address_oldest"],diag["address_newest"],diag["dropped_session"]))
                 or diag["configured_days"] is not None and (type(diag["configured_days"]) is not int or not 1<=diag["configured_days"]<=90)
@@ -3157,7 +3157,7 @@ def history_page(data, hours):
         shared_oldest=utc(diag["oldest"]) if diag["oldest"] is not None else "None"
         estimate=("{:.2f} days".format(diag["estimated_days"]) if diag["estimated_days"] is not None else "Insufficient recent samples")
         dropped=str(diag["dropped_session"]) if diag["dropped_session"] is not None else "Unavailable"
-        out += '<p>Configured retention: '+esc(str(diag["configured_days"]))+' days · Shared sample utilization: '+esc(str(diag["total_rows"]))+' / 250,000</p>'
+        out += '<p>Configured retention: '+esc(str(diag["configured_days"]))+' days · Shared sample utilization: '+esc(str(diag["total_rows"]))+' / '+esc(format(diag['max_rows'], ','))+'</p>'
         out += '<p>Oldest retained sample for this UPS: '+esc(oldest)+' · Oldest across all UPS devices: '+esc(shared_oldest)+'</p>'
         out += '<p>Estimated retention at recent observed rate: '+esc(estimate)+' · Dropped samples (current monitor session): '+esc(dropped)+'</p>'
     if not data["rows"]:
@@ -3190,7 +3190,7 @@ def history_panel(s):
     out = '<div data-page="history" id="history"><div class="toolbar"><h1>UPS history</h1></div><section>'
     if not s.get("policy", {}).get("history_days"):
         return out + '<p>History recording is disabled. Enable retention in Settings → Monitoring preferences.</p></section></div>'
-    out += '<p class="muted">Samples are collected once per minute and on power-source changes. Retention is also capped at 250,000 samples across all UPS devices. Exports contain bounded, downsampled readings, not interpolated data.</p>'
+    out += '<p class="muted">Samples are collected once per minute and on power-source changes. Retention is capped at 6,000,000 samples across all UPS devices (14-day baseline for 20 UPS units). Exports contain bounded, downsampled readings, not interpolated data.</p>'
     for u in s.get("ups", []):
         out += '<h3>' + esc(u["name"]) + '</h3><div class="actions">'
         for hours,label in ((1,"1 hour"),(6,"6 hours"),(24,"24 hours"),(168,"7 days"),(720,"30 days"),(2160,"90 days")):

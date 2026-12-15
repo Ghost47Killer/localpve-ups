@@ -5,7 +5,10 @@ import sqlite3
 import threading
 import time
 
-HISTORY_MAX_ROWS = 250000
+HISTORY_MAX_ROWS = 6000000
+HISTORY_MAX_BYTES = 1024 * 1024 * 1024
+HISTORY_BASELINE_DAYS = 14
+HISTORY_BASELINE_UPS = 20
 HISTORY_INTERVAL = 60
 HISTORY_WINDOWS = (1, 6, 24, 168, 720, 2160)
 HISTORY_POINTS = 720
@@ -35,7 +38,8 @@ class HistoryStore:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.execute("PRAGMA wal_autocheckpoint=128")
-        self.db.execute("PRAGMA max_page_count=16384")
+        page_size = self.db.execute("PRAGMA page_size").fetchone()[0]
+        self.db.execute("PRAGMA max_page_count=%d" % (HISTORY_MAX_BYTES // page_size))
         self.db.execute("""CREATE TABLE IF NOT EXISTS samples (
             at INTEGER NOT NULL, address TEXT NOT NULL, source TEXT NOT NULL,
             charge INTEGER, runtime INTEGER, load INTEGER, voltage INTEGER,
@@ -49,7 +53,9 @@ class HistoryStore:
         with self.db:
             self.db.executemany("INSERT OR REPLACE INTO samples VALUES (?,?,?,?,?,?,?)", rows)
             self.db.execute("DELETE FROM samples WHERE at < ?", (int(now)-retention*86400,))
-            # Bound total retained records even at the maximum device count.
+            # At 20 UPS and the minimum five-second poll, even a transition on
+            # every poll fits a 14-day window (4,838,420 inclusive samples).
+            # The database and row bounds remain independent safety limits.
             excess = self.db.execute("SELECT max(0,count(*)-?) FROM samples", (max_rows,)).fetchone()[0]
             if excess:
                 self.db.execute("""DELETE FROM samples WHERE (address,at) IN
