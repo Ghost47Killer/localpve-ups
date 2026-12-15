@@ -23,6 +23,7 @@ jobs:
         run: |
           python3 tools/test-receiver-protocol.py
           python3 tools/test-receiver-v2-integration.py
+          python3 tools/test-receiver-migration.py
       - name: Verify bounded historical telemetry storage
         run: python3 tools/test-history.py
       - name: Verify owner-signed release primitives
