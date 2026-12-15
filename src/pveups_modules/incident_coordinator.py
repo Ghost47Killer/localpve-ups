@@ -192,6 +192,13 @@ def coordinator_recover(config, readings, clock, epoch, sample_started=None, blo
                 continue
             if r.get("enrollment_id")!=n.get("enrollment_id"):
                 continue
+            if r["state"]=="dispatching" and not operation_active({"id":r["operation_id"]}):
+                r.update(state="uncertain",boot_id=boot,completed_at=time.time(),completed_mono=time.monotonic(),
+                         recovery=0,recovery_since=None,recovery_last=None)
+                persist_json(STATE,r,coordinator_path(n["ip"]).name)
+                # A sample that began before orphan classification is not recovery evidence.
+                if sample_started is not None:
+                    continue
             if sample_started is not None and r["boot_id"]==boot and sample_started <= r["completed_mono"]:
                 continue
             # A crash after intent is ambiguous, but verified fresh utility
