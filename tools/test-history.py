@@ -4,7 +4,7 @@ from pathlib import Path
 import queue
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 spec = importlib.util.spec_from_file_location("history", "src/pveups_modules/history.py")
 h = importlib.util.module_from_spec(spec)
@@ -56,6 +56,23 @@ class HistoryTests(unittest.TestCase):
         writer.queue.get_nowait()
         writer.submit([(self.a,None)],103)
         self.assertEqual(writer.queue.get_nowait()[0][0][2],"unknown")
+
+    def test_storage_pressure_preserves_incident_headroom(self):
+        store=h.HistoryStore(self.path)
+        try:
+            row=h.history_sample(self.a,self.r,100,valid)
+            store.append([row],100,14)
+            for free,inodes in ((h.HISTORY_MIN_FREE_BYTES-1,1000),
+                                (h.HISTORY_MIN_FREE_BYTES+1,h.HISTORY_MIN_FREE_INODES-1)):
+                fake=Mock(f_bavail=free,f_frsize=1,f_files=10000,f_favail=inodes)
+                with patch.object(h.os,"statvfs",return_value=fake):
+                    with self.assertRaises(OSError):
+                        store.append([h.history_sample(self.a,self.r,105,valid)],105,14)
+                self.assertEqual(store.db.execute("SELECT count(*) FROM samples").fetchone()[0],1)
+            store.append([h.history_sample(self.a,self.r,105,valid)],105,14)
+            self.assertEqual(store.db.execute("SELECT count(*) FROM samples").fetchone()[0],2)
+        finally:
+            store.close()
 
     def test_twenty_ups_fourteen_days_capacity(self):
         # Include the oldest boundary and every possible five-second poll.

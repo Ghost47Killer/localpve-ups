@@ -4084,6 +4084,7 @@ def scheduled_health(config):
 # BEGIN MODULE history.py
 """Bounded optional history. No network or shutdown commands."""
 import ipaddress
+import os
 import queue
 import sqlite3
 import threading
@@ -4093,6 +4094,9 @@ HISTORY_MAX_ROWS = 6000000
 HISTORY_MAX_BYTES = 1024 * 1024 * 1024
 HISTORY_BASELINE_DAYS = 14
 HISTORY_BASELINE_UPS = 20
+# Optional telemetry must yield well before emergency incident storage does.
+HISTORY_MIN_FREE_BYTES = 256 * 1024 * 1024
+HISTORY_MIN_FREE_INODES = 512
 HISTORY_INTERVAL = 60
 HISTORY_WINDOWS = (1, 6, 24, 168, 336, 720, 2160)
 HISTORY_POINTS = 720
@@ -4115,13 +4119,25 @@ def history_sample(address, reading, stamp, validate, metrics=None):
             voltage if type(voltage) is int and 0 <= voltage <= 1000 else None)
 
 
+def history_storage_available(path):
+    """Best-effort headroom check; other processes can still consume storage."""
+    v = os.statvfs(path.parent)
+    return (v.f_bavail * v.f_frsize >= HISTORY_MIN_FREE_BYTES
+            and (v.f_files == 0 or v.f_favail >= HISTORY_MIN_FREE_INODES))
+
+
 class HistoryStore:
     def __init__(self, path):
+        self.path = path
+        if not history_storage_available(path):
+            raise OSError("Optional history paused to preserve incident storage headroom.")
         self.db = sqlite3.connect(str(path), timeout=0.25)
         self.db.execute("PRAGMA trusted_schema=OFF")
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.execute("PRAGMA wal_autocheckpoint=128")
+        # Best-effort truncation after checkpoint; not an absolute WAL cap.
+        self.db.execute("PRAGMA journal_size_limit=16777216")
         page_size = self.db.execute("PRAGMA page_size").fetchone()[0]
         self.db.execute("PRAGMA max_page_count=%d" % (HISTORY_MAX_BYTES // page_size))
         self.db.execute("""CREATE TABLE IF NOT EXISTS samples (
@@ -4134,6 +4150,8 @@ class HistoryStore:
     def append(self, rows, now, retention, max_rows=HISTORY_MAX_ROWS):
         if not 1 <= retention <= 90 or not 1 <= max_rows <= HISTORY_MAX_ROWS:
             raise ValueError("Invalid history retention.")
+        if not history_storage_available(self.path):
+            raise OSError("Optional history paused to preserve incident storage headroom.")
         with self.db:
             self.db.executemany("INSERT OR REPLACE INTO samples VALUES (?,?,?,?,?,?,?)", rows)
             self.db.execute("DELETE FROM samples WHERE at < ?", (int(now)-retention*86400,))
