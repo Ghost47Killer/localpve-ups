@@ -63,6 +63,8 @@ def inventory(data):
                 raise ValueError("Duplicate or invalid endpoint.")
             if kind == "ups":
                 identity = [kind, address, item.get("port", 161), item.get("version")]
+                if item.get("driver","rfc1628")!="rfc1628":
+                    identity.append(item["driver"])
             else:
                 identity = [kind, address, item.get("local"), item.get("hostkey"),
                             item.get("enrollment_id"), item.get("receiver_protocol", 1)]

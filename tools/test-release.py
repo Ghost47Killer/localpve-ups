@@ -188,6 +188,36 @@ class Release(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 c.profile(dict(ups, **change))
 
+    def test_explicit_vendor_driver_units_and_no_fallback(self):
+        for driver in ("apc-powernet","cyberpower"):
+            selected=dict(ups,driver=driver)
+            with patch.object(c,"snmp",return_value=[2,12000,360000,80,3]) as probe:
+                result=c.read_ups(selected)
+                self.assertEqual(result,dict(battery_status=2,seconds=120,runtime=60,charge=80,source=5))
+                probe.assert_called_once_with(selected,c.vendor_oids(driver),raw_ticks=True)
+            for raw in ([4,0,360000,80,2],[2,0,4294967295,80,2],
+                        [2,1,360000,80,2],[2,0,360000,0,2],[2,0,360000,80,9]):
+                with self.assertRaises(RuntimeError):
+                    c.vendor_reading(driver,raw,c.validate_reading)
+            with patch.object(c,"snmp",side_effect=RuntimeError("unavailable")) as probe:
+                with self.assertRaises(RuntimeError):
+                    c.read_ups(selected)
+                self.assertEqual(probe.call_count,1)
+        with patch.object(c,"snmp",return_value=[1195]):
+            self.assertEqual(c.local_read_metrics(dict(ups,driver="cyberpower"))["input_voltage"],119)
+        reader=Mock(side_effect=[utility,RuntimeError("unsupported"),battery])
+        report=c.discover_ups_drivers(ups,reader)
+        self.assertEqual(report["selected"],"rfc1628")
+        self.assertFalse(report["configuration_changed"])
+        self.assertEqual(report["profiles"]["apc-powernet"]["status"],"unavailable")
+        self.assertEqual([call.args[0]["driver"] for call in reader.call_args_list],list(c.UPS_DRIVERS))
+        saved=w.ups_from_form(self.d,dict(ups,driver="apc-powernet"))
+        self.assertEqual(saved["driver"],"apc-powernet")
+        self.d["ups"]=[saved]
+        self.assertEqual(w.ups_from_form(self.d,ups)["driver"],"apc-powernet")
+        with self.assertRaises(RuntimeError):
+            c.profile(dict(ups,driver="invented"))
+
     def test_firewall(self):
         rules = c.firewall_text(dict(ups=[dict(ups, port=1161)], nodes=[node]), settings)
         self.assertEqual(rules.count("policy drop"), 3)

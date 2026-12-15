@@ -303,6 +303,7 @@ def sanitized(d):
                     "auth",
                     "privacy",
                     "thresholds",
+                    "driver",
                 )
                 if k in u
             }
@@ -624,6 +625,11 @@ def ups_from_form(d, f):
 
     # Preserve per-device policy on legacy form submissions and protocol changes.
     existing = next((x for x in d["ups"] if x["ip"] == a), {})
+    driver=f.get("driver",existing.get("driver","rfc1628"))
+    if driver not in core().UPS_DRIVERS:
+        fail("Unsupported UPS telemetry driver.")
+    if driver!="rfc1628" or "driver" in existing:
+        u["driver"]=driver
     thresholds = dict(existing.get("thresholds", {}))
     for key,(low,high) in core().UPS_THRESHOLD_FIELDS.items():
         field_name = "ups_threshold_" + key
@@ -2717,6 +2723,7 @@ def ups_form(csrf, u=None, version="3"):
     fields += (
         '<div class="grid">'
         + select("version", "SNMP version", [("3", "v3"), ("2c", "v2c")], v)
+        + select("driver","Telemetry driver",[("rfc1628","Standard UPS-MIB (default)"),("apc-powernet","APC PowerNet (candidate)"),("cyberpower","CyberPower CPS-MIB (candidate)")],u.get("driver","rfc1628"))
         + field("port", "SNMP port", u.get("port", 161), "number")
         + "</div>"
     )
@@ -2752,6 +2759,7 @@ def ups_form(csrf, u=None, version="3"):
     for key,label in (("charge","Battery charge (%)"),("runtime","Remaining runtime (minutes)"),("max_battery_seconds","Maximum on battery (seconds)")):
         fields += field("ups_threshold_"+key,label,u.get("thresholds",{}).get(key,""),"number",False)
     fields += '</div>'
+    fields += '<p class="muted">Vendor drivers require model/firmware acceptance on isolated equipment. Test the selected profile; there is no automatic fallback or automatic driver change.</p>'
     fields += '<p class="warn">Use read-only access. MD5 and DES are weak legacy algorithms. Only authPriv encrypts readings. Use isolated networks for v2c or unauthenticated SNMP.</p>'
     out = form(csrf, "save_ups", fields, "Save UPS")
     out = out.replace(
