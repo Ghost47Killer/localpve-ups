@@ -3642,6 +3642,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
 class Sessions:
     def __init__(self):
         self.data = {}
+        self.manual_results = {}
         self.failures = {}
         self.lock = threading.Lock()
 
@@ -3668,10 +3669,35 @@ class Sessions:
     def remove(self, token):
         with self.lock:
             self.data.pop(token, None)
+            self.manual_results={k:v for k,v in self.manual_results.items() if v[0]!=token}
 
     def clear(self):
         with self.lock:
             self.data.clear()
+            self.manual_results.clear()
+
+    def remember_manual_result(self, token, page, message, error):
+        # Only display data is stored. A GET can never invoke manual_shutdown.
+        # Bound memory independently of broker result size or number of tabs.
+        with self.lock:
+            now=time.monotonic()
+            self.manual_results={k:v for k,v in self.manual_results.items()
+                                 if now<v[1] and v[0] in self.data}
+            if len(self.manual_results)>=64:
+                self.manual_results.pop(next(iter(self.manual_results)))
+            key=secrets.token_urlsafe(24)
+            self.manual_results[key]=(token,now+120,page,str(message)[:16384],bool(error))
+            return key
+
+    def take_manual_result(self, token, key):
+        with self.lock:
+            item=self.manual_results.get(key)
+            if item is None or item[0]!=token:
+                return None
+            self.manual_results.pop(key,None)
+            if time.monotonic()>=item[1] or token not in self.data:
+                return None
+            return item[2:]
 
     def attempt(self, ip):
         # Bound both per-address and global authentication attempts.
@@ -3940,7 +3966,7 @@ if(shutdownDialog){
   step.textContent='Step 1 of 2 — Review the target.';
  }
  function open(value,button){
-  if(shutdownDialog.open||!value||opener.disabled)return;
+  if(shutdownDialog.open||sending||!value||opener.disabled)return;
   const option=Array.from(target.options).find(o=>o.value===value);
   if(!option)return;
   reset();trigger=button;form.elements.ip.value=value;
@@ -3980,7 +4006,7 @@ if(shutdownDialog){
  });
  form.addEventListener('submit',e=>{
   if(!shutdownDialog.open||sending||e.submitter!==submit||submit.disabled||submit.hidden||form.elements.review.value!=='yes'||!reviewedTarget||form.elements.ip.value!==reviewedTarget){e.preventDefault();return;}
-  sending=true;form.elements.confirm.value='yes';submit.disabled=true;
+  sending=true;form.elements.confirm.value='yes';submit.disabled=true;next.disabled=true;cancel.disabled=true;opener.disabled=true;
  });
 }
 function refreshUpsPicker(picker){
@@ -4336,6 +4362,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send(history_csv(data), attachment="ups-history.csv", plain=True)
             except (ValueError, OSError, KeyError, TypeError):
                 return self.send("History unavailable or request invalid", 503)
+        if path == "/manual-result":
+            query=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query,max_num_fields=1)
+            keys=query.get("id",[])
+            if set(query)!={"id"} or len(keys)!=1 or not re.fullmatch(r"[A-Za-z0-9_-]{32}",keys[0]):
+                return self.send("Invalid shutdown result reference",400)
+            outcome=self.server.sessions.take_manual_result(self.token(),keys[0])
+            if outcome is None:
+                return self.send("",303,location="/")
+            self.ui_result_page,message,error=outcome
+            return self.render_dashboard(csrf,message,error,result=message)
         if path == "/action":
             return self.send("", 303, location="/")
         if path != "/":
@@ -4452,6 +4488,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if action == "password":
                 self.server.sessions.clear()
                 return self.send(login_page("Password updated. Sign in again."), cookie=self.cookie(""))
+            if action == "manual_shutdown":
+                key=self.server.sessions.remember_manual_result(token,self.ui_result_page,result,False)
+                return self.send("",303,location="/manual-result?id="+key)
             return self.render_dashboard(csrf, result if isinstance(result, str) else "", result=result)
         except (ValueError, OSError, KeyError) as e:
             message = (
@@ -4461,6 +4500,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send(initial_password_page(csrf, message), 422)
             if action == "manual_shutdown":
                 message += " Check the host independently before sending another request."
+                key=self.server.sessions.remember_manual_result(token,self.ui_result_page,message,True)
+                return self.send("",303,location="/manual-result?id="+key)
             return self.render_dashboard(csrf, message, True)
 
 

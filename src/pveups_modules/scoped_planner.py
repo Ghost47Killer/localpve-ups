@@ -18,7 +18,10 @@ def scoped_plan(c, state, readings, clock, recovery_blocked=False):
     selected_groups = []
     for n in c["nodes"]:
         address = n["ip"]
-        ns = scopes.setdefault(address, dict(history={}, sent=previous, recovery=0))
+        inherited=previous
+        if isinstance(previous,dict) and isinstance(previous.get("delivery"),dict) and address not in previous["delivery"]:
+            inherited=None
+        ns = scopes.setdefault(address, dict(history={}, sent=inherited, recovery=0))
         if ns.get("authorization") != authorization:
             ns.update(history={}, recovery=0, recovery_since=None, recovery_last=None,
                       authorization=authorization, retry_blocked=True)

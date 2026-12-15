@@ -1897,14 +1897,15 @@ def coordinator_read(address):
 
 def coordinator_blocked(node):
     r = coordinator_read(node["ip"])
-    if r is None or r["recovered"]:
+    if r is None:
         return False
     receipt=evidence_receipt(CFG,coordinator_path(node["ip"]).name,r)
     if receipt is not None and receipt["release"] and receipt.get("release_enrollment")==node.get("enrollment_id"):
         return False
+    # Utility recovery of the former enrollment cannot authorize a replacement.
     if r.get("enrollment_id") != node.get("enrollment_id"):
         return True
-    return r["state"] not in COORDINATOR_DEFINITE
+    return not r["recovered"] and r["state"] not in COORDINATOR_DEFINITE
 
 
 def coordinator_feeds(config, node):
@@ -2242,14 +2243,25 @@ def legacy_target_evidence(config,node):
             # Deterministic synthetic identity preserves repeatable import.
             identity=hashlib.sha256(json.dumps([address,ref],sort_keys=True).encode()).hexdigest()[:32]
             candidates.append((identity,"automatic",{}))
+    # A pre-coordinator manual history can contain more than the latest
+    # operation. A missing current reservation is not proof it recovered.
+    # Only import records for the exact target; keep conflicting evidence held.
     latest=STATE/"manual-operation.json"
-    if os.path.lexists(latest):
-        record=operation_read(latest)
+    seen=set()
+    for path in [latest,*sorted(STATE.glob("manual-operation-*.json"))]:
+        if not os.path.lexists(path):
+            continue
+        record=operation_read(path)
         entry=record.get("nodes",{}).get(address)
         if isinstance(entry,dict):
             identity=record.get("id")
             operation_owner_path(identity)
-            candidates.append((identity,"manual",entry))
+            # Latest and archive may diverge after interruption. Keep both
+            # different outcomes rather than favoring an older accepted ACK.
+            signature=(identity,entry.get("state"),entry.get("enrollment_id"))
+            if signature not in seen:
+                candidates.append((identity,"manual",entry))
+                seen.add(signature)
     # Prefer ambiguity over certainty when the sources disagree. Definite
     # non-send is left to existing authorization and bounded retry rules.
     held=[(identity,mode,entry) for identity,mode,entry in candidates
@@ -3212,7 +3224,10 @@ def scoped_plan(c, state, readings, clock, recovery_blocked=False):
     selected_groups = []
     for n in c["nodes"]:
         address = n["ip"]
-        ns = scopes.setdefault(address, dict(history={}, sent=previous, recovery=0))
+        inherited=previous
+        if isinstance(previous,dict) and isinstance(previous.get("delivery"),dict) and address not in previous["delivery"]:
+            inherited=None
+        ns = scopes.setdefault(address, dict(history={}, sent=inherited, recovery=0))
         if ns.get("authorization") != authorization:
             ns.update(history={}, recovery=0, recovery_since=None, recovery_last=None,
                       authorization=authorization, retry_blocked=True)
