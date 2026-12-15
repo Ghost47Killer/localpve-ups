@@ -2026,6 +2026,9 @@ def coordinator_recover(config, readings, clock, epoch, sample_started=None, blo
             r=coordinator_read(n["ip"])
             if r is None or r["recovered"] or r["state"] in COORDINATOR_DEFINITE:
                 continue
+            receipt=evidence_receipt(CFG,coordinator_path(n["ip"]).name,r)
+            if receipt is not None and receipt["release"] and receipt.get("release_enrollment")==n.get("enrollment_id"):
+                continue
             if r.get("enrollment_id")!=n.get("enrollment_id"):
                 continue
             if r["state"]=="dispatching" and not operation_active({"id":r["operation_id"]}):
@@ -2144,7 +2147,7 @@ def acquire_automatic_batch(config, targets, busy, worker=None):
 def evidence_name(name):
     return isinstance(name,str) and bool(re.fullmatch(
         r"(?:manual-operation(?:-[0-9a-f]{32})?|automatic-operation-[0-9a-f]{32}|"
-        r"incident-evidence-[0-9a-f]{32}|incident|target-delivery-[0-9.]+|"
+        r"incident-evidence-[0-9a-f]{32}|target-delivery-[0-9.]+|"
         r"target-evidence-[0-9.]+-[0-9a-f]{32})\.json",name))
 
 
