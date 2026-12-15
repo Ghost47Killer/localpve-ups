@@ -132,3 +132,6 @@ python3 tools/test-browser-update.py
 python3 tools/test-telemetry-browser.py
 ```
 Use the full .github/workflows/lab-regression.yml as authoritative test matrix; browser tests need Playwright/Chromium and disposable firewall checks need the workflow environment. These are development tests; no live shutdown.
+
+
+Battery deadline tranche (#58 candidate): automatic native per-node deadlines are bounded by assigned-feed initial and fresh runtime estimates anchored to monotonic poll start; coordinated guest budgets use the same absolute sample clock and only tighten. Telemetry records boot identity and poll start; old snapshots without these fields are not used for fresh runtime tightening. Unknown runtime retains existing stage limit; explicit coordinated native fallback remains unchanged. No cross-poll persistence yet, no live deployment; exact-head regression and independent validation required.

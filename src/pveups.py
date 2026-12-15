@@ -1358,6 +1358,13 @@ def live_dispatch(c, deliver_one=deliver):
     def target(n):
         journal = c.get("_journal")
         deadline = c.get("_poweroff_deadline")
+        if c.get("_native_battery_limit") and deadline is not None:
+            initial = battery_cutoff(c, [n], c.get("_initial_readings", ()),
+                                     c.get("_sample_started"), 0)
+            current = latest_battery_cutoff(c, [n], 0)
+            for cutoff in (initial, current):
+                if cutoff is not None:
+                    deadline = min(deadline, cutoff)
         if deliver_one is not deliver:
             outcome = deliver_one(n)
         elif deadline is None:
@@ -1446,15 +1453,32 @@ def runtime_budget(c, nodes, readings, reserve):
     return cluster_budget(c, nodes, readings, reserve, node_policy, validate_reading)
 
 
-def latest_readings(c):
+def latest_runtime_sample(c):
     try:
         data = json.loads((STATE / "telemetry.json").read_text())
         age = time.time() - data["at"]
         if data.get("generation") == c.get("generation") and 0 <= age <= max(25, c["poll"] * 3 + 10):
-            return list(data["readings"].items())
+            started = data.get("sample_started")
+            now = time.monotonic()
+            if (data.get("boot_id") == coordinator_boot() and type(started) in (int, float)
+                    and 0 <= now - started):
+                return list(data["readings"].items()), started
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         pass
-    return []
+    return [], None
+
+
+def battery_cutoff(c, nodes, readings, sampled_at, reserve):
+    """Absolute monotonic limit; missing estimates never create extra time."""
+    if sampled_at is None:
+        return None
+    budget = runtime_budget(c, nodes, readings, reserve)
+    return None if budget is None else sampled_at + budget
+
+
+def latest_battery_cutoff(c, nodes, reserve):
+    readings, sampled_at = latest_runtime_sample(c)
+    return battery_cutoff(c, nodes, readings, sampled_at, reserve)
 
 
 # BEGIN MODULE deadlines.py
@@ -1519,8 +1543,10 @@ def coordinated_dispatch(c, name, nodes, readings=()):
     start = time.monotonic()
     reserve = spec.get("reserve", 60)
     limit = spec.get("deadline", 180)
-    budget = runtime_budget(c, nodes, readings or latest_readings(c), reserve)
-    end = guest_deadline(start, limit, budget, c.get("_batch_started") if readings else None)
+    initial = battery_cutoff(c, nodes, readings, c.get("_sample_started", c.get("_batch_started")), reserve)
+    end = start + limit
+    if initial is not None:
+        end = min(end, initial - POWEROFF_WINDOW)
     stage_end = c.get("_stage_deadline")
     if stage_end is not None:
         end = min(end, stage_end - POWEROFF_WINDOW)
@@ -1535,8 +1561,9 @@ def coordinated_dispatch(c, name, nodes, readings=()):
         return outcome("NOT SENT — coordinated preflight failed: receiver, membership, HA, quorum or controller placement")
     def refresh_deadline():
         nonlocal end
-        budget = runtime_budget(c, nodes, latest_readings(c), reserve)
-        end = tighten_guest_deadline(end, time.monotonic(), budget)
+        cutoff = latest_battery_cutoff(c, nodes, reserve)
+        if cutoff is not None:
+            end = min(end, cutoff - POWEROFF_WINDOW)
     refresh_deadline()
     def request(n):
         if journal:
@@ -1668,17 +1695,20 @@ def dispatch_stage(c, nodes, readings):
     now = time.monotonic()
     native_end = min(c.get("_stage_deadline", now + POWEROFF_WINDOW),
                      c.get("_stage_started", now) + POWEROFF_WINDOW)
+    native_config = dict(c, _poweroff_deadline=native_end,
+                         _native_battery_limit=c.get("authorization") is not None,
+                         _initial_readings=readings)
     if not groups:
-        return live_dispatch(dict(c, nodes=nodes, _poweroff_deadline=native_end))
+        return live_dispatch(dict(native_config, nodes=nodes))
     jobs = [(name, members) for name, members in groups.items()]
     if native:
         jobs.append(("", native))
     def run_group(job):
         name, members = job
-        return coordinated_dispatch(c, name, members, readings) if name else live_dispatch(dict(c, nodes=members, _poweroff_deadline=native_end))
+        return coordinated_dispatch(c, name, members, readings) if name else live_dispatch(dict(native_config, nodes=members))
     results = [result for batch in parallel(jobs, run_group) for result in batch]
     if local:
-        results.extend(live_dispatch(dict(c, nodes=local, _poweroff_deadline=native_end)))
+        results.extend(live_dispatch(dict(native_config, nodes=local)))
     return results
 
 
@@ -3376,7 +3406,8 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
         for name in selected_groups:
             if name in admitted_groups:
                 cluster_scopes[name]["sent"] = True
-    snapshot = dict(c, nodes=list(c["nodes"]), _batch_started=time.monotonic())
+    snapshot = dict(c, nodes=list(c["nodes"]), _batch_started=time.monotonic(),
+                    _sample_started=sample_started if sample_started is not None else clock)
     return launch_automatic(state, record, targets, mark,
                             lambda journal, admitted: dispatch_scopes(dict(snapshot, _journal=journal), admitted, readings),
                             worker, config=c, busy=recovery_blocked)
@@ -3683,7 +3714,8 @@ def monitor_loop(c, armed):
         readings = parallel(c["ups"], poll)
         now = time.time()
         save_state(
-            {"generation": c.get("generation"), "at": now, "readings": dict(readings)}, "telemetry.json"
+            {"generation": c.get("generation"), "at": now, "readings": dict(readings),
+             "sample_started": start, "boot_id": coordinator_boot()}, "telemetry.json"
         )
         for address, r in readings:
             if r is not None:
