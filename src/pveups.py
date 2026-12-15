@@ -1620,7 +1620,7 @@ def latest_runtime_sample(c):
 # BEGIN MODULE deadlines.py
 # SSH has an eight-second subprocess timeout. Three readiness checks, two
 # two-second pauses and a single poweroff request can consume 36 seconds.
-SSH_WINDOW = COORDINATED_SSH_WINDOW
+SSH_WINDOW = globals().get("COORDINATED_SSH_WINDOW", 8)
 POWEROFF_WINDOW = 36
 FINAL_BARRIER_WINDOW = 8
 
@@ -4094,7 +4094,7 @@ HISTORY_MAX_BYTES = 1024 * 1024 * 1024
 HISTORY_BASELINE_DAYS = 14
 HISTORY_BASELINE_UPS = 20
 HISTORY_INTERVAL = 60
-HISTORY_WINDOWS = (1, 6, 24, 168, 720, 2160)
+HISTORY_WINDOWS = (1, 6, 24, 168, 336, 720, 2160)
 HISTORY_POINTS = 720
 
 

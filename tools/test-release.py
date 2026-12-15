@@ -493,6 +493,7 @@ class Release(unittest.TestCase):
 
     def test_coordinated_minimum_deadline_configuration(self):
         nodes=[dict(node,cluster="lab"),dict(node,ip="192.0.2.31",cluster="lab",late_guests=True)]
+        self.assertEqual(c.SSH_WINDOW,c.COORDINATED_SSH_WINDOW)
         spec=dict(mode="coordinated",deadline=c.COORDINATED_MIN_DEADLINE-1,
                   reserve=60,fallback="hold",outside=True)
         cfg=dict(self.d,nodes=nodes,clusters={"lab":spec})

@@ -1,6 +1,6 @@
 # SSH has an eight-second subprocess timeout. Three readiness checks, two
 # two-second pauses and a single poweroff request can consume 36 seconds.
-SSH_WINDOW = COORDINATED_SSH_WINDOW
+SSH_WINDOW = globals().get("COORDINATED_SSH_WINDOW", 8)
 POWEROFF_WINDOW = 36
 FINAL_BARRIER_WINDOW = 8
 

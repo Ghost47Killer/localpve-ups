@@ -87,6 +87,33 @@ class HistoryTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_twenty_ups_transition_storm_retention(self):
+        # Worst nominal five-second sampling, including both endpoints.
+        now = 1800000000
+        span = 14 * 86400
+        addresses = ["192.0.2.%d" % x for x in range(1,21)]
+        store = h.HistoryStore(self.path)
+        try:
+            for day in range(14):
+                start = now - span + day * 86400
+                store.append(((at, address, "utility" if at % 10 == 0 else "battery",
+                               100, 60, 10, 119)
+                              for at in range(start,start+86400,5)
+                              for address in addresses),start+86399,14)
+            store.append(((now,address,"utility",100,60,10,119) for address in addresses),now,14)
+            self.assertEqual(store.db.execute("SELECT count(*) FROM samples").fetchone()[0],
+                             20*(span//5+1))
+            for address in (addresses[0],addresses[-1]):
+                result=h.history_read(self.path,address,336,now,retention=14)
+                self.assertEqual(result["diagnostics"]["address_oldest"],now-span)
+                self.assertTrue(result["rows"])
+                self.assertLessEqual(len(result["rows"]),h.HISTORY_POINTS+1)
+            # Prune the oldest five-second batch after the next transition.
+            store.append(((now+5,address,"battery",99,59,10,119) for address in addresses),now+5,14)
+            self.assertEqual(store.db.execute("SELECT min(at) FROM samples").fetchone()[0],now-span+5)
+        finally:
+            store.close()
+
     def test_recorded_timeline_keeps_short_transition_and_gap(self):
         store=h.HistoryStore(self.path)
         try:

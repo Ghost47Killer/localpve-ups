@@ -2,7 +2,7 @@
 import csv
 import io
 
-HISTORY_WINDOWS = (1, 6, 24, 168, 720, 2160)
+HISTORY_WINDOWS = (1, 6, 24, 168, 336, 720, 2160)
 
 
 def checked_history(data, address):

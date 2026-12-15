@@ -1157,7 +1157,7 @@ def request_notification_test(d, f, socket_factory=socket.socket):
 import csv
 import io
 
-HISTORY_WINDOWS = (1, 6, 24, 168, 720, 2160)
+HISTORY_WINDOWS = (1, 6, 24, 168, 336, 720, 2160)
 
 
 def checked_history(data, address):
@@ -3193,7 +3193,7 @@ def history_panel(s):
     out += '<p class="muted">Samples are collected once per minute and on power-source changes. Retention is capped at 6,000,000 samples across all UPS devices (14-day baseline for 20 UPS units). Exports contain bounded, downsampled readings, not interpolated data.</p>'
     for u in s.get("ups", []):
         out += '<h3>' + esc(u["name"]) + '</h3><div class="actions">'
-        for hours,label in ((1,"1 hour"),(6,"6 hours"),(24,"24 hours"),(168,"7 days"),(720,"30 days"),(2160,"90 days")):
+        for hours,label in ((1,"1 hour"),(6,"6 hours"),(24,"24 hours"),(168,"7 days"),(336,"14 days"),(720,"30 days"),(2160,"90 days")):
             query = urllib.parse.urlencode({"ip":u["ip"],"hours":hours})
             out += '<a href="/pveups-history-view?' + esc(query) + '">' + label + ' graph</a> '
         out += '</div>'
@@ -3831,7 +3831,7 @@ function render(d){
  const startup=t.startup_reconciliation;
  set('startup-reconciliation',d.monitor&&startup&&Number.isFinite(startup.elapsed_ms)?'Last startup evidence reconciliation: '+(startup.elapsed_ms/1000).toFixed(3)+' s · '+timeText(startup.at):'Startup reconciliation timing unavailable.');
  const ops=document.getElementById('operation-progress');
- if(ops){ops.replaceChildren();const j=d.manual_job;if(j&&!['idle','disabled'].includes(j.state)){add(ops,'h3','Manual worker · '+String(j.state).replaceAll('_',' '));add(ops,'p',(j.target||'')+' · '+timeText(j.at)+' · completion is not physical verification','muted');}for(const [label,op] of [['Manual',t.manual_operation],['Automatic',t.automatic_operation]]){if(!op)continue;add(ops,'h3',label+' · '+(op.status==='running'?'Last reported running':op.status||'Latest incident')+' · '+timeText(op.updated||op.at));for(const [a,n] of Object.entries(op.nodes||{})){const row=add(ops,'div','','settingsrow');add(row,'span',(n.name||a)+' · '+a);add(row,'strong',String(n.state||'unknown').replaceAll('_',' '));}}if(!ops.children.length)add(ops,'p','No recent operation loaded.','muted');}
+ if(ops){ops.replaceChildren();const j=d.manual_job;if(j&&!['idle','disabled'].includes(j.state)){add(ops,'h3','Manual worker · '+String(j.state).replaceAll('_',' '));add(ops,'p',(j.target||'')+' · '+timeText(j.at)+' · completion is not physical verification','muted');}for(const [label,op] of [['Manual',t.manual_operation],['Automatic',t.automatic_operation]]){if(!op)continue;add(ops,'h3',label+' · '+(op.status==='running'?'Last reported running':op.status||'Latest incident')+' · '+timeText(op.updated||op.at));for(const [a,n] of Object.entries(op.nodes||{})){const row=add(ops,'div','','settingsrow');add(row,'span',(n.name||a)+' · '+a);add(row,'strong',String(n.state||'unknown').replaceAll('_',' '));const raw=typeof n.result==='string'?n.result:'';const labels=[['receiver request lock busy','Receiver request lock busy'],['receiver recorded an uncertain outcome','Receiver recorded an uncertain outcome'],['receiver rejected request','Receiver rejected request; inspect clock, ledger and policy'],['SSH transport failed or timed out','SSH transport failed or timed out'],['capability or SSH unavailable','Readiness check failed'],['shutdown request deadline expired','Request deadline expired'],['coordinated preflight failed','Coordinated preflight failed'],['guest shutdown incomplete','Guest verification incomplete'],['physical poweroff unverified','Accepted; physical poweroff unverified']];const diagnostic=labels.find(([key])=>raw.includes(key));if(diagnostic||n.state==='uncertain'){const details=add(ops,'p',diagnostic?diagnostic[1]:'Delivery outcome uncertain','muted small');if(n.state==='uncertain')add(details,'span',' — verify independently; no automatic retry.');}}}if(!ops.children.length)add(ops,'p','No recent operation loaded.','muted');}
  set('online-count',online+' / '+d.ups.length);set('monitor-mode',d.monitor?'Active':'Stopped');
  note.textContent=d.monitor?'Poll interval '+d.poll+' s · Dashboard refresh 5 s · Last poll '+(fresh?timeText(t.at):Number.isFinite(age)?'stale / clock anomaly ('+age.toFixed(1)+' s)':'waiting for valid telemetry'):'Monitoring stopped. Start UPS monitoring to see live data.';
 }
