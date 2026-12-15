@@ -36,6 +36,8 @@ A single active, dedicated Debian 13 controller (VM outside the protected coordi
 
 ## Latest P0 tranche
 
+P0 migration filesystem tranche: concrete private disposable host-tree adapter uses the actual managed relative paths and generated receiver artifacts. Binds exact original bytes/modes and candidate hashes to an enrollment digest; persists backup, revokes the key before changes, atomically replaces the existing sudo rule (never two rules), checks ownership/link/mode, requires guard/drain/verification callbacks, restores original files without deleting the v2 ledger. Eight regression cases cover real temporary-file transitions, partial stage rollback, denied checks, tampering, unsafe links and live-root refusal. Full CI required. Live host adapter, controller interlock, real SSH/sudo and removal still pending; the fixture deliberately refuses / and has no CLI. No runtime or production changes.
+
 P0 receiver migration sequencing tranche: added a standalone, non-deployed migration coordinator with private fsynced phase journal, nonblocking exclusive lock, explicit identity-bound rollback, and ordered backup/revoke/drain/stage/verify/enable callbacks. Five local tests use an inert host adapter and real temporary files; interruption scenarios do not replay migration. The actual host filesystem/SSH adapter, controller maintenance lease, safe re-enrollment/removal, ledger reconciliation and disposable VM tests remain mandatory. No runtime bundles, installer pins, live hosts or production channel changed.
 
 Baseline exact-head push and PR regressions completed successfully at ff71fd98 (49605028032 and 49605042833); new commit requires its own regression.
