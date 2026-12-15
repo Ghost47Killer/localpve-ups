@@ -799,6 +799,22 @@ def protection_confirmation(s, message):
     )
 
 
+def topology_simulation_panel(csrf,s):
+    if not s.get("ups") or not s.get("nodes"):
+        return ""
+    fields = '<p class="muted">Configure three synthetic power phases. This uses saved UPS-to-node assignments, AND/OR, thresholds, elapsed battery time, recovery and cluster/stage ordering. It does not contact any equipment.</p>'
+    for index,(title,duration,default) in enumerate((("Initial utility",15,"utility"),("Outage",90,"battery"),("Recovery",300,"utility"))):
+        fields += '<h3>'+title+'</h3><div class="grid">'
+        fields += field("duration"+str(index),"Duration (seconds; 5–3600)",duration,"number")
+        fields += field("charge"+str(index),"Synthetic battery charge (%)",20,"number")
+        fields += field("runtime"+str(index),"Synthetic runtime (minutes)",5,"number")
+        for u in s["ups"]:
+            fields += select("feed"+str(index)+"_"+u["ip"],u["name"]+" · "+u["ip"],
+                [("utility","Utility"),("battery","Battery"),("low","Low battery alarm"),("unknown","Unreachable")],default)
+        fields += '</div>'
+    return '<section class="test-card"><h2>Configured topology simulation</h2>'+form(csrf,"topology_simulation",fields,"Simulate topology")+'</section>'
+
+
 def testing_panel(csrf, s):
     scenarios = [
         ("normal", "Normal utility power"),
@@ -867,6 +883,7 @@ def testing_panel(csrf, s):
         + form(csrf, "testing_run", hidden("scenario", "all"), "Run all simulations", "secondary", True)
         + "</div></section>"
     )
+    p += topology_simulation_panel(csrf, s)
     p += '<section class="test-card"><h2>Connection tests</h2>' + local_control(
         csrf, "test_ups_all", "", "Test all UPS", "secondary", True, not s["ups"]
     )
@@ -1276,6 +1293,13 @@ def perform(action, f):
             fail("Current administrator password required to disable protection.")
         save_config(d)
         return "Automatic protection disabled. Monitoring preference preserved."
+    if action == "topology_simulation":
+        phases = []
+        for index in range(3):
+            k = str(index)
+            phases.append(dict(duration=c.number(f["duration"+k],5,3600), charge=c.number(f["charge"+k],0,100),
+                runtime=c.number(f["runtime"+k],0,10080), feeds={u["ip"]:f["feed"+k+"_"+u["ip"]] for u in d["ups"]}))
+        return testing_save([c.simulate_topology(d, phases)])
     if action == "testing_run":
         return testing_action(c, d, f)
     if action == "testing_history":
@@ -2542,7 +2566,7 @@ def ui_action_route(action, requested=""):
     if action in allowed:
         return requested if requested in allowed[action] else allowed[action][0]
     for route, actions in [
-        ("testing", ("testing_run", "testing_history", "manual_shutdown")),
+        ("testing", ("testing_run", "testing_history", "manual_shutdown", "topology_simulation")),
         ("events", ("logs",)),
         ("ups", ("save_ups", "remove_ups")),
         ("nodes", ("save_node", "save_assignments", "remove_node", "enroll", "download_cleanup", "pin", "save_cluster", "remove_cluster", "verify_cluster")),

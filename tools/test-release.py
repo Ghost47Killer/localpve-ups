@@ -856,6 +856,29 @@ class Release(unittest.TestCase):
         self.assertIn("Export CSV",w.history_page(data,24))
         self.assertIn("No samples",w.history_page(dict(data,rows=[]),24))
 
+    def test_topology_simulator_respects_redundant_feeds_and_rearm(self):
+        second=dict(ups,ip="192.0.2.11")
+        a=dict(node,ups_policy="all",ups_ips=[ups["ip"],second["ip"]])
+        self.d.update(ups=[ups,second],nodes=[a],recovery_seconds=0)
+        def phase(left,right,duration=20):
+            return dict(duration=duration,charge=10,runtime=5,feeds={ups["ip"]:left,second["ip"]:right})
+        out=c.simulate_topology(self.d,[phase("battery","utility")])
+        self.assertIn("Total simulated shutdown batches: 0",out["events"][-1])
+        out=c.simulate_topology(self.d,[phase("battery","battery"),phase("utility","utility"),phase("battery","battery")])
+        self.assertIn("Total simulated shutdown batches: 2",out["events"][-1])
+        self.assertTrue(any("rearmed:" in e for e in out["events"]))
+        self.assertFalse((self.tmp/"incident.json").exists())
+        c.ssh.assert_not_called()
+        c.sp.run.assert_not_called()
+
+    def test_topology_simulation_cluster_members_share_stage(self):
+        b=dict(node,ip="192.0.2.31",cluster="lab",policy_mode="disabled")
+        a=dict(node,cluster="lab")
+        self.d.update(nodes=[a,b],clusters={"lab":dict(mode="coordinated",stage=3)})
+        report=c.simulate_topology(self.d,[dict(duration=20,charge=10,runtime=5,feeds={ups["ip"]:"battery"})])
+        self.assertTrue(any(e.startswith("Stage 3:") and a["ip"] in e and b["ip"] in e for e in report["events"]))
+        c.ssh.assert_not_called()
+
     def test_module_bundle_matches_authoring_sources(self):
         import runpy
         builder = runpy.run_path("tools/build-modules.py")
@@ -863,7 +886,7 @@ class Release(unittest.TestCase):
         self.assertEqual(builder["bundled"](source), source)
         web_source = Path("src/pveups-web.py").read_text()
         self.assertEqual(builder["bundled"](web_source, builder["WEB_NAMES"]), web_source)
-        for name in ("configuration", "decision", "delivery", "health", "state", "cluster", "topology", "operations", "stages", "deadlines", "notifications", "notification_events", "notification_policy", "notification_admin", "history", "history_view"):
+        for name in ("configuration", "decision", "delivery", "health", "state", "cluster", "topology", "operations", "stages", "deadlines", "notifications", "notification_events", "notification_policy", "notification_admin", "history", "history_view", "scoped_planner", "simulator"):
             module("src/pveups_modules/" + name)
 
     def test_configurable_stages_keep_cluster_together_and_controller_last(self):
