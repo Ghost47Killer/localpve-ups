@@ -1,6 +1,6 @@
 # Optional services — development candidate
 
-**Do not deploy this branch to production.** The runtime version/channel has not yet been promoted. These instructions describe the staged development contract, not a released installation path. Complete exact-head regression, independent security review and disposable Debian 13 VM acceptance first.
+**Development only.** These procedures apply to v1.0.3 on main. The approved production channel remains v0.5.4. Complete exact-head regression, independent security review and disposable Debian 13 VM acceptance first.
 
 ## Security boundary
 

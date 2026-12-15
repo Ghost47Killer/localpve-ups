@@ -23,6 +23,10 @@ PVEUPS monitors network UPS devices from a dedicated Debian 13 controller and re
 
 ## Documentation
 
+- [Milestones and remaining scope](docs/PROJECT-ROADMAP.md) · [Prior audits and remediation](docs/CODEX-REMEDIATION-V1.0.3.md)
+- [UPS profiles and telemetry](docs/UPS-RUNTIME-COMPATIBILITY.md) · [Incident evidence](docs/INCIDENT-RECONCILIATION.md)
+- [Receiver migration and retirement](docs/RECEIVER-V2-MIGRATION.md) · [Optional services and trust rotation](docs/OPTIONAL-SERVICES.md)
+
 - [Installation and password recovery](docs/INSTALL.md)
 - [Migration, updater and rollback](docs/LOCAL-APPLIANCE.md)
 - [Monitoring and protection](docs/UPS-ONLY.md)
@@ -30,9 +34,9 @@ PVEUPS monitors network UPS devices from a dedicated Debian 13 controller and re
 - [Host cleanup script](tools/pveups-host-cleanup.sh)
 - [Security boundaries](docs/SECURITY.md) · [Engineering audit (historical baseline)](docs/AUDIT.md)
 - [Physical acceptance checklist](docs/VALIDATION.md) · [Changelog](CHANGELOG.md)
-- [Current developer/Codex handoff](ai/ACTIVE-HANDOFF.md) · [GitHub Actions](https://github.com/Ghost47Killer/localpve-ups/actions) · [Operator controls PR #2](https://github.com/Ghost47Killer/localpve-ups/pull/2)
+- [Current developer/Codex handoff](ai/ACTIVE-HANDOFF.md) · [GitHub Actions](https://github.com/Ghost47Killer/localpve-ups/actions)
 
-The fresh-install and launcher-bootstrap guides select the exact current passing main revision. Existing v1.0.0–1.0.2 launchers hardcode older targets: replace them once using the verified launcher bootstrap before updating to v1.0.3. This draft branch is not the approved deployment channel. Development updates require a successful exact-main push regression. Never bypass this gate; keep real addresses, credentials, keys, enrollment scripts and backups private.
+The fresh-install and launcher-bootstrap guides select the exact current passing main revision. Existing v1.0.0–1.0.2 launchers hardcode older targets: replace them once using the verified launcher bootstrap before updating to v1.0.3. Main carries development work. Development updates require a successful exact-main push regression. Never bypass this gate; keep real addresses, credentials, keys, enrollment scripts and backups private.
 
 ## Repository layout
 

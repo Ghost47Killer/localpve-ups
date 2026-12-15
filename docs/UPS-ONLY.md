@@ -2,7 +2,7 @@
 
 ## Monitoring
 
-From Dashboard choose **+ Add UPS**. Enter the device name, IPv4, optional brand and location, SNMP version and UDP port (default 161). Use read-only access to the standard UPS-MIB. The controller polls up to 16 UPS devices. Optional voltage and load OIDs may be unavailable.
+From Dashboard choose **+ Add UPS**. Enter the device name, IPv4, optional brand and location, SNMP version and UDP port (default 161). The controller polls up to 20 UPS devices. Use read-only access. Standard RFC 1628 is the default. See [UPS profiles](UPS-RUNTIME-COMPATIBILITY.md) for explicit APC and CyberPower candidates. Optional voltage and load OIDs may be unavailable.
 
 | Profile | Required fields | Security |
 | --- | --- | --- |

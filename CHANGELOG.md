@@ -1,6 +1,11 @@
 # Changelog
 
-## 1.0.3 — development candidate, not released
+## 1.0.3 — development on main, unreleased
+
+- Merged reliability work (#7), the operator workspace (#8) and the partial lifecycle, simulation and device milestones (#9). Closed #6 as superseded without merging it.
+- Added dependency and stage views, operation diagnostics, history zoom and pan, bounded raw CSV pages, synthetic delivery outcomes and a scoped read-only HTTPS monitoring API.
+- Added optional worker and notification runtime removal, serialized receiver maintenance and retirement, and resumable dual-signed trust rotation.
+- Added explicit APC PowerNet and CyberPower candidate profiles and read-only discovery. Standard RFC 1628 remains the default.
 
 - Shared manual/automatic incident reconciliation, independent shutdown scopes, durable evidence retention, bounded receiver deadlines, late cluster verification, signed update recovery and console receiver lifecycle tools.
 - Twenty UPS devices, 32 nodes, 14-day default telemetry history, six-million-row budget, bounded storage headroom and graph/export improvements.

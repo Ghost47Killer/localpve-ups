@@ -1,6 +1,10 @@
-# UPS Control / PVEUPS v1.0.2 — consolidated handoff
+# Historical development log
 
-## Status and source of truth
+For current work see the [active handoff](ACTIVE-HANDOFF.md). Branch names, release status and pending work below describe earlier checkpoints.
+
+## v1.0.2 handoff
+
+### Status at that checkpoint
 
 Main is the integration source. PR #2 merged operator controls at 35b16ae, with a passing pre-merge application regression. v1.0.2 is the version refresh of that consolidated implementation; it includes migration compatibility from v1.0.1 and a verified replacement launcher. A follow-up audit found the initial v1.0.2 launcher still rejected target index 22; the corrected runtime guard and self-test now share a helper. Fresh installs select development updates and refuse a conflicting home launcher. Existing initial v1.0.2 installations need the verified launcher bootstrap too. Check the exact-main GitHub Actions result before deployment. The approved production channel is still 0.5.4. Physical acceptance and independent Codex audit are outstanding. Do not promote the channel based on CI alone.
 

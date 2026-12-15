@@ -13,7 +13,7 @@ The production channel remains at **0.5.4** until physical acceptance. To explic
 
 The launcher validates ordered version history, a 40-character commit, successful push workflow and checksums from that commit. It closes download access before migration. Historical migrations in [updates](../updates/) remain available for local versions from 0.3.2 through 0.5.4. Upgrade and verify the old appliance at 0.5.4 before moving to 1.0.3. Future production releases must include a complete payload and a migration that explicitly supports their incoming versions.
 
-## One-time v1.0.0 / v1.0.1 launcher bootstrap
+## One-time launcher bootstrap for v1.0.0–v1.0.2
 
 The launcher below is fetched from the exact current passing main commit and checked against its manifest. It supports v1.0.3 and same-version synchronization. All existing v1.0.0–1.0.2 launchers must be replaced first; do not run their older version-selection logic against the new main payload. Fresh installs from the corrected candidate already select the development channel.
 
