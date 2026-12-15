@@ -17,7 +17,49 @@ import sys
 import tempfile
 import time
 
-VERSION = "1.0.2"
+# BEGIN MODULE runtime_clock.py
+"""One controller clock provider for decision, transport and durable evidence.
+
+Production uses system time dynamically. Test injection is process-local and
+not a configuration or web input. Monotonic values never cross machines;
+wall time is used for persisted timestamps and receiver wire expiry.
+"""
+import time
+
+
+class RuntimeClock:
+    def __init__(self, *, wall=None, monotonic=None, sleep=None):
+        self._wall = wall
+        self._mono = monotonic
+        self._sleep = sleep
+
+    def wall(self):
+        return (self._wall if self._wall is not None else time.time)()
+
+    def monotonic(self):
+        return (self._mono if self._mono is not None else time.monotonic)()
+
+    def sleep(self, seconds):
+        return (self._sleep if self._sleep is not None else time.sleep)(seconds)
+
+
+RUNTIME_CLOCK = RuntimeClock()
+
+
+def runtime_wall():
+    return RUNTIME_CLOCK.wall()
+
+
+def runtime_monotonic():
+    return RUNTIME_CLOCK.monotonic()
+
+
+def runtime_sleep(seconds):
+    return RUNTIME_CLOCK.sleep(seconds)
+# END MODULE runtime_clock.py
+
+
+VERSION = "1.0.3"
 APP = Path("/usr/local/libexec/pveups.py")
 CFG = Path("/etc/pveups")
 STATE = Path("/var/lib/pveups")
@@ -272,6 +314,24 @@ def load():
     return c
 
 
+# BEGIN MODULE configuration.py
+import re
+
+# Two bounded read-only SSH queries for each membership preflight, two
+# guest groups (request + status), late and final membership checks, final
+# verification, and a twelve-second scheduling allowance. Poweroff has a
+# separate reserved window and is not included in the guest deadline.
+COORDINATED_SSH_WINDOW = 8
+COORDINATED_MIN_DEADLINE = 11 * COORDINATED_SSH_WINDOW + 12
+
+
+def _configuration_number(value, low, high):
+    result = int(value)
+    if not low <= result <= high:
+        raise RuntimeError(f"Value must be between {low} and {high}.")
+    return result
+
+
 def cluster_settings(c, name):
     value = c.get("clusters", {}).get(name, "independent")
     if value == "independent":
@@ -287,40 +347,66 @@ def valid_cluster_name(name):
     return isinstance(name, str) and name == name.strip() and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}", name))
 
 
+UPS_THRESHOLD_FIELDS = {"charge": (1,100), "runtime": (1,120), "max_battery_seconds": (0,86400)}
+
+
+def validate_ups_thresholds(u):
+    values = u.get("thresholds", {})
+    if not isinstance(values, dict) or not set(values) <= set(UPS_THRESHOLD_FIELDS):
+        raise RuntimeError("Invalid per-UPS thresholds.")
+    for key,value in values.items():
+        low,high = UPS_THRESHOLD_FIELDS[key]
+        if type(value) is not int or not low <= value <= high:
+            raise RuntimeError("Invalid per-UPS " + key + " threshold.")
+    return values
+
+
 def validate_scopes(c):
     clusters = c.get("clusters", {})
     if not isinstance(clusters, dict) or len(clusters) > 32:
-        fail("Invalid cluster inventory.")
+        raise RuntimeError("Invalid cluster inventory.")
     for name, mode in clusters.items():
         if not valid_cluster_name(name):
-            fail("Cluster ID/name must be 1–40 letters, digits, spaces, dots, hyphens or underscores; start with a letter or digit.")
+            raise RuntimeError("Cluster ID/name must be 1–40 letters, digits, spaces, dots, hyphens or underscores; start with a letter or digit.")
         spec = cluster_settings(c, name)
         if not isinstance(spec, dict) or spec.get("mode") not in ("independent", "coordinated"):
-            fail("Unsupported cluster mode.")
-        number(spec.get("deadline", 180), 30, 240)
-        number(spec.get("reserve", 60), 30, 300)
+            raise RuntimeError("Unsupported cluster mode.")
+        minimum = COORDINATED_MIN_DEADLINE if spec["mode"] == "coordinated" else 30
+        _configuration_number(spec.get("deadline", 180), minimum, 240)
+        _configuration_number(spec.get("reserve", 60), 30, 300)
+        if type(spec.get("stage", 1)) is not int or not 1 <= spec.get("stage", 1) <= 8:
+            raise RuntimeError("Invalid coordinated cluster shutdown stage.")
         if spec.get("fallback", "hold") not in ("hold", "native") or type(spec.get("outside", False)) is not bool:
-            fail("Invalid cluster deadline policy.")
+            raise RuntimeError("Invalid cluster deadline policy.")
+    for u in c["ups"]:
+        validate_ups_thresholds(u)
     ups = {u["ip"] for u in c["ups"]}
     for n in c["nodes"]:
+        protocol = n.get("receiver_protocol", 1)
+        if type(protocol) is not int or protocol not in (1, 2):
+            raise RuntimeError("Invalid receiver protocol.")
         cluster = n.get("cluster", "")
         if not isinstance(cluster, str) or (cluster and cluster not in clusters):
-            fail("Unknown cluster.")
+            raise RuntimeError("Unknown cluster.")
         if type(n.get("late_guests", False)) is not bool:
-            fail("Invalid guest dependency setting.")
+            raise RuntimeError("Invalid guest dependency setting.")
         if cluster and cluster_mode(c, cluster) == "coordinated" and n.get("local"):
-            fail("Coordinated mode requires the active controller outside the protected cluster.")
+            raise RuntimeError("Coordinated mode requires the active controller outside the protected cluster.")
+        if type(n.get("stage", 1)) is not int or not 1 <= n.get("stage", 1) <= 8:
+            raise RuntimeError("Invalid node shutdown stage.")
+        if n.get("ups_policy", "any") not in ("any", "all"):
+            raise RuntimeError("Invalid UPS dependency policy.")
         mode = n.get("policy_mode", "global")
         if mode not in ("global", "custom", "disabled"):
-            fail("Invalid node policy mode.")
+            raise RuntimeError("Invalid node policy mode.")
         selected = n.get("ups_ips", [])
         if not isinstance(selected, list) or any(not isinstance(a, str) for a in selected):
-            fail("Invalid UPS assignment.")
+            raise RuntimeError("Invalid UPS assignment.")
         if len(set(selected)) != len(selected) or not set(selected) <= ups:
-            fail("Node UPS assignments must refer to configured UPS units.")
+            raise RuntimeError("Node UPS assignments must refer to configured UPS units.")
         if mode == "custom":
-            number(n["charge"], 1, 100)
-            number(n["runtime"], 1, 120)
+            _configuration_number(n["charge"], 1, 100)
+            _configuration_number(n["runtime"], 1, 120)
     return c
 
 
@@ -334,24 +420,26 @@ def protection_targets(c):
 
 def scoped_config(c):
     return bool(c.get("clusters")) or any(
-        n.get("policy_mode", "global") != "global" or n.get("ups_ips")
+        n.get("policy_mode", "global") != "global" or n.get("ups_ips") or n.get("ups_policy", "any") != "any"
         for n in c["nodes"]
     )
 
 
 def node_policy(c, n):
     selected = set(n.get("ups_ips", []))
-    policy = dict(c)
+    policy = dict(c, ups_policy=n.get("ups_policy", "any"))
     if n.get("policy_mode") == "custom":
-        policy.update(charge=n["charge"], runtime=n["runtime"])
+        policy.update(charge=n["charge"], runtime=n["runtime"], _node_threshold_override=True)
     return policy, selected
+# END MODULE configuration.py
+
 
 
 def validate(c):
     if not c["ups"] or not c["nodes"]:
         fail("At least one UPS and one node required.")
-    if len(c["ups"]) > 16 or len(c["nodes"]) > 32:
-        fail("Limit: 16 UPS / 32 nodes.")
+    if len(c["ups"]) > 20 or len(c["nodes"]) > 32:
+        fail("Limit: 20 UPS / 32 nodes.")
     for xs in (c["ups"], c["nodes"]):
         ids = [ip(x["ip"]) for x in xs]
         if len(set(ids)) != len(ids):
@@ -365,6 +453,12 @@ def validate(c):
     number(c["runtime"], 1, 120)
     number(c["confirm"], 2, 10)
     number(c["loss_timeout"], 0, 3600)
+    number(c.get("recovery_seconds", 0), 0, 3600)
+    number(c.get("max_battery_seconds", 0), 0, 86400)
+    number(c.get("health_interval", 3600), 0, 86400)
+    number(c.get("history_days", 0), 0, 90)
+    if 0 < c.get("health_interval", 3600) < 900:
+        fail("Health interval must be zero or at least 900 seconds.")
     if 0 < c["loss_timeout"] < 30:
         fail("Loss timeout must be zero or at least 30 s.")
     for u in c["ups"]:
@@ -966,28 +1060,11 @@ def read_ups(u):
     return validate_reading(r)
 
 
-def validate_reading(r):
-    if not isinstance(r, dict) or any(type(r.get(k)) is not int for k in OIDS):
-        fail("Invalid UPS reading.")
-    if (
-        r["battery_status"] not in (2, 3, 4)
-        or r["source"] not in (1, 2, 3, 4, 5, 6, 7)
-        or not 0 <= r["charge"] <= 100
-        or not 0 <= r["runtime"] <= 10080
-        or r["seconds"] < 0
-    ):
-        fail("Invalid UPS reading.")
-    if r["source"] == 1:
-        fail("Unknown UPS output source.")
-    if r["source"] == 3 and r["seconds"] > 0:
-        fail("Inconsistent utility-power reading.")
-    return r
 
 
 def ssh(n, command):
-    if command not in ("check", "capabilities-v1", "pveups-denial-check", "", POWER,
-                       "cluster-capabilities-v1", "cluster-info-v1", "guest-status-v1", "guest-stop-v1"):
-        fail("Invalid SSH request.")
+    if not allowed_receiver_command(n, command):
+        fail("Invalid SSH request for selected receiver protocol.")
     a = ip(n["ip"])
     args = [
         "/usr/bin/ssh",
@@ -1041,6 +1118,82 @@ def parallel(items, fn):
         return list(ex.map(fn, items))
 
 
+# BEGIN MODULE receiver_client.py
+"""Explicit v2 receiver client; no fallback to the old power commands."""
+import math
+import re
+import secrets
+import time
+
+V2_CLOCK_SKEW = 5
+V2_TTL = 15
+
+
+def receiver_protocol(node):
+    value=node.get("receiver_protocol",1)
+    if type(value) is not int or value not in (1,2):
+        raise ValueError("Invalid receiver protocol.")
+    return value
+
+
+def allowed_receiver_command(node, command):
+    """Closed transport vocabulary. V2 never sends the legacy power verbs."""
+    version = receiver_protocol(node)
+    if not isinstance(command, str):
+        return False
+    if command in ("check", "capabilities-v1", "pveups-denial-check", "",
+                   "cluster-capabilities-v1", "cluster-info-v1", "guest-status-v1"):
+        return True
+    if version == 1:
+        return command in ("pveups-poweroff-v1", "guest-stop-v1")
+    if command == "capabilities-v2":
+        return True
+    match = re.fullmatch(r"pveups-v2 (poweroff|guest-stop) [0-9a-f]{32} ([0-9]{1,12}) ([0-9]{1,12})", command)
+    return bool(match and 1 <= int(match[3])-int(match[2]) <= 30)
+
+
+def v2_capability(node, transport, clock=None):
+    clock=time.time if clock is None else clock
+    start=clock()
+    try:
+        result=transport(node,"capabilities-v2")
+    except Exception:
+        return False
+    end=clock()
+    if not isinstance(result,tuple) or len(result)!=2 or result[0]!=0 or not isinstance(result[1],str):
+        return False
+    match=re.fullmatch(r"PVEUPS_CAP_GRACEFUL_V2 ([0-9]{1,12})",result[1])
+    return bool(match and 0<=end-start<=10 and start-V2_CLOCK_SKEW<=int(match[1])<=end+V2_CLOCK_SKEW)
+
+
+def power_wire(node,command,deadline=None,*,clock=None,monotonic=None,token=secrets.token_hex):
+    clock=time.time if clock is None else clock
+    monotonic=time.monotonic if monotonic is None else monotonic
+    if receiver_protocol(node)==1 or command not in ("pveups-poweroff-v1","guest-stop-v1"):
+        return command
+    ttl=V2_TTL
+    if deadline is not None:
+        # Allow for clock uncertainty before a remote execution cutoff.
+        ttl=min(ttl,math.floor(deadline-monotonic()-V2_CLOCK_SKEW))
+    if ttl<1:
+        return None
+    issued=int(clock())
+    if not 0<=issued<10**12-30:
+        return None
+    ident=token(16)
+    if not re.fullmatch(r"[0-9a-f]{32}",ident):
+        raise ValueError("Invalid request identity.")
+    verb="poweroff" if command=="pveups-poweroff-v1" else "guest-stop"
+    return f"pveups-v2 {verb} {ident} {issued} {issued+ttl}"
+
+
+def accepted_power(node,result,guest=False):
+    if receiver_protocol(node)==2:
+        return result==(0,"PVEUPS_V2_ACCEPTED")
+    return result==(0,"PVEUPS_GUEST_STOP_ACCEPTED_V1" if guest else "PVEUPS_ACCEPTED_V1")
+# END MODULE receiver_client.py
+
+
 POWER = "pveups-poweroff-v1"
 CAPABILITY = "PVEUPS_CAP_GRACEFUL_V1"
 
@@ -1051,8 +1204,12 @@ def verify_node(n):
         return "unverified"
     if ssh(n, "check") != (0, "PVEUPS_CHECK_SAFE"):
         return "unverified"
-    result = ssh(n, "capabilities-v1")
     denied = (126, "PVEUPS_REJECTED")
+    if receiver_protocol(n) == 2:
+        if not v2_capability(n, ssh, clock=runtime_wall) or ssh(n, "capabilities-v1") != denied:
+            return "unverified"
+        return "live" if all(ssh(n, probe) == denied for probe in ("pveups-denial-check", "")) else "unverified"
+    result = ssh(n, "capabilities-v1")
     if result not in ((0, CAPABILITY), denied):
         return "unverified"
     for probe in ("pveups-denial-check", ""):
@@ -1061,17 +1218,25 @@ def verify_node(n):
     return "legacy" if result == denied else "live"
 
 
-def guarded_request(n, authorization, command):
+def guarded_request(n, authorization, command, *, deadline=None):
     import fcntl
 
+    if receiver_maintenance_active():
+        return None
     # Hold the enrollment inode through the single bounded POWER call.
     if not keypath(n["ip"]).exists():
         return None
     with keypath(n["ip"]).open("rb") as key:
-        fcntl.flock(key, fcntl.LOCK_SH)
+        try:
+            fcntl.flock(key, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # Enrollment removal or replacement owns the inode. Do not wait
+            # indefinitely or dispatch against an operation in progress.
+            return None
         current = json.loads((CFG / "config.json").read_text())
         if (
-            (CFG / ".removal").exists()
+            receiver_maintenance_active()
+            or (CFG / ".removal").exists()
             or n not in current["nodes"]
             or not os.path.samestat(os.fstat(key.fileno()), keypath(n["ip"]).stat())
             or (
@@ -1080,39 +1245,253 @@ def guarded_request(n, authorization, command):
             )
         ):
             return None
-        return ssh(n, command)
+        if deadline is not None and not time_for_request(deadline, runtime_monotonic()):
+            return None
+        wire = power_wire(n, command, deadline, clock=runtime_wall, monotonic=runtime_monotonic)
+        if wire is None:
+            return None
+        return ssh(n, wire)
 
 
-def guarded_power(n, authorization):
-    return guarded_request(n, authorization, POWER)
+def guarded_power(n, authorization, *, deadline=None):
+    if deadline is None:
+        return guarded_request(n, authorization, POWER)
+    if not time_for_request(deadline, runtime_monotonic()):
+        return "deadline"
+    result = guarded_request(n, authorization, POWER, deadline=deadline)
+    if result is None and not time_for_request(deadline, runtime_monotonic()):
+        return "deadline"
+    return result
 
 
-def deliver(n, authorization=None):
-    # First recheck capability over pinned SSH, even after successful enrollment.
-    # The last step is deliberately outside every retry loop.
+# BEGIN MODULE delivery.py
+def check_receiver(n, ssh, capability, sleep, attempts=3, can_probe=None):
+    """Read-only capability retries. Never send a power-changing request."""
+    if n.get("receiver") != "live" or not n.get("hostkey"):
+        return False
+    for attempt in range(attempts):
+        if can_probe is not None and not can_probe():
+            return False
+        try:
+            if ssh(n, "capabilities-v1") == (0, capability):
+                return True
+        except Exception:
+            pass
+        if attempt + 1 < attempts:
+            if can_probe is not None and not can_probe():
+                return False
+            sleep(2)
+    return False
+
+
+def unconfirmed_delivery(n, result):
+    """Closed support diagnostics, never permission to resend.
+
+    Do not echo arbitrary SSH output or credentials into persistent evidence.
+    Even a known refusal after a send attempt remains uncertain to the
+    coordinator; operator reconciliation is separate from transport status.
+    """
+    prefix = "SEND ATTEMPTED — DELIVERY UNCONFIRMED"
+    suffix = " — verify independently, no automatic retry"
+    if isinstance(result, tuple) and len(result) == 2:
+        code, response = result
+        if type(code) is int and code == 255:
+            return prefix + " — SSH transport failed or timed out" + suffix
+        if receiver_protocol(n) == 2:
+            if (code, response) == (0, "PVEUPS_V2_BUSY"):
+                return prefix + " — receiver request lock busy" + suffix
+            if (code, response) == (0, "PVEUPS_V2_UNCERTAIN"):
+                return prefix + " — receiver recorded an uncertain outcome" + suffix
+            if (code, response) == (1, "PVEUPS_V2_REFUSED"):
+                return prefix + " — receiver rejected request; inspect clock, ledger and policy" + suffix
+    return prefix + suffix
+
+
+def deliver_once(n, authorization, ready, power, progress=None):
+    """No retry after an ambiguous power-changing request."""
+    if progress:
+        progress(n["ip"], "checking_readiness")
+    if not ready(n):
+        return "NOT SENT — capability or SSH unavailable"
+    if progress:
+        # Persist before the first power-changing call. Storage failure blocks dispatch.
+        progress(n["ip"], "dispatching")
     try:
-        if (
-            n.get("receiver") != "live"
-            or not n.get("hostkey")
-            or ssh(n, "capabilities-v1") != (0, CAPABILITY)
-        ):
-            return "NOT SENT — capability or SSH unavailable"
-    except Exception:
-        return "NOT SENT — preflight failed"
-    try:
-        result = guarded_power(n, authorization)
+        result = power(n, authorization)
         if result is None:
             return "NOT SENT — inventory changed"
-        if result == (0, "PVEUPS_ACCEPTED_V1"):
+        if result == "deadline":
+            return "NOT SENT — shutdown request deadline expired"
+        if accepted_power(n, result):
             return "SENT — ACCEPTED — physical poweroff unverified"
+        return unconfirmed_delivery(n, result)
     except Exception:
-        pass
-    return "SEND ATTEMPTED — DELIVERY UNCONFIRMED — verify independently, no automatic retry"
+        return unconfirmed_delivery(n, None)
+
+
+def delivery_status(message):
+    """Closed classification: unknown results are never eligible for automatic replay."""
+    if not isinstance(message, str):
+        return "uncertain"
+    if message.startswith("NATIVE DEADLINE FALLBACK — "):
+        message = message.removeprefix("NATIVE DEADLINE FALLBACK — ")
+    if message.startswith("SENT — ACCEPTED"):
+        return "accepted"
+    if message.startswith("NOT SENT — capability or SSH unavailable"):
+        return "readiness_failed"
+    if message.startswith("NOT SENT — inventory changed"):
+        return "not_sent"
+    if message.startswith("NOT SENT — shutdown request deadline expired"):
+        return "expired"
+    if message.startswith("NOT SENT — coordinated preflight failed") or message.startswith("NOT SENT — cluster receiver preflight failed"):
+        return "preflight_failed"
+    if message.startswith("HOST POWEROFF NOT SENT"):
+        return "guest_barrier_failed"
+    return "uncertain"
+
+
+def record_delivery_results(record, results):
+    """Record exact per-node results; missing or duplicate answers stay uncertain."""
+    record["results"] = results
+    answers = {}
+    if isinstance(results, (list, tuple)):
+        for item in results:
+            if isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[0], str):
+                answers.setdefault(item[0], []).append(item[1])
+    for address, target in record.get("delivery", {}).items():
+        messages = answers.get(address, [])
+        result = messages[0] if len(messages) == 1 else None
+        target.update(state=delivery_status(result), result=result)
+
+
+def retryable_readiness(record, node, clock, boot_id):
+    """One bounded extra native attempt only after a recorded, definite non-send."""
+    if not isinstance(record, dict) or record.get("clock_boot_id") != boot_id:
+        return False
+    if not node.get("enrollment_id"):
+        return False
+    target = record.get("delivery", {}).get(node["ip"], {})
+    started = record.get("decision_at")
+    return (target.get("state") == "readiness_failed"
+            and target.get("enrollment_id") == node["enrollment_id"]
+            and target.get("attempt") == 1
+            and isinstance(started, (int, float))
+            and 45 <= clock - started <= 180)
+# END MODULE delivery.py
+
+
+def receiver_ready(n, attempts=3, *, deadline=None):
+    def can_probe():
+        # Preserve room for the final bounded power request, not merely the probe.
+        return deadline is None or time_for_request(deadline, runtime_monotonic(), 2 * SSH_WINDOW)
+    if receiver_protocol(n) == 2:
+        if n.get("receiver") != "live" or not n.get("hostkey"):
+            return False
+        for attempt in range(attempts):
+            if not can_probe():
+                return False
+            if v2_capability(n, ssh, clock=runtime_wall):
+                return True
+            if attempt + 1 < attempts:
+                if not can_probe():
+                    return False
+                runtime_sleep(2)
+        return False
+    return check_receiver(n, ssh, CAPABILITY, runtime_sleep, attempts, can_probe=can_probe)
+
+
+def bounded_delivery(n, authorization, deadline, progress=None, refresh=None, override=False):
+    """Tighten the final request limit after readiness, never extend it."""
+    def current():
+        nonlocal deadline
+        if refresh is not None:
+            deadline = min(deadline, refresh())
+        return deadline
+    if not time_for_request(current(), runtime_monotonic(), 2 * SSH_WINDOW):
+        return "NOT SENT — shutdown request deadline expired"
+    def ready(node):
+        return override or receiver_ready(node, deadline=current())
+    def power(node, auth):
+        final = current()
+        if not time_for_request(final, runtime_monotonic()):
+            return "deadline"
+        return guarded_power(node, auth, deadline=final)
+    result = deliver_once(n, authorization, ready, power, progress)
+    if result.startswith("NOT SENT — capability") and not time_for_request(current(), runtime_monotonic(), 2 * SSH_WINDOW):
+        return "NOT SENT — shutdown request deadline expired"
+    return result
+
+
+def deliver(n, authorization=None, *, deadline=None, refresh=None):
+    if deadline is None:
+        return deliver_once(n, authorization, receiver_ready, guarded_power)
+    return bounded_delivery(n, authorization, deadline, refresh=refresh)
+
+
+def journal_delivery(n, authorization, journal, override=False, *, deadline=None, refresh=None):
+    if override and (not n.get("hostkey") or n.get("receiver") != "live" or receiver_protocol(n) == 2):
+        result = "NOT SENT — inventory changed"
+    elif deadline is not None:
+        result = bounded_delivery(n, authorization, deadline, journal.update, refresh, override)
+    else:
+        ready = (lambda node: True) if override else receiver_ready
+        result = deliver_once(n, authorization, ready, guarded_power, journal.update)
+    journal.update(n["ip"], delivery_status(result), result)
+    return result
+
+
+def native_runtime_deadline(c, n, stage_end):
+    """Zero-minute UPS telemetry permits best effort, not renewed authority.
+
+    Only a fresh valid zero estimate can omit that estimate as a hard bound.
+    The stage cap and all previously established positive limits still apply.
+    Missing/stale telemetry never creates a new emergency window.
+    """
+    address = n["ip"]
+    deadline = stage_end
+    for cutoff in (c.get("_retained_stage_cutoffs", {}).get(address),
+                   c.get("_retained_positive_cutoffs", {}).get(address)):
+        if cutoff is not None:
+            deadline = min(deadline, cutoff)
+    started = c.get("_sample_started")
+    initial = battery_cutoff(c, [n], c.get("_initial_readings", ()), started, 0)
+    zero = (initial is not None and initial == started
+            and 0 <= runtime_monotonic() - started <= max(25, c["poll"] * 3 + 10))
+    retained = c.get("_retained_battery_cutoffs", {}).get(address)
+    if not zero:
+        for cutoff in (initial, retained):
+            if cutoff is not None:
+                deadline = min(deadline, cutoff)
+    else:
+        LOG.warning("Native shutdown %s: fresh zero-minute runtime, bounded emergency opportunity", address)
+    def refresh():
+        nonlocal deadline
+        readings, sampled = latest_runtime_sample(c)
+        cutoff = battery_cutoff(c, [n], readings, sampled, 0)
+        if cutoff is not None:
+            if cutoff == sampled:
+                # Zero is minute-resolution evidence, not permission to reset
+                # any earlier hard limit or dispatch beyond the stage cap.
+                pass
+            else:
+                deadline = min(deadline, cutoff)
+        return deadline
+    return refresh(), refresh
 
 
 def live_dispatch(c, deliver_one=deliver):
     def target(n):
-        outcome = deliver(n, c.get("authorization")) if deliver_one is deliver else deliver_one(n)
+        journal = c.get("_journal")
+        deadline = c.get("_poweroff_deadline")
+        refresh = None
+        if c.get("_native_battery_limit") and deadline is not None:
+            deadline, refresh = native_runtime_deadline(c, n, deadline)
+        if deliver_one is not deliver:
+            outcome = deliver_one(n)
+        elif deadline is None:
+            outcome = journal_delivery(n, c.get("authorization"), journal) if journal else deliver(n, c.get("authorization"))
+        else:
+            outcome = journal_delivery(n, c.get("authorization"), journal, deadline=deadline, refresh=refresh) if journal else deliver(n, c.get("authorization"), deadline=deadline, refresh=refresh)
         if deliver_one is deliver:
             LOG.warning("Shutdown %s %s", n["ip"], outcome)
         return n["ip"], outcome
@@ -1153,16 +1532,61 @@ def cluster_identity(n):
         return None
 
 
-def cluster_preflight(c, name, nodes):
-    spec = cluster_settings(c, name)
+# BEGIN MODULE cluster.py
+def cluster_snapshot(c, name, nodes, settings, identify, parallel):
+    """Return the verified cluster identity and enrolled address-to-name mapping."""
+    spec = settings(c, name)
     if not spec.get("outside") or any(n.get("local") for n in nodes) or len(nodes) < 2:
-        return False
-    identities = parallel(nodes, cluster_identity)
-    if any(x is None for x in identities):
-        return False
+        return None
+    identities = parallel(nodes, identify)
+    if len(identities) != len(nodes) or any(x is None for x in identities):
+        return None
     cluster, names, _ = identities[0]
-    return (len(names) == len(nodes) and all(x[:2] == (cluster, names) for x in identities)
-            and set(x[2] for x in identities) == set(names))
+    if (len(names) != len(nodes) or not all(x[:2] == (cluster, names) for x in identities)
+            or set(x[2] for x in identities) != set(names)):
+        return None
+    return cluster, names, tuple(sorted((n["ip"], x[2]) for n, x in zip(nodes, identities)))
+
+
+def cluster_ready(c, name, nodes, settings, identify, parallel):
+    return cluster_snapshot(c, name, nodes, settings, identify, parallel) is not None
+
+
+def cluster_budget(c, nodes, readings, reserve, policy, validate):
+    """Earliest affected node limit; ALL means any surviving feed can power it.
+
+    Missing or invalid feeds never supply a new runtime estimate. Utility on
+    an ALL-policy feed means battery exhaustion on another feed does not yet
+    establish a power-loss deadline. ANY remains conservative.
+    """
+    readings = list(readings)
+    limits = []
+    for node in nodes:
+        rules, selected = policy(c, node)
+        known = []
+        utility = False
+        for address, reading in readings:
+            if selected and address not in selected:
+                continue
+            try:
+                r = validate(reading)
+            except RuntimeError:
+                continue
+            if r["source"] == 5:
+                known.append(r["runtime"] * 60)
+            elif r["source"] == 3:
+                utility = True
+        redundant = rules.get("ups_policy", "any") == "all"
+        if known and not (redundant and utility):
+            limits.append(max(known) if redundant else min(known))
+    return max(0, min(limits) - reserve) if limits else None
+# END MODULE cluster.py
+
+
+def cluster_preflight(c, name, nodes, *, snapshot=False):
+    identity = cluster_snapshot(c, name, nodes, cluster_settings, cluster_identity, parallel)
+    return identity if snapshot else identity is not None
+
 
 
 def guests_stopped(n):
@@ -1171,28 +1595,330 @@ def guests_stopped(n):
 
 
 def runtime_budget(c, nodes, readings, reserve):
-    assigned = [node_policy(c, n)[1] for n in nodes]
-    known = []
-    for a, r in readings:
-        if r is None or not any(not selected or a in selected for selected in assigned):
-            continue
-        try:
-            if validate_reading(r)["source"] == 5:
-                known.append(r["runtime"] * 60)
-        except RuntimeError:
-            continue
-    return max(0, min(known) - reserve) if known else None
+    return cluster_budget(c, nodes, readings, reserve, node_policy, validate_reading)
 
 
-def latest_readings(c):
+def latest_runtime_sample(c):
     try:
         data = json.loads((STATE / "telemetry.json").read_text())
-        age = time.time() - data["at"]
-        if data.get("generation") == c.get("generation") and 0 <= age <= max(25, c["poll"] * 3 + 10):
-            return list(data["readings"].items())
+        age = runtime_wall() - data["at"]
+        max_age = max(25, c["poll"] * 3 + 10)
+        if data.get("generation") == c.get("generation") and 0 <= age <= max_age:
+            started = data.get("sample_started")
+            completed = data.get("sample_completed")
+            now = runtime_monotonic()
+            if (data.get("boot_id") == coordinator_boot() and type(started) in (int, float)
+                    and type(completed) in (int, float)
+                    and 0 <= started <= completed <= now
+                    and now - started <= max_age):
+                return list(data["readings"].items()), started
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         pass
-    return []
+    return [], None
+
+
+# BEGIN MODULE deadlines.py
+# SSH has an eight-second subprocess timeout. Three readiness checks, two
+# two-second pauses and a single poweroff request can consume 36 seconds.
+SSH_WINDOW = globals().get("COORDINATED_SSH_WINDOW", 8)
+POWEROFF_WINDOW = 36
+FINAL_BARRIER_WINDOW = 8
+
+
+def guest_deadline(start, configured_limit, initial_budget, batch_started=None):
+    """Reserve the final poweroff window from known battery time, not wall time."""
+    end = start + configured_limit
+    if initial_budget is not None:
+        end = min(end, (start if batch_started is None else batch_started)
+                  + initial_budget - POWEROFF_WINDOW)
+    return end
+
+
+def tighten_guest_deadline(end, now, current_budget):
+    if current_budget is None:
+        return end
+    return min(end, now + current_budget - POWEROFF_WINDOW)
+
+
+def time_for_request(end, now, window=SSH_WINDOW):
+    return now + window <= end
+
+
+def final_dispatch_deadline(start, guest_end, now, emergency=False):
+    """Final readiness and power request share one bounded window.
+
+    Explicit native fallback retains one immediate emergency window if the
+    estimated battery budget has already been exhausted. This is not a
+    guarantee that physical power will remain available.
+    """
+    end = min(guest_end + POWEROFF_WINDOW, now + POWEROFF_WINDOW)
+    if emergency and guest_end <= start:
+        end = min(start + POWEROFF_WINDOW, now + POWEROFF_WINDOW)
+    return end
+
+def stage_window(config, nodes, cluster_mode, cluster_settings):
+    """Maximum wall-clock allocation for one parallel stage, including final send."""
+    windows = [POWEROFF_WINDOW]
+    for name in {n.get("cluster", "") for n in nodes}:
+        if name and cluster_mode(config, name) == "coordinated":
+            windows.append(cluster_settings(config, name).get("deadline", 180) + POWEROFF_WINDOW)
+    return max(windows)
+
+
+def stage_cutoff(batch_start, allocated, stage_start, window):
+    """Later stages cannot restart the original cumulative budget."""
+    return min(batch_start + allocated + window, stage_start + window)
+
+
+def battery_cutoff(c, nodes, readings, sampled_at, reserve):
+    """Absolute monotonic limit; missing estimates never create extra time."""
+    if sampled_at is None:
+        return None
+    budget = runtime_budget(c, nodes, readings, reserve)
+    return None if budget is None else sampled_at + budget
+
+
+def latest_battery_cutoff(c, nodes, reserve):
+    readings, sampled_at = latest_runtime_sample(c)
+    return battery_cutoff(c, nodes, readings, sampled_at, reserve)
+
+
+def checkpoint_battery_clock(c, state, boot, clock, wall):
+    """Rebase persisted limits without granting a new outage budget on reboot.
+
+    A wall clock cannot prove downtime; use it only as a conservative deduction
+    from the last monotonic remainder. Missing/backwards/inconsistent time
+    expires old timing authority. Durable operation latches are independent.
+    """
+    records = state.setdefault("battery_cutoffs", {})
+    old_boot = state.get("battery_cutoff_boot")
+    prior = state.get("battery_cutoff_checkpoint", {})
+    def finite(value):
+        return type(value) in (int, float) and math.isfinite(value)
+    valid = (isinstance(prior, dict) and prior.get("boot") == old_boot
+             and prior.get("reliable") is True
+             and all(finite(x) for x in (prior.get("mono"), prior.get("wall"), clock, wall)))
+    reliable = finite(clock) and finite(wall)
+    if old_boot and old_boot != boot:
+        elapsed = wall - prior["wall"] if valid else -1
+        def translated(value):
+            if not finite(value) or not valid or elapsed < 0:
+                return clock
+            return clock + value - prior["mono"] - elapsed
+        for rec in records.values():
+            for key in ("cutoff", "positive_cutoff", "stage_cutoff", "retry_stage_cutoff"):
+                if rec.get(key) is not None:
+                    rec[key] = translated(rec[key])
+            for estimate in rec.get("feed_cutoffs", {}).values():
+                estimate["cutoff"] = translated(estimate["cutoff"])
+                estimate.update(recovery=0, recovery_since=None, recovery_last=None)
+            rec.update(recovery=0, recovery_since=None, recovery_last=None)
+    elif old_boot == boot and records and prior:
+        reliable = (valid and wall >= prior["wall"] and clock >= prior["mono"]
+                    and abs((wall-prior["wall"])-(clock-prior["mono"])) <= max(10, c["poll"]*2))
+    state["battery_cutoff_boot"] = boot
+    state["battery_cutoff_checkpoint"] = dict(boot=boot, mono=clock, wall=wall, reliable=reliable)
+
+
+def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked):
+    """Keep per-feed estimates and a nonrenewable limit after eligibility.
+
+    ALL-policy targets can use the last confirmed surviving battery path;
+    an exhausted earlier feed cannot consume a different feed's runtime.
+    Historical dependencies are still required for outage recovery.
+    """
+    boot = state.get("clock_boot_id")
+    if not boot:
+        return {}
+    checkpoint_battery_clock(c, state, boot, clock, runtime_wall())
+    records = state["battery_cutoffs"]
+    if (sample_started is None or not 0 <= sample_started <= clock
+            or clock - sample_started > max(25, c["poll"] * 3 + 10)):
+        return {a: r["cutoff"] for a, r in records.items()
+                if r.get("cutoff") is not None}
+    by_address = dict(readings)
+    result = {}
+    active = {n["ip"] for n in c["nodes"]}
+    for address in list(records):
+        if address not in active:
+            del records[address]
+    for n in c["nodes"]:
+        address = n["ip"]
+        rules, selected = node_policy(c, n)
+        assigned = selected or {u["ip"] for u in c["ups"]}
+        feeds = set(coordinator_feeds(c, n))
+        rec = records.get(address)
+        if rec is not None:
+            feeds.update(rec["feeds"])
+        valid = {}
+        for feed in assigned:
+            try:
+                valid[feed] = validate_reading(by_address.get(feed))
+            except RuntimeError:
+                pass
+        battery = {feed: r for feed, r in valid.items() if r["source"] == 5}
+        if rec is None:
+            if not battery:
+                continue
+            rec = records[address] = dict(cutoff=None, feeds=sorted(feeds), recovery=0)
+        previous = rec.get("cutoff")
+        eligible = "stage_cutoff" in rec
+        previous_positive = rec.get("positive_estimate") is not False or rec.get("positive_cutoff") is not None
+        # Old scalar records lack per-feed provenance. Keep an already
+        # allocated limit; before first ALL eligibility a scalar from a
+        # partial outage cannot establish the redundant target's cutoff.
+        legacy = "feed_cutoffs" not in rec
+        if legacy and eligible and previous is not None:
+            rec.setdefault("positive_cutoff", previous)
+        estimates = rec.setdefault("feed_cutoffs", {})
+        epoch = state.get("coordinator_epoch")
+        for feed in assigned:
+            estimate = estimates.get(feed)
+            r = battery.get(feed)
+            if r is not None:
+                cutoff = sample_started + r["runtime"] * 60
+                if estimate is None:
+                    estimate = estimates[feed] = dict(cutoff=cutoff, recovery=0,
+                                                     zero_only=r["runtime"] == 0)
+                elif r["runtime"] > 0:
+                    if estimate.get("zero_only") is True:
+                        # No positive authority existed; a quantized zero is
+                        # not a hard bound on the first positive observation.
+                        estimate.update(cutoff=cutoff, zero_only=False)
+                    else:
+                        estimate["cutoff"] = min(estimate["cutoff"], cutoff)
+                        estimate["zero_only"] = False
+                # A later zero never erases or tightens an established
+                # positive deadline. Legacy records without provenance are
+                # conservatively treated as hard bounds.
+            if estimate is None:
+                continue
+            if estimate.get("recovery_epoch") != epoch:
+                estimate.update(recovery=0, recovery_since=None, recovery_last=None,
+                                recovery_epoch=epoch)
+            if recovery_step(c, estimate, utility_reading(valid.get(feed))
+                             and address not in blocked, clock):
+                del estimates[feed]
+        redundant = rules.get("ups_policy", "any") == "all"
+        utility = redundant and any(utility_reading(r) for r in valid.values())
+        selected_estimates = [estimates[feed] for feed in (battery if redundant else assigned)
+                              if feed in estimates]
+        hard = [e["cutoff"] for e in selected_estimates if e.get("zero_only") is not True]
+        zero = [e["cutoff"] for e in selected_estimates if e.get("zero_only") is True]
+        candidates = hard or zero
+        candidate = (max(candidates) if redundant else min(candidates)) if candidates and not utility else None
+        if not eligible and utility:
+            rec["cutoff"] = None
+        elif candidate is not None:
+            # An allocated stage is never renewed. A retained zero-only
+            # observation can be replaced by the first actual positive bound,
+            # but a previously established hard bound cannot be extended.
+            retain_previous = (eligible and previous_positive) or (legacy and not redundant)
+            rec["cutoff"] = min(previous, candidate) if previous is not None and retain_previous else candidate
+        positive = candidate is not None and bool(hard)
+        rec["positive_estimate"] = positive
+        if eligible and positive:
+            current = rec.get("positive_cutoff")
+            rec["positive_cutoff"] = candidate if current is None else min(current, candidate)
+        rec["feeds"] = sorted(feeds)
+        restored = bool(feeds) and all(utility_reading(by_address.get(feed)) for feed in feeds)
+        if rec.get("recovery_epoch") != epoch:
+            rec.update(recovery=0, recovery_since=None, recovery_last=None, recovery_epoch=epoch)
+        if recovery_step(c, rec, restored and address not in blocked, clock):
+            del records[address]
+        elif rec.get("cutoff") is not None:
+            result[address] = rec["cutoff"]
+    return result
+
+
+def retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts=None):
+    """Allocate once per eligible target/outage, before nonblocking admission.
+
+    Stage windows are cumulative within the initial eligible batch. A later
+    independent target gets its own first eligibility time, not a deadline
+    inherited from unrelated incidents. Recovery uses the same feed evidence
+    and boot identity as retained battery estimates.
+    """
+    if sample_started is None or not state.get("clock_boot_id"):
+        return {}
+    if state.get("battery_cutoff_boot") != state["clock_boot_id"]:
+        return {}
+    records = state["battery_cutoffs"]
+    attempts = attempts or {}
+    allocated = 0
+    for stage, members in stage_batches(c, targets):
+        window = stage_window(c, members, cluster_mode, cluster_settings)
+        for n in members:
+            address = n["ip"]
+            name = n.get("cluster", "")
+            own_window = window if name and cluster_mode(c, name) == "coordinated" else POWEROFF_WINDOW
+            rec = records.setdefault(address, dict(cutoff=None, feeds=coordinator_feeds(c, n), recovery=0))
+            # The initial stage allocation never renews. The planner may
+            # separately authorize exactly one native readiness retry, with
+            # matching enrollment, definite non-send and fresh battery evidence.
+            rec.setdefault("stage_cutoff", clock + allocated + own_window)
+            if rec.get("positive_estimate") and rec.get("cutoff") is not None:
+                rec.setdefault("positive_cutoff", rec["cutoff"])
+            if attempts.get(address) == 2 and own_window == POWEROFF_WINDOW:
+                rec.setdefault("retry_stage_cutoff", clock + allocated + POWEROFF_WINDOW)
+        allocated += window
+    return {n["ip"]: records[n["ip"]].get(
+                "retry_stage_cutoff", records[n["ip"]]["stage_cutoff"])
+            if attempts.get(n["ip"]) == 2 else records[n["ip"]]["stage_cutoff"]
+            for n in targets}
+
+
+def deadline_diagnostics(config, state, telemetry, clock, boot):
+    """Bounded display-only projection of retained decision limits.
+
+    Never used for admission, power authority or a promise of remaining battery
+    runtime. Refuse a mixed telemetry/decision generation, boot or stale poll.
+    """
+    def finite(v):
+        return type(v) in (int,float) and math.isfinite(v)
+    if config.get("protection") is not True or not config.get("authorization"):
+        return {"status":"disarmed","nodes":{}}
+    prior=state.get("battery_cutoff_checkpoint",{})
+    sampled=telemetry.get("sample_started")
+    tick=prior.get("mono")
+    if (telemetry.get("generation")!=config.get("generation") or telemetry.get("boot_id")!=boot
+            or state.get("battery_cutoff_boot")!=boot or prior.get("boot")!=boot
+            or prior.get("reliable") is not True or not all(finite(v) for v in (clock,sampled,tick))
+            or not 0<=sampled<=tick<=clock or clock-sampled>max(25,config["poll"]*3+10)):
+        return {"status":"unavailable","nodes":{}}
+    records=state.get("battery_cutoffs",{})
+    nodes={}
+    def seconds(value):
+        if value is None:
+            return None
+        if not finite(value):
+            raise ValueError("Invalid retained cutoff.")
+        return min(10080 * 60,max(0,math.floor(value-clock)))
+    for node in config["nodes"]:
+        address=node["ip"]
+        scope=state.get("node_scopes",{}).get(address,{})
+        if scope.get("authorization")!=config["authorization"]:
+            continue
+        rec=records.get(address)
+        if not isinstance(rec,dict):
+            continue
+        policy,selected=node_policy(config,node)
+        feeds=rec.get("feed_cutoffs",{})
+        if not isinstance(feeds,dict):
+            continue
+        assigned=selected or {u["ip"] for u in config["ups"]}
+        estimate=rec.get("cutoff")
+        stage=rec.get("stage_cutoff")
+        positive=rec.get("positive_cutoff")
+        retry=rec.get("retry_stage_cutoff")
+        nodes[address]=dict(policy=policy.get("ups_policy","any"), battery_seconds=seconds(estimate),
+                            positive_seconds=seconds(positive),stage_seconds=seconds(stage),
+                            retry_stage_seconds=seconds(retry),
+                            feeds={a:seconds(feeds[a]["cutoff"]) for a in sorted(assigned) if a in feeds},
+                            emergency_estimate=estimate is not None and estimate<=sampled and
+                                positive is None and rec.get("positive_estimate") is False)
+    return {"status":"retained_estimates","nodes":nodes}
+# END MODULE deadlines.py
 
 
 def coordinated_dispatch(c, name, nodes, readings=()):
@@ -1200,25 +1926,62 @@ def coordinated_dispatch(c, name, nodes, readings=()):
     auth = c.get("authorization")
     def outcome(msg):
         return [(n["ip"], msg) for n in nodes]
-    start = time.monotonic()
+    start = runtime_monotonic()
     reserve = spec.get("reserve", 60)
     limit = spec.get("deadline", 180)
-    budget = runtime_budget(c, nodes, readings or latest_readings(c), reserve)
-    end = start + (min(limit, budget) if budget is not None else limit)
-    if not cluster_preflight(c, name, nodes):
+    # Explicit readings without a batch timestamp retain the direct-call contract.
+    sampled_at = c.get("_sample_started", c.get("_batch_started", start))
+    initial = battery_cutoff(c, nodes, readings, sampled_at, reserve)
+    end = start + limit
+    retained = [c.get("_retained_battery_cutoffs", {}).get(n["ip"]) for n in nodes]
+    for cutoff in (initial, *(value - reserve for value in retained if value is not None)):
+        if cutoff is not None:
+            end = min(end, cutoff - POWEROFF_WINDOW)
+    stage_end = c.get("_stage_deadline")
+    for n in nodes:
+        retained_stage = c.get("_retained_stage_cutoffs", {}).get(n["ip"])
+        if retained_stage is not None:
+            stage_end = retained_stage if stage_end is None else min(stage_end, retained_stage)
+    if stage_end is not None:
+        end = min(end, stage_end - POWEROFF_WINDOW)
+        if not time_for_request(stage_end, start, 2 * SSH_WINDOW):
+            return outcome("NOT SENT — shutdown request deadline expired")
+    journal = c.get("_journal")
+    if journal:
+        for n in nodes:
+            journal.update(n["ip"], "cluster_preflight")
+    identity = cluster_preflight(c, name, nodes, snapshot=True)
+    if not identity:
         LOG.warning("Cluster %s coordinated shutdown preflight failed; no shutdown sent", name)
         return outcome("NOT SENT — coordinated preflight failed: receiver, membership, HA, quorum or controller placement")
     def refresh_deadline():
         nonlocal end
-        budget = runtime_budget(c, nodes, latest_readings(c), reserve)
-        if budget is not None:
-            end = min(end, time.monotonic() + budget)
+        cutoff = latest_battery_cutoff(c, nodes, reserve)
+        if cutoff is not None:
+            end = min(end, cutoff - POWEROFF_WINDOW)
     refresh_deadline()
-    def request(n):
+    # Two bounded read-only SSH queries per enrolled member in parallel.
+    recheck_window = 2 * SSH_WINDOW
+    def revalidate():
+        refresh_deadline()
+        if not time_for_request(end, runtime_monotonic(), recheck_window):
+            return False
         try:
-            result = guarded_request(n, auth, "guest-stop-v1")
+            current = cluster_preflight(c, name, nodes, snapshot=True)
+        except Exception:
+            current = None
+        refresh_deadline()
+        if current != identity or not current or runtime_monotonic() > end:
+            LOG.warning("Cluster %s late membership/quorum/HA revalidation failed", name)
+            return False
+        return True
+    def request(n):
+        if journal:
+            journal.update(n["ip"], "guest_shutdown_requested")
+        try:
+            result = guarded_request(n, auth, "guest-stop-v1", deadline=end - FINAL_BARRIER_WINDOW)
             LOG.warning("Cluster %s guest shutdown %s: %s", name, n["ip"],
-                        "accepted" if result == (0, "PVEUPS_GUEST_STOP_ACCEPTED_V1") else "unconfirmed; no retry")
+                        "accepted" if accepted_power(n, result, guest=True) else "unconfirmed; no retry")
         except Exception:
             LOG.warning("Cluster %s guest shutdown %s delivery unconfirmed; no retry", name, n["ip"])
     complete = True
@@ -1227,36 +1990,121 @@ def coordinated_dispatch(c, name, nodes, readings=()):
         if not group:
             continue
         refresh_deadline()
-        if time.monotonic() >= end:
+        if late and not revalidate():
+            complete = False
+            break
+        if not time_for_request(end, runtime_monotonic(), SSH_WINDOW + FINAL_BARRIER_WINDOW + recheck_window):
             complete = False
             break
         parallel(group, request)
         while True:
-            if all(parallel(group, guests_stopped)):
-                break
             refresh_deadline()
-            if time.monotonic() >= end:
+            if not time_for_request(end, runtime_monotonic(), SSH_WINDOW + FINAL_BARRIER_WINDOW + recheck_window):
                 complete = False
                 break
-            time.sleep(min(2, max(0, end - time.monotonic())))
+            try:
+                stopped = parallel(group, guests_stopped)
+            except Exception:
+                LOG.warning("Cluster %s guest verification unavailable; treating as incomplete", name)
+                stopped = []
+            refresh_deadline()
+            if len(stopped) != len(group):
+                stopped = [False] * len(group)
+            if runtime_monotonic() > end - FINAL_BARRIER_WINDOW:
+                complete = False
+                break
+            if journal:
+                for n, done in zip(group, stopped):
+                    journal.update(n["ip"], "guests_stopped" if done else "waiting_for_guests")
+            if all(v is True for v in stopped):
+                break
+            refresh_deadline()
+            if not time_for_request(end, runtime_monotonic(), SSH_WINDOW + FINAL_BARRIER_WINDOW + recheck_window):
+                complete = False
+                break
+            runtime_sleep(min(2, max(0, end - runtime_monotonic() - SSH_WINDOW - FINAL_BARRIER_WINDOW - recheck_window)))
         if not complete:
             break
     if complete:
-        complete = all(parallel(nodes, guests_stopped))
+        refresh_deadline()
+        if journal:
+            for n in nodes:
+                journal.update(n["ip"], "final_barrier_check")
+        verified = []
+        if time_for_request(end, runtime_monotonic(), FINAL_BARRIER_WINDOW + recheck_window):
+            try:
+                verified = parallel(nodes, guests_stopped)
+            except Exception:
+                LOG.warning("Cluster %s final barrier verification unavailable",name)
+        # A new battery estimate may invalidate otherwise successful responses.
+        refresh_deadline()
+        complete = (len(verified)==len(nodes) and all(v is True for v in verified)
+                    and runtime_monotonic() <= end and revalidate())
+        if journal:
+            for n in nodes:
+                journal.update(n["ip"], "final_barrier_verified" if complete else "final_barrier_failed")
     if not complete and spec.get("fallback", "hold") != "native":
         LOG.warning("Cluster %s guest shutdown incomplete at deadline; host poweroff held", name)
-        return outcome("HOST POWEROFF NOT SENT — guest shutdown incomplete at deadline; inspect before retry")
+        return outcome("HOST POWEROFF NOT SENT — guest shutdown incomplete or insufficient effective deadline for all verification phases; inspect before retry")
     if not complete:
         LOG.warning("Cluster %s deadline reached — explicitly authorized native fallback; guests may be forced by Proxmox", name)
     else:
         LOG.warning("Cluster %s all guests verified stopped; requesting parallel physical poweroff", name)
-    results = live_dispatch(dict(c, nodes=nodes))
+    power_end = final_dispatch_deadline(start, end, runtime_monotonic(), emergency=not complete)
+    if stage_end is not None:
+        power_end = min(power_end, stage_end)
+    results = live_dispatch(dict(c, nodes=nodes, _poweroff_deadline=power_end))
     if not complete:
         results = [(a, "NATIVE DEADLINE FALLBACK — " + result) for a, result in results]
     return results
 
 
+# BEGIN MODULE stages.py
+def effective_stage(config, node):
+    """Stages order dispatch batches, not proof of physical shutdown."""
+    if node.get("local"):
+        return 9
+    cluster = config.get("clusters", {}).get(node.get("cluster", ""), {})
+    if isinstance(cluster, dict) and cluster.get("mode") == "coordinated":
+        value = cluster.get("stage", 1)
+    else:
+        value = node.get("stage", 1)
+    if type(value) is not int or not 1 <= value <= 8:
+        raise RuntimeError("Invalid shutdown stage.")
+    return value
+
+
+def stage_batches(config, nodes):
+    buckets = {}
+    for node in nodes:
+        stage = effective_stage(config, node)
+        buckets.setdefault(stage, []).append(node)
+    return [(stage, buckets[stage]) for stage in sorted(buckets)]
+# END MODULE stages.py
+
+
 def dispatch_scopes(c, nodes, readings):
+    # Initial runtime samples belong to the batch start, not each later stage.
+    c = dict(c, _batch_started=c.get("_batch_started", runtime_monotonic()))
+    results = []
+    allocated = 0
+    for stage, members in stage_batches(c, nodes):
+        start = runtime_monotonic()
+        window = stage_window(c, members, cluster_mode, cluster_settings)
+        end = stage_cutoff(c["_batch_started"], allocated, start, window)
+        allocated += window
+        journal = c.get("_journal")
+        if journal:
+            for n in members:
+                journal.update(n["ip"], "stage_" + str(stage) + "_starting")
+        if not time_for_request(end, runtime_monotonic(), 2 * SSH_WINDOW):
+            results.extend((n["ip"], "NOT SENT — shutdown request deadline expired") for n in members)
+            continue
+        results.extend(dispatch_stage(dict(c, _stage_deadline=end, _stage_started=start), members, readings))
+    return results
+
+
+def dispatch_stage(c, nodes, readings):
     groups = {}
     native, local = [], []
     for n in nodes:
@@ -1267,48 +2115,816 @@ def dispatch_scopes(c, nodes, readings):
             local.append(n)
         else:
             native.append(n)
+    # Native members have their own bounded window even if a parallel
+    # coordinated group is allocated longer. No new window after a wait.
+    now = runtime_monotonic()
+    native_end = min(c.get("_stage_deadline", now + POWEROFF_WINDOW),
+                     c.get("_stage_started", now) + POWEROFF_WINDOW)
+    native_config = dict(c, _poweroff_deadline=native_end,
+                         _native_battery_limit=c.get("authorization") is not None,
+                         _initial_readings=readings)
     if not groups:
-        return live_dispatch(dict(c, nodes=nodes))
+        return live_dispatch(dict(native_config, nodes=nodes))
     jobs = [(name, members) for name, members in groups.items()]
     if native:
         jobs.append(("", native))
     def run_group(job):
         name, members = job
-        return coordinated_dispatch(c, name, members, readings) if name else live_dispatch(dict(c, nodes=members))
+        return coordinated_dispatch(c, name, members, readings) if name else live_dispatch(dict(native_config, nodes=members))
     results = [result for batch in parallel(jobs, run_group) for result in batch]
     if local:
-        results.extend(live_dispatch(dict(c, nodes=local)))
+        results.extend(live_dispatch(dict(native_config, nodes=local)))
     return results
 
 
-def acquire_targets(nodes):
-    import fcntl
-    locks = []
+# BEGIN MODULE controller_maintenance.py
+"""Persistent receiver maintenance fence and exclusive lease foundation.
+
+The runtime checks the fence even after a process restart. The writer is a
+candidate console integration primitive, not a deployed migration command.
+All callers must hold management then controller shutdown locks in that order.
+Never remove the fence automatically after a timeout or crash.
+"""
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import tempfile
+
+
+MAINTENANCE_NAME = ".receiver-maintenance.json"
+
+
+def maintenance_blocked(directory, name=MAINTENANCE_NAME):
+    # Presence alone blocks dispatch, including corrupt records and dangling
+    # symlinks. A permission/I/O error is also a closed gate.
     try:
-        # Remote operations share the controller lease; shutting down the VM host
-        # requires exclusive access so it cannot cut off an active operation.
-        controller = open(STATE / "shutdown-controller-host.lock", "a")
-        locks.append(controller)
-        kind = fcntl.LOCK_EX if any(n.get("local") for n in nodes) else fcntl.LOCK_SH
-        fcntl.flock(controller, kind | fcntl.LOCK_NB)
-        for a in sorted({ip(n["ip"]) for n in nodes}):
-            lock = open(STATE / ("shutdown-" + a + ".lock"), "a")
-            locks.append(lock)
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return locks
-    except BlockingIOError:
-        release_targets(locks)
+        (Path(directory) / name).lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def receiver_maintenance_active():
+    return any(maintenance_blocked(CFG, name) for name in
+               (MAINTENANCE_NAME, ".update-recovery.json", ".update-write-in-progress"))
+
+
+class MaintenanceRefused(ValueError):
+    pass
+
+
+def maintenance_record(revision, enrollment, identity):
+    if not all(isinstance(value, str) and re.fullmatch(pattern, value)
+               for value, pattern in ((revision, r"[0-9a-f]{32}"),
+                                      (enrollment, r"[0-9a-f]{32}"),
+                                      (identity, r"[0-9a-f]{64}"))):
+        raise MaintenanceRefused("Invalid reviewed maintenance identity.")
+    return dict(schema=1, revision=revision, enrollment=enrollment, identity=identity)
+
+
+def maintenance_sync(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+class MaintenanceLease:
+    """Existing lock inodes only. No live CLI; tests use private fixtures.
+
+    The eventual root console adapter must establish the actual lock paths,
+    owners, disarmed revision, idle journal/queue and host verification.
+    A failed guard or interrupted operation never clears a persistent fence.
+    """
+    def __init__(self, directory, broker_lock, shutdown_lock, *, owner=0, shutdown_owner=None):
+        self.directory = Path(directory)
+        self.path = self.directory / MAINTENANCE_NAME
+        self.owner = owner
+        self.paths = [(Path(broker_lock), owner),
+                      (Path(shutdown_lock), owner if shutdown_owner is None else shutdown_owner)]
+        self.held = False
+        st = self.directory.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != owner or st.st_mode & 0o022 or os.geteuid() != owner:
+            raise MaintenanceRefused("Unsafe maintenance directory or caller.")
+
+    @contextmanager
+    def exclusive(self):
+        if self.held:
+            raise MaintenanceRefused("Nested maintenance lease.")
+        streams = []
+        try:
+            for path, owner in self.paths:
+                stream = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+                streams.append(stream)
+                st = os.fstat(stream.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != owner or st.st_nlink != 1 or st.st_mode & 0o022:
+                    raise MaintenanceRefused("Unsafe maintenance lock.")
+                try:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise MaintenanceRefused("Controller operation still active.") from exc
+                if not os.path.samestat(st, path.lstat()):
+                    raise MaintenanceRefused("Maintenance lock inode changed.")
+            self.held = True
+            yield self
+        finally:
+            self.held = False
+            for stream in reversed(streams):
+                stream.close()
+
+    def _require(self):
+        if not self.held:
+            raise MaintenanceRefused("Exclusive controller lease required.")
+
+    def read(self):
+        self._require()
+        with os.fdopen(os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            st = os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != self.owner or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) != 0o600:
+                raise MaintenanceRefused("Unsafe maintenance record.")
+            raw = stream.read(4097)
+        if len(raw) > 4096:
+            raise MaintenanceRefused("Oversized maintenance record.")
+        def unique(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise MaintenanceRefused("Duplicate maintenance record field.")
+                result[key] = value
+            return result
+        record = json.loads(raw, object_pairs_hook=unique)
+        if not isinstance(record, dict) or set(record) != {"schema", "revision", "enrollment", "identity"} or type(record["schema"]) is not int or record["schema"] != 1:
+            raise MaintenanceRefused("Invalid maintenance record.")
+        return maintenance_record(record["revision"], record["enrollment"], record["identity"])
+
+    def begin(self, revision, enrollment, identity, guard):
+        self._require()
+        record = maintenance_record(revision, enrollment, identity)
+        if maintenance_blocked(self.directory) or guard(record) is not True:
+            raise MaintenanceRefused("Existing fence or controller not disarmed and idle.")
+        fd, name = tempfile.mkstemp(prefix=".maintenance-", dir=self.directory)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(json.dumps(record, sort_keys=True).encode())
+                stream.flush()
+                os.fsync(stream.fileno())
+            # Publish only if absent; never overwrite unresolved maintenance.
+            os.link(name, self.path)
+            os.unlink(name)
+            maintenance_sync(self.directory)
+        finally:
+            if os.path.exists(name):
+                os.unlink(name)
+        return record
+
+    def release(self, revision, enrollment, identity, guard):
+        self._require()
+        record = maintenance_record(revision, enrollment, identity)
+        if self.read() != record or guard(record) is not True:
+            raise MaintenanceRefused("Maintenance identity or explicit recovery verification failed.")
+        self.path.unlink()
+        maintenance_sync(self.directory)
+# END MODULE controller_maintenance.py
+
+
+# BEGIN MODULE incident_storage.py
+"""Shared durable per-target dispatch reservation and outage recovery.
+
+Every writer must own the existing controller and target leases. There is
+no global state write shared between monitor and manual processes. A crash
+between reservation and delivery is conservatively ambiguous; never replay
+on the strength of a missing journal or acknowledgement.
+"""
+import math
+import stat
+
+
+COORDINATOR_STATES = frozenset(("dispatching", "accepted", "uncertain", "readiness_failed",
+                                "not_sent", "expired", "preflight_failed", "guest_barrier_failed"))
+COORDINATOR_DEFINITE = frozenset(("readiness_failed", "not_sent", "expired", "preflight_failed"))
+
+
+def coordinator_path(address):
+    return STATE / ("target-delivery-" + ip(address) + ".json")
+
+
+def coordinator_read(address):
+    path = coordinator_path(address)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
         return None
+    with os.fdopen(fd, "rb") as stream:
+        st = os.fstat(stream.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) != 0o600:
+            fail("Unsafe shared incident record.")
+        raw = stream.read(16385)
+    if len(raw) > 16384:
+        fail("Oversized shared incident record.")
+    def unique(pairs):
+        data = {}
+        for k, v in pairs:
+            if k in data:
+                fail("Duplicate incident record field.")
+            data[k] = v
+        return data
+    r = json.loads(raw, object_pairs_hook=unique)
+    if (not isinstance(r, dict) or r.get("schema") != 1 or r.get("address") != address
+            or not isinstance(r.get("operation_id"), str) or not re.fullmatch("[0-9a-f]{32}", r["operation_id"])
+            or r.get("mode") not in ("automatic", "manual")
+            or r.get("state") not in COORDINATOR_STATES
+            or type(r.get("recovered")) is not bool
+            or not isinstance(r.get("feeds"), list) or any(not isinstance(x, str) or ip(x) != x for x in r["feeds"])
+            or not isinstance(r.get("recovery_seconds"), int) or not 0 <= r["recovery_seconds"] <= 3600
+            or type(r.get("coordinated")) is not bool
+            or not isinstance(r.get("boot_id"), str)
+            or not isinstance(r.get("completed_at"), (int, float)) or not math.isfinite(r["completed_at"])
+            or not isinstance(r.get("completed_mono"), (int, float)) or not math.isfinite(r["completed_mono"])):
+        fail("Invalid shared incident record; inspect before dispatch.")
+    return r
+
+
+def coordinator_blocked(node):
+    r = coordinator_read(node["ip"])
+    if r is None:
+        return False
+    receipt=evidence_receipt(CFG,coordinator_path(node["ip"]).name,r)
+    if receipt is not None and receipt["release"] and receipt.get("release_enrollment")==node.get("enrollment_id"):
+        return False
+    # Utility recovery of the former enrollment cannot authorize a replacement.
+    if r.get("enrollment_id") != node.get("enrollment_id"):
+        return True
+    return not r["recovered"] and r["state"] not in COORDINATOR_DEFINITE
+
+
+def coordinator_feeds(config, node):
+    members = [node]
+    name = node.get("cluster", "")
+    if name and cluster_mode(config, name) == "coordinated":
+        members = [n for n in config["nodes"] if n.get("cluster") == name]
+    selected = set()
+    all_feeds = {u["ip"] for u in config.get("ups", [])}
+    for n in members:
+        selected.update(n.get("ups_ips") or all_feeds)
+    return sorted(selected)
+
+
+def coordinator_boot():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def coordinator_busy_scopes(config, worker=None):
+    """Snapshot affected leases without waiting or acquiring power authority.
+
+    Include manual work even if no automatic worker exists. Coordinated
+    memberships share recovery eligibility; a local host depends on the
+    controller-wide exclusive lease. Never block unrelated remote scopes
+    solely because another automatic future exists.
+    """
+    busy=set()
+    if worker:
+        for _, record, local in worker.pending:
+            busy.update(record.get("delivery",{}))
+            if local:
+                return {n["ip"] for n in config["nodes"]}
+    for n in config["nodes"]:
+        if n["ip"] in busy:
+            continue
+        locks=acquire_targets([n])
+        if locks is None:
+            busy.add(n["ip"])
+        else:
+            release_targets(locks)
+    groups={n.get("cluster") for n in config["nodes"] if n["ip"] in busy
+            and n.get("cluster") and cluster_mode(config,n["cluster"])=="coordinated"}
+    return busy | {n["ip"] for n in config["nodes"] if n.get("cluster") in groups}
+
+
+def coordinator_archive_previous(node, record):
+    """Preserve exact superseded evidence before replacing a target reservation.
+
+    Target lease serializes this file. Never overwrite an existing different
+    archive or evict unresolved evidence to make room. Resolved archival and
+    capacity administration belong to the explicit reconciliation workflow.
+    """
+    if record is None:
+        return
+    filename="target-evidence-"+ip(node["ip"])+"-"+record["operation_id"]+".json"
+    path=STATE/filename
+    if os.path.lexists(path):
+        st=path.lstat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or st.st_nlink!=1
+                or stat.S_IMODE(st.st_mode)!=0o600 or st.st_size>16384
+                or json.loads(path.read_text())!=record):
+            fail("Existing incident evidence archive differs; inspect before dispatch.")
+    else:
+        persist_json(STATE,record,filename)
+
+
+def incident_storage_health(nodes):
+    """Read-only capacity estimate, not a reservation or a delivery guarantee."""
+    minimum_bytes = 4*1024*1024 + len(nodes)*256*1024
+    minimum_inodes = 64 + len(nodes)*8
+    try:
+        v = os.statvfs(STATE)
+        free = v.f_bavail*v.f_frsize
+        inodes = None if v.f_files == 0 else v.f_favail
+        if free < 0 or (inodes is not None and inodes < 0):
+            raise ValueError("Invalid filesystem capacity.")
+    except (OSError, ValueError):
+        return dict(status="unknown", free_bytes=None, free_inodes=None,
+                    required_bytes=minimum_bytes, required_inodes=minimum_inodes)
+    critical = free < minimum_bytes or (inodes is not None and inodes < minimum_inodes)
+    low = free < HISTORY_MIN_FREE_BYTES or (inodes is not None and inodes < HISTORY_MIN_FREE_INODES)
+    return dict(status="critical" if critical else "low" if low else "ready",
+                free_bytes=free, free_inodes=inodes, required_bytes=minimum_bytes,
+                required_inodes=minimum_inodes)
+
+
+def incident_capacity_available(nodes):
+    """Conservative pre-intent headroom check; never delete evidence or bypass."""
+    return incident_storage_health(nodes)["status"] in ("ready", "low")
+
+
+def coordinator_reserve(config, nodes, operation_id, mode):
+    if not incident_capacity_available(nodes):
+        fail("Insufficient incident storage headroom; no shutdown sent. Preserve evidence and free space.")
+    # Check all members under their target leases before publishing any intent.
+    coordinator_import_leased(config, nodes)
+    if any(coordinator_blocked(n) for n in nodes):
+        fail("Shutdown held by shared incident evidence; verify the previous operation and utility recovery.")
+    # Archive every old reservation before publishing a single new one.
+    for n in nodes:
+        coordinator_archive_previous(n, coordinator_read(n["ip"]))
+    boot = coordinator_boot()
+    for n in nodes:
+        name = n.get("cluster", "")
+        r = dict(schema=1, address=n["ip"], enrollment_id=n.get("enrollment_id"),
+                 operation_id=operation_id, outage_id=operation_id, mode=mode, state="dispatching",
+                 feeds=coordinator_feeds(config,n), recovery_seconds=config.get("recovery_seconds",0),
+                 coordinated=bool(name and cluster_mode(config,name)=="coordinated"),
+                 recovered=False, recovery=0, boot_id=boot, completed_at=runtime_wall(),
+                 completed_mono=runtime_monotonic())
+        persist_json(STATE,r,coordinator_path(n["ip"]).name)
+
+
+def coordinator_finish(nodes, operation_id, results):
+    # Publish actual results while still holding target leases. A failed
+    # update leaves the pre-send reservation intact, rather than reopening it.
+    answers = {}
+    if isinstance(results,(list,tuple)):
+        for item in results:
+            if isinstance(item,(list,tuple)) and len(item)==2 and isinstance(item[0],str):
+                answers.setdefault(item[0],[]).append(item[1])
+    for n in nodes:
+        r = coordinator_read(n["ip"])
+        if r is None or r["operation_id"] != operation_id:
+            fail("Shared incident reservation changed.")
+        values=answers.get(n["ip"],[])
+        result=values[0] if len(values)==1 else None
+        state=delivery_status(result)
+        # A coordinated guest request may already have changed guest state
+        # even when the final poweroff was not sent. Don't reclassify it as
+        # a safe retry merely because the final transport expired.
+        if r["coordinated"] and state in COORDINATOR_DEFINITE and state!="preflight_failed":
+            state="uncertain"
+        r.update(state=state, completed_at=runtime_wall(), completed_mono=runtime_monotonic(),
+                 recovery=0, recovery_since=None, recovery_last=None)
+        persist_json(STATE,r,coordinator_path(n["ip"]).name)
+# END MODULE incident_storage.py
+
+
+# BEGIN MODULE incident_recovery.py
+def coordinator_recover(config, readings, clock, epoch, sample_started=None, blocked=()):
+    """Only post-operation, continuously valid utility samples can release a latch.
+
+    This releases same-outage suppression, not unresolved evidence. Enrollment
+    and both old/current feed dependencies must still match or recover.
+    """
+    by_address=dict(readings)
+    boot=coordinator_boot()
+    for n in config.get("nodes",[]):
+        r=coordinator_read(n["ip"])
+        if r is None or r["recovered"] or r["state"] in COORDINATOR_DEFINITE:
+            continue
+        locks=acquire_targets([n])
+        if locks is None:
+            continue
+        try:
+            r=coordinator_read(n["ip"])
+            if r is None or r["recovered"] or r["state"] in COORDINATOR_DEFINITE:
+                continue
+            receipt=evidence_receipt(CFG,coordinator_path(n["ip"]).name,r)
+            if receipt is not None and receipt["release"] and receipt.get("release_enrollment")==n.get("enrollment_id"):
+                continue
+            if r.get("enrollment_id")!=n.get("enrollment_id"):
+                continue
+            if r["state"]=="dispatching" and not operation_active({"id":r["operation_id"]}):
+                r.update(state="uncertain",boot_id=boot,completed_at=runtime_wall(),completed_mono=runtime_monotonic(),
+                         recovery=0,recovery_since=None,recovery_last=None)
+                persist_json(STATE,r,coordinator_path(n["ip"]).name)
+                # A sample that began before orphan classification is not recovery evidence.
+                if sample_started is not None:
+                    continue
+            if sample_started is not None and r["boot_id"]==boot and sample_started <= r["completed_mono"]:
+                continue
+            # A crash after intent is ambiguous, but verified fresh utility
+            # establishes a new outage boundary; its evidence remains on disk.
+            feeds=set(r["feeds"])|set(coordinator_feeds(config,n))
+            restored=n["ip"] not in blocked and bool(feeds) and all(utility_reading(by_address.get(a)) for a in feeds)
+            if r.get("recovery_epoch")!=epoch or r.get("recovery_boot")!=boot or r.get("recovery_revision")!=config.get("revision"):
+                r.update(recovery=0,recovery_since=None,recovery_last=None,
+                         recovery_epoch=epoch,recovery_boot=boot,recovery_revision=config.get("revision"))
+            if r.get("recovery_last")==clock:
+                continue
+            policy=dict(config,recovery_seconds=max(r["recovery_seconds"],config.get("recovery_seconds",0)))
+            if recovery_step(policy,r,restored,clock):
+                r.update(recovered=True,recovered_at=runtime_wall())
+            persist_json(STATE,r,coordinator_path(n["ip"]).name)
+        finally:
+            release_targets(locks)
+# END MODULE incident_recovery.py
+
+
+# BEGIN MODULE incident_admission.py
+def coordinator_available(config, targets):
+    # An affected coordinated group remains indivisible. Do not send its
+    # other members merely because only one member has a manual receipt.
+    held={n["ip"] for n in targets if coordinator_blocked(n)}
+    groups={n.get("cluster") for n in targets if n["ip"] in held
+            and n.get("cluster") and cluster_mode(config,n["cluster"])=="coordinated"}
+    return [n for n in targets if n["ip"] not in held and n.get("cluster") not in groups]
+
+
+def automatic_units(config, members):
+    """Independent remote nodes, complete coordinated groups, exclusive local.
+
+    The stage planner remains authoritative for ordering. Never quietly shrink
+    a coordinated group when inventory or shared evidence changes.
+    """
+    groups = {}
+    units = []
+    for node in members:
+        name = node.get("cluster", "")
+        if name and cluster_mode(config, name) == "coordinated":
+            if name not in groups:
+                groups[name] = []
+                units.append(groups[name])
+            groups[name].append(node)
+        else:
+            units.append([node])
+    for name, group in groups.items():
+        expected = {n["ip"] for n in config["nodes"] if n.get("cluster") == name}
+        if {n["ip"] for n in group} != expected:
+            fail("Incomplete coordinated shutdown scheduling unit.")
+        if any(n.get("local") for n in group):
+            fail("Coordinated shutdown cannot include the controller host.")
+    return units
+
+
+def acquire_automatic_batch(config, targets, busy, worker=None):
+    """Lease every independent unit separately; preserve ordered stages.
+
+    A busy peer cannot poison a same-stage independent unit. A deferred
+    earlier stage prevents admission of later stages until another poll.
+    The controller host is considered only in a separate exclusive batch
+    after remote targets are no longer eligible and remote work has ended.
+    Return only nodes actually admitted, with their live lease handles.
+    """
+    locks = []
+    admitted = []
+    busy_stages = {effective_stage(config, n) for n in config["nodes"]
+                   if n["ip"] in busy}
+    remote_planned = any(not n.get("local") for n in targets)
+    try:
+        for stage, members in stage_batches(config, targets):
+            if any(s < stage for s in busy_stages):
+                break
+            if stage == 9 and (remote_planned or admitted):
+                break
+            deferred = False
+            for unit in automatic_units(config, members):
+                if (any(n["ip"] in busy for n in unit)
+                        or (worker is not None and not worker.can_start(unit))):
+                    deferred = True
+                    continue
+                acquired = acquire_targets(unit)
+                if acquired is None:
+                    deferred = True
+                    continue
+                try:
+                    coordinator_import_leased(config, unit)
+                    if any(coordinator_blocked(n) for n in unit):
+                        deferred = True
+                        continue
+                    locks.extend(acquired)
+                    acquired = None
+                    admitted.extend(unit)
+                finally:
+                    if acquired is not None:
+                        release_targets(acquired)
+            if deferred:
+                # Admit other same-stage units first, but do not overtake a
+                # contended earlier stage. No intent written for deferred units.
+                break
+        selected = {n["ip"] for n in admitted}
+        return [n for n in targets if n["ip"] in selected], locks
     except BaseException:
         release_targets(locks)
         raise
+# END MODULE incident_admission.py
 
 
-def release_targets(locks):
-    for lock in locks:
-        lock.close()
+# BEGIN MODULE incident_evidence.py
+def evidence_name(name):
+    return isinstance(name,str) and bool(re.fullmatch(
+        r"(?:manual-operation(?:-[0-9a-f]{32})?|automatic-operation-[0-9a-f]{32}|"
+        r"incident-evidence-[0-9a-f]{32}|target-delivery-[0-9.]+|"
+        r"target-evidence-[0-9.]+-[0-9a-f]{32})\.json",name))
 
 
+def evidence_digest(name, record):
+    if not evidence_name(name):
+        fail("Invalid evidence filename.")
+    return hashlib.sha256(json.dumps(dict(name=name,record=record),sort_keys=True,
+                                    separators=(",",":"),allow_nan=False).encode()).hexdigest()
+
+
+def evidence_receipt(directory, name, record):
+    """Root-owned exact-content receipt; never rewrite historical outcomes."""
+    identity=evidence_digest(name,record)
+    path=Path(directory)/("incident-resolution-"+identity+".json")
+    try:
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd,"rb") as stream:
+        st=os.fstat(stream.fileno())
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_nlink!=1
+                or stat.S_IMODE(st.st_mode)!=0o640):
+            fail("Unsafe incident resolution receipt.")
+        raw=stream.read(16385)
+    if len(raw)>16384:
+        fail("Oversized incident resolution receipt.")
+    receipt=json.loads(raw)
+    if (not isinstance(receipt,dict) or receipt.get("schema")!=1
+            or receipt.get("digest")!=identity or receipt.get("file")!=name
+            or receipt.get("disposition")!="independently_reviewed_no_pending_remote_jobs"
+            or type(receipt.get("release")) is not bool
+            or not isinstance(receipt.get("operator"),str) or not receipt["operator"]
+            or not isinstance(receipt.get("reason"),str) or not receipt["reason"]):
+        fail("Invalid incident resolution receipt.")
+    return receipt
+
+
+class LegacyEvidenceGeneration:
+    """Process-local Linux filesystem generation for negative manual scans.
+
+    No persisted negative result survives restart, restore or watch loss.
+    The existing target leases exclude legitimate same-target manual writes;
+    all current writers reserve durable target evidence before journal writes.
+    Positive and automatic-latch evidence is never cached here.
+    """
+    def __init__(self):
+        self.fd = None
+        self.identity = None
+        self.clean = set()
+
+    def close(self):
+        self.clean.clear()
+        self.identity = None
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def ensure(self, directory):
+        import ctypes
+        st = directory.stat()
+        identity = (str(directory), st.st_dev, st.st_ino)
+        if self.fd is not None and self.identity == identity:
+            return True
+        self.close()
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+            if fd < 0:
+                return False
+            self.fd = fd
+            # modify, attrib, close_write, move/create/delete and self events.
+            mask = 0x2 | 0x4 | 0x8 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800
+            if libc.inotify_add_watch(fd, os.fsencode(directory), mask) < 0:
+                self.close()
+                return False
+            self.identity = identity
+            return True
+        except (OSError, AttributeError):
+            self.close()
+            return False
+
+    def changed(self):
+        """Invalidate on relevant changes, overflow, malformed events or loss."""
+        import struct
+        if self.fd is None:
+            return True
+        event = struct.Struct("iIII")
+        dirty = False
+        # Bound event processing; a continuously busy queue is not authority.
+        for _ in range(32):
+            try:
+                data = os.read(self.fd, 65536)
+            except BlockingIOError:
+                if dirty:
+                    self.clean.clear()
+                return dirty
+            except OSError:
+                self.close()
+                return True
+            pos = 0
+            while pos < len(data):
+                if len(data) - pos < event.size:
+                    self.close()
+                    return True
+                _, mask, _, size = event.unpack_from(data, pos)
+                pos += event.size
+                if size > len(data) - pos:
+                    self.close()
+                    return True
+                name = data[pos:pos+size].split(bytes(1), 1)[0]
+                pos += size
+                if mask & (0x400 | 0x800 | 0x2000 | 0x4000 | 0x8000):
+                    self.close()
+                    return True
+                if name == b"manual-operation.json" or (name.startswith(b"manual-operation-") and name.endswith(b".json")):
+                    dirty = True
+        self.close()
+        return True
+
+
+_LEGACY_EVIDENCE_GENERATION = LegacyEvidenceGeneration()
+
+
+def legacy_manual_candidates(addresses):
+    """Reuse only a verified negative scan while its generation is unchanged."""
+    addresses = set(addresses)
+    generation = _LEGACY_EVIDENCE_GENERATION
+    watched = generation.ensure(STATE)
+    if watched:
+        generation.changed()
+    missing = addresses - generation.clean
+    if not missing:
+        return {address: [] for address in addresses}
+    result = scan_legacy_manual_candidates(missing)
+    if watched and generation.fd is not None and generation.changed():
+        # A relevant writer changed history during the scan. Repeat without
+        # trusting any negative result from the old generation.
+        result = scan_legacy_manual_candidates(addresses)
+        if generation.fd is not None and generation.changed():
+            fail("Legacy manual evidence changed during reconciliation; retry after it is stable.")
+    if generation.fd is not None:
+        if len(generation.clean) + len(result) > 64:
+            generation.clean.clear()
+        generation.clean.update(a for a, entries in result.items() if not entries)
+    return {address: result.get(address, []) for address in addresses}
+
+
+def scan_legacy_manual_candidates(addresses):
+    """Fresh authoritative scan under target leases; keep conflicting evidence."""
+    result = {address: [] for address in addresses}
+    seen = {address: set() for address in addresses}
+    latest = STATE / "manual-operation.json"
+    for path in [latest, *sorted(STATE.glob("manual-operation-*.json"))]:
+        if not os.path.lexists(path):
+            continue
+        record = operation_read(path)
+        entries = record.get("nodes", {})
+        for address in addresses.intersection(entries):
+            entry = entries.get(address)
+            if not isinstance(entry, dict):
+                continue
+            identity = record.get("id")
+            operation_owner_path(identity)
+            signature = (identity, entry.get("state"), entry.get("enrollment_id"))
+            if signature not in seen[address]:
+                result[address].append((identity, "manual", entry))
+                seen[address].add(signature)
+    return result
+
+
+def legacy_target_evidence(config,node,manual_candidates=None):
+    """Seed missing target state from legacy latches and latest manual journal.
+
+    Never infer a safe non-send from missing or ambiguous legacy records.
+    Old historical automatic receipts already past their recovery boundary are
+    not automatically re-latched. An active reference without evidence is
+    treated as uncertain, not silently discarded.
+    """
+    address=node["ip"]
+    state=read_state()
+    scopes=state.get("node_scopes",{})
+    scope=scopes.get(address)
+    ref=scope.get("sent") if isinstance(scope,dict) else state.get("sent")
+    if not isinstance(scope,dict) and isinstance(ref,dict) and isinstance(ref.get("delivery"),dict) and address not in ref["delivery"]:
+        ref=None
+    candidates=[]
+    if ref is not None:
+        identity=ref.get("incident_id") if isinstance(ref,dict) else None
+        if isinstance(identity,str) and re.fullmatch("[0-9a-f]{32}",identity):
+            known=[r for r in [state.get("sent"),*state.get("incidents",[])]
+                   if isinstance(r,dict) and r.get("incident_id")==identity]
+            archived=STATE/("incident-evidence-"+identity+".json")
+            if os.path.lexists(archived):
+                known.append(operation_read(archived))
+            for record in known:
+                entry=record.get("delivery",{}).get(address)
+                if isinstance(entry,dict):
+                    candidates.append((identity,"automatic",entry))
+            if not candidates:
+                candidates.append((identity,"automatic",{}))
+        else:
+            # Deterministic synthetic identity preserves repeatable import.
+            identity=hashlib.sha256(json.dumps([address,ref],sort_keys=True).encode()).hexdigest()[:32]
+            candidates.append((identity,"automatic",{}))
+    # A pre-coordinator manual history can contain more than the latest
+    # operation. A missing current reservation is not proof it recovered.
+    # Only import records for the exact target; keep conflicting evidence held.
+    if manual_candidates is None:
+        manual_candidates = legacy_manual_candidates({address})
+    candidates.extend(manual_candidates.get(address, ()))
+    # Prefer ambiguity over certainty when the sources disagree. Definite
+    # non-send is left to existing authorization and bounded retry rules.
+    held=[(identity,mode,entry) for identity,mode,entry in candidates
+          if entry.get("state") not in COORDINATOR_DEFINITE]
+    if not held:
+        return None
+    identity,mode,entry=held[-1]
+    status="accepted" if all(e.get("state")=="accepted" for _,_,e in held) else "uncertain"
+    enrollment=entry.get("enrollment_id")
+    # Missing legacy identity cannot authorize recovery of a replaced host.
+    if any(e.get("enrollment_id")!=enrollment for _,_,e in held):
+        enrollment=None
+    name=node.get("cluster","")
+    return dict(schema=1,address=address,enrollment_id=enrollment,
+                operation_id=identity,outage_id=identity,mode=mode,state=status,
+                feeds=coordinator_feeds(config,node),recovery_seconds=config.get("recovery_seconds",0),
+                coordinated=bool(name and cluster_mode(config,name)=="coordinated"),
+                recovered=False,recovery=0,boot_id=coordinator_boot(),completed_at=runtime_wall(),
+                completed_mono=runtime_monotonic(),legacy_import=True,
+                legacy_sources=sorted({i for i,_,_ in held}))
+
+
+def coordinator_import_legacy(config,node,manual_candidates=None):
+    # Caller holds target lease. Never replace an existing coordinator record.
+    if coordinator_read(node["ip"]) is not None:
+        return
+    record=legacy_target_evidence(config,node,manual_candidates)
+    if record is not None:
+        persist_json(STATE,record,coordinator_path(node["ip"]).name)
+
+
+def coordinator_import_leased(config, nodes):
+    missing = [n for n in nodes if coordinator_read(n["ip"]) is None]
+    if not missing:
+        return
+    candidates = legacy_manual_candidates({n["ip"] for n in missing})
+    for node in missing:
+        coordinator_import_legacy(config, node, candidates)
+
+
+def coordinator_import_missing(config):
+    missing = [n for n in config.get("nodes", []) if coordinator_read(n["ip"]) is None]
+    # Remote nodes share the controller lease; the local controller host
+    # needs its existing exclusive lease. Never wait behind a busy target.
+    for local in (False, True):
+        members = [n for n in missing if bool(n.get("local")) == local]
+        if not members:
+            continue
+        locks = acquire_targets(members)
+        if locks is not None:
+            try:
+                coordinator_import_leased(config, members)
+            finally:
+                release_targets(locks)
+            continue
+        # Preserve independent progress if one member is contended.
+        for node in members:
+            locks = acquire_targets([node])
+            if locks is None:
+                continue
+            try:
+                coordinator_import_legacy(config, node)
+            finally:
+                release_targets(locks)
+# END MODULE incident_evidence.py
+
+
+# BEGIN MODULE incident_coordinator.py
 def operation_dispatch(fn, nodes):
     locks = acquire_targets(nodes)
     if locks is None:
@@ -1340,46 +2956,812 @@ class AutomaticDispatchWorker:
 
     def collect(self, state):
         active = []
+        completed = []
         changed = False
         for future, record, local in self.pending:
             if not future.done():
                 active.append((future, record, local))
                 continue
             try:
-                record["results"] = future.result()
+                record_delivery_results(record, future.result())
+                completed.append(record["incident_id"])
             except Exception:
-                record["results"] = "DELIVERY UNCONFIRMED — worker interrupted; no automatic retry"
+                record_delivery_results(record, "DELIVERY UNCONFIRMED — worker interrupted; no automatic retry")
                 LOG.warning("Shutdown worker interrupted; verify independently")
+            persist_incident_evidence(record)
             changed = True
         self.pending = active
         if changed:
             save_state(state)
+        for identity in completed:
+            pending_finish("automatic", identity)
 
 
-def launch_automatic(state, record, targets, mark, dispatch, worker=None):
-    if worker is not None and not worker.can_start(targets):
-        save_state(state)
+def automatic_journal_name(incident_id):
+    if not isinstance(incident_id, str) or not re.fullmatch(r"[0-9a-f]{32}", incident_id):
+        fail("Invalid incident identifier.")
+    return "automatic-operation-" + incident_id + ".json"
+
+
+def persist_incident_evidence(record):
+    identity=record.get("incident_id")
+    if not isinstance(identity,str) or not re.fullmatch("[0-9a-f]{32}",identity):
+        fail("Invalid operation evidence identity.")
+    save_state(record,"incident-evidence-"+identity+".json")
+
+
+def prune_automatic_journals(state, worker):
+    # Recent history is presentation only. Preserve full operation journals,
+    # including old active references and unknown/unfinished records.
+    # Also archive pre-coordinator recent evidence before it can roll out.
+    for record in state.get("incidents",[]):
+        if isinstance(record,dict) and isinstance(record.get("incident_id"),str):
+            persist_incident_evidence(record)
+
+
+def launch_automatic(state, record, targets, mark, dispatch, worker=None, *, config, busy=()):
+    if not incident_capacity_available(targets):
+        LOG.error("Incident storage headroom exhausted; automatic shutdown deferred before intent. Administrative action required.")
         return
-    locks = acquire_targets(targets)
-    if locks is None:
-        LOG.warning("Overlapping shutdown in progress; automatic target deferred before dispatch")
+    planned = len(targets)
+    targets, locks = acquire_automatic_batch(config, targets, busy, worker)
+    if len(targets) != planned:
+        LOG.warning("Automatic shutdown: %s admitted, %s deferred by lease or stage",
+                    len(targets), planned-len(targets))
+    if not targets:
+        release_targets(locks)
         save_state(state)
         return
     try:
-        mark()
+        import secrets
+        record["attempts"] = {n["ip"]:record.get("attempts",{}).get(n["ip"],1) for n in targets}
+        record["incident_id"] = secrets.token_hex(16)
+        locks.append(operation_owner_acquire(record["incident_id"]))
+        pending_begin("automatic", record["incident_id"])
+        record["owner_instance"] = state.get("coordinator_epoch") or secrets.token_hex(16)
+        coordinator_reserve(config, targets, record["incident_id"], "automatic")
+        record["delivery"] = {n["ip"]: dict(state="dispatching", enrollment_id=n.get("enrollment_id"),
+                              result=None, attempt=record.get("attempts", {}).get(n["ip"], 1)) for n in targets}
+        mark(targets)
         state["sent"] = record
+        # Archive prior recent records before truncating the display history.
+        prune_automatic_journals(state, worker)
         state["incidents"] = (state.get("incidents", []) + [record])[-20:]
+        persist_incident_evidence(record)
         save_state(state)  # Durable intent before submitting a single operation.
         LOG.warning("Automatic graceful shutdown: %s", record["reasons"])
+        def execute():
+            journal = OperationJournal(targets, "automatic",
+                lambda data: publish_operation(data, automatic_journal_name(record["incident_id"])),
+                operation_id=record["incident_id"], owner_instance=record["owner_instance"])
+            try:
+                results = dispatch(journal, targets)
+                journal.finish(results, delivery_status)
+                coordinator_finish(targets, record["incident_id"], results)
+                return results
+            except BaseException:
+                journal.interrupted()
+                raise
         if worker is not None:
-            worker.start(record, dispatch, locks, targets)
+            worker.start(record, execute, locks, targets)
             locks = None
         else:
-            record["results"] = dispatch()
+            record_delivery_results(record, execute())
+            persist_incident_evidence(record)
             save_state(state)
+            pending_finish("automatic", record["incident_id"])
     finally:
         if locks is not None:
             release_targets(locks)
+
+
+def publish_operation(data, filename):
+    save_state(data, filename)
+    # Notification failure must never alter persisted delivery state.
+    try:
+        emit_notifications(delivery_events(data, data["updated"]))
+    except Exception:
+        LOG.warning("Local notification event unavailable")
+
+
+def run_manual_operation(config, nodes, kind, execute):
+    # A single fixed manual journal is protected by the existing target leases
+    # and a separate exclusive manual lock; never overwrite an active journal.
+    import fcntl
+    with open(STATE / "manual-operation.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        reconcile_manual_history()
+        def run():
+            import secrets
+            operation_id=secrets.token_hex(16)
+            with operation_owner_acquire(operation_id):
+                pending_begin("manual", operation_id)
+                coordinator_reserve(config, nodes, operation_id, "manual")
+                def publish(data):
+                    # Keep authoritative evidence separate from the latest UI view.
+                    save_state(data, "manual-operation-"+operation_id+".json")
+                    publish_operation(data, "manual-operation.json")
+                journal = OperationJournal(nodes, kind, publish, operation_id=operation_id,
+                                           owner_instance=secrets.token_hex(16))
+                try:
+                    results = execute(dict(config, _journal=journal), journal)
+                    journal.finish(results, delivery_status)
+                    coordinator_finish(nodes, operation_id, results)
+                    pending_finish("manual", operation_id)
+                    return results
+                except BaseException:
+                    journal.interrupted()
+                    raise
+        return operation_dispatch(run, nodes)
+
+
+def incident_observation(c, readings, targets, clock, sample_started, retained, retained_stages):
+    """Bounded, credential-free decision-time observation; never authority."""
+    def finite(v):
+        return type(v) in (int, float) and math.isfinite(v)
+
+    def relative(v):
+        return round(v - clock, 3) if finite(v) and finite(clock) else None
+
+    feeds = {}
+    for address, reading in readings:
+        try:
+            r = validate_reading(reading)
+            feeds[address] = {key: r[key] for key in ("source", "battery_status", "seconds", "charge", "runtime")}
+        except (RuntimeError, TypeError, KeyError):
+            feeds[address] = None
+    policies = {}
+    for node in targets:
+        address = node["ip"]
+        policy, selected = node_policy(c, node)
+        policies[address] = dict(
+            mode=node.get("policy_mode", "global"), dependency=policy["ups_policy"],
+            feeds=sorted(selected or feeds.keys()), cluster=node.get("cluster", ""),
+            stage=node.get("stage", 1), controller_host=bool(node.get("local")),
+            charge=policy["charge"], runtime=policy["runtime"], confirm=policy["confirm"],
+            loss_timeout=policy["loss_timeout"], max_battery_seconds=policy.get("max_battery_seconds", 0),
+            retained_battery_seconds=relative(retained.get(address)),
+            retained_stage_seconds=relative(retained_stages.get(address)))
+        if node.get("cluster"):
+            settings = cluster_settings(c, node["cluster"])
+            policies[address]["cluster_settings"] = {key: settings[key] for key in
+                ("mode", "deadline", "reserve", "fallback", "stage") if key in settings}
+    evidence = dict(schema=1, sample_offset_seconds=relative(sample_started),
+                    readings=feeds, planned=policies,
+                    ups_thresholds={u["ip"]: dict(validate_ups_thresholds(u)) for u in c["ups"]})
+    if len(json.dumps(evidence, allow_nan=False)) > 24576:
+        raise ValueError("Decision observation too large")
+    return evidence
+
+
+def recent_incident_detail(state, identity):
+    """Read a recent automatic decision only; never dispatch or load arbitrary paths."""
+    if not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{32}", identity):
+        fail("Invalid incident identifier.")
+    for record in reversed(state.get("incidents", [])[-20:]):
+        if isinstance(record, dict) and record.get("incident_id") == identity:
+            return dict(incident_id=identity, at=record.get("at"),
+                        reasons=record.get("reasons", []),
+                        observation=record.get("observation"),
+                        delivery={a: {k: item.get(k) for k in ("state", "attempt")}
+                                  for a, item in record.get("delivery", {}).items()})
+    fail("Incident is no longer in the recent history.")
+
+
+def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, sample_started=None):
+    clock = now if clock is None else clock
+    coordinator_import_missing(c)
+    recovery_blocked = coordinator_busy_scopes(c, worker)
+    if sample_started is not None and not 0 <= clock - sample_started <= max(25, c["poll"] * 3 + 10):
+        # Stale collection intervals cannot establish fresh outage evidence.
+        readings = [(address, None) for address, _ in readings]
+    coordinator_recover(c, readings, clock, state.get("coordinator_epoch", "legacy"), sample_started, recovery_blocked)
+    targets, reasons, attempts, selected_groups, readings = scoped_plan(c, state, readings, clock, recovery_blocked)
+    scopes, cluster_scopes = state["node_scopes"], state["cluster_scopes"]
+    retained = retain_battery_cutoffs(c, state, readings, clock, sample_started, recovery_blocked)
+    targets = coordinator_available(c, targets)
+    retained_stages = retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts)
+    # Persist both limits before admission, even if every target is deferred.
+    if sample_started is not None:
+        save_state(state)
+    groups = {n.get("cluster") for n in targets}
+    selected_groups = [name for name in selected_groups if name in groups]
+    attempts = {n["ip"]: attempts[n["ip"]] for n in targets if n["ip"] in attempts}
+    if not targets:
+        if all(scopes[n["ip"]]["sent"] is None for n in c["nodes"]):
+            state["sent"] = None
+        save_state(state)
+        return
+    record = dict(at=now, reasons=reasons, results="Dispatch started — delivery unconfirmed",
+                  decision_at=clock, clock_boot_id=state.get("clock_boot_id"), attempts=attempts)
+    try:
+        record["observation"] = incident_observation(c, readings, targets, clock, sample_started, retained, retained_stages)
+    except Exception:
+        # Diagnostic capture must not block otherwise authorized protection.
+        LOG.warning("Decision observation unavailable; continuing with durable intent")
+    def mark(admitted):
+        for n in admitted:
+            scopes[n["ip"]]["sent"] = dict(incident_id=record["incident_id"], at=now)
+            scopes[n["ip"]]["retry_blocked"] = False
+        admitted_groups = {n.get("cluster") for n in admitted}
+        for name in selected_groups:
+            if name in admitted_groups:
+                cluster_scopes[name]["sent"] = True
+    snapshot = dict(c, nodes=list(c["nodes"]), _batch_started=runtime_monotonic(),
+                    _sample_started=sample_started if sample_started is not None else clock,
+                    _retained_battery_cutoffs=retained,
+                    _retained_positive_cutoffs={a: r["positive_cutoff"]
+                        for a, r in state.get("battery_cutoffs", {}).items()
+                        if r.get("positive_cutoff") is not None},
+                    _retained_stage_cutoffs=retained_stages)
+    return launch_automatic(state, record, targets, mark,
+                            lambda journal, admitted: dispatch_scopes(dict(snapshot, _journal=journal), admitted, readings),
+                            worker, config=c, busy=recovery_blocked)
+
+
+def automatic_step(c, state, readings, now, worker=None, clock=None, sample_started=None):
+    if c.get("protection") is not True or not c.get("authorization"):
+        return
+    # Use one per-node incident path even for global threshold configurations.
+    return scoped_automatic_step(c, state, readings, now, worker, clock, sample_started)
+# END MODULE incident_coordinator.py
+
+
+def acquire_targets(nodes):
+    import fcntl
+    locks = []
+    try:
+        # Remote operations share the controller lease; shutting down the VM host
+        # requires exclusive access so it cannot cut off an active operation.
+        controller = open(STATE / "shutdown-controller-host.lock", "a")
+        locks.append(controller)
+        kind = fcntl.LOCK_EX if any(n.get("local") for n in nodes) else fcntl.LOCK_SH
+        fcntl.flock(controller, kind | fcntl.LOCK_NB)
+        if receiver_maintenance_active():
+            release_targets(locks)
+            return None
+        for a in sorted({ip(n["ip"]) for n in nodes}):
+            lock = open(STATE / ("shutdown-" + a + ".lock"), "a")
+            locks.append(lock)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return locks
+    except BlockingIOError:
+        release_targets(locks)
+        return None
+    except BaseException:
+        release_targets(locks)
+        raise
+
+
+def release_targets(locks):
+    for lock in locks:
+        lock.close()
+
+
+# BEGIN MODULE operations.py
+import threading
+import time
+import secrets
+
+
+class OperationJournal:
+    """Separate, atomic operation record; never used as authority to replay a command."""
+    def __init__(self, nodes, kind, publish, clock=None, operation_id=None, owner_instance=None):
+        self.clock = runtime_wall if clock is None else clock
+        self.publish = publish
+        self.lock = threading.Lock()
+        self.record = dict(id=operation_id or secrets.token_hex(16), kind=kind,
+                           started=self.clock(), updated=self.clock(), status="running",
+                           nodes={n["ip"]: dict(state="pending", name=n.get("name", n["ip"]),
+                                                enrollment_id=n.get("enrollment_id")) for n in nodes})
+        if owner_instance is not None:
+            self.record["owner_instance"] = owner_instance
+        self.publish(self.record)
+
+    def update(self, address, state, result=None):
+        with self.lock:
+            if address not in self.record["nodes"]:
+                return
+            target = self.record["nodes"][address]
+            if target.get("state") == state and target.get("result") == result:
+                return
+            target.update(state=state, result=result)
+            self.record["updated"] = self.clock()
+            self.publish(self.record)
+
+    def finish(self, results, classify):
+        with self.lock:
+            answers = {}
+            for address, result in results:
+                answers.setdefault(address, []).append(result)
+            for address, target in self.record["nodes"].items():
+                values = answers.get(address, [])
+                result = values[0] if len(values) == 1 else None
+                target.update(state=classify(result), result=result)
+            self.record.update(status="finished", updated=self.clock())
+            self.publish(self.record)
+
+    def interrupted(self):
+        with self.lock:
+            for target in self.record["nodes"].values():
+                if target["state"] not in ("accepted", "readiness_failed", "not_sent"):
+                    target.update(state="uncertain", result="Operation interrupted; verify independently")
+            self.record.update(status="interrupted", updated=self.clock())
+            self.publish(self.record)
+
+
+def operation_summary(record, active=None):
+    """Public view excludes enrollment identifiers and any raw configuration."""
+    status = record["status"]
+    if status == "running" and active is False:
+        status = "interrupted_or_unknown"
+    return dict(id=record["id"], kind=record["kind"], status=status,
+                started=record["started"], updated=record["updated"],
+                nodes={a: {k: n.get(k) for k in ("name", "state", "result")}
+                       for a, n in record["nodes"].items()})
+
+
+def operation_owner_path(identity):
+    if not isinstance(identity,str) or not re.fullmatch("[0-9a-f]{32}",identity):
+        fail("Invalid operation owner identity.")
+    return STATE / ("operation-owner-"+identity+".lock")
+
+
+def operation_owner_acquire(identity):
+    """Unique per-operation lease, held from durable intent through outcomes."""
+    import fcntl
+    fd=os.open(operation_owner_path(identity),os.O_CREAT|os.O_EXCL|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    try:
+        stream=os.fdopen(fd,"wb")
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        fcntl.flock(stream,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        return stream
+    except BaseException:
+        stream.close()
+        raise
+
+
+def operation_active(record):
+    """Never infer one worker's activity from a monitor-wide/manual lock."""
+    import fcntl
+    try:
+        path=operation_owner_path(record.get("id"))
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,"rb") as stream:
+            st=os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or st.st_nlink!=1 or stat.S_IMODE(st.st_mode)!=0o600:
+                return False
+            try:
+                fcntl.flock(stream,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                return False
+            except BlockingIOError:
+                return True
+    except (OSError,RuntimeError,ValueError,TypeError):
+        return False
+
+
+def operation_read(path):
+    """Bounded private record read for restart reconciliation."""
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,"rb") as stream:
+        st=os.fstat(stream.fileno())
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid()
+                or st.st_nlink!=1 or stat.S_IMODE(st.st_mode)!=0o600):
+            fail("Unsafe operation evidence.")
+        raw=stream.read(4*1024*1024+1)
+    if len(raw)>4*1024*1024:
+        fail("Oversized operation evidence.")
+    def unique(pairs):
+        result={}
+        for key,value in pairs:
+            if key in result:
+                fail("Duplicate operation field.")
+            result[key]=value
+        return result
+    data=json.loads(raw,object_pairs_hook=unique)
+    if not isinstance(data,dict):
+        fail("Invalid operation evidence.")
+    return data
+
+
+# Admission locks serialize index initialization for each operation mode.
+# A pending marker precedes every reservation and journal write.
+PENDING_LIMIT = 4096
+
+
+def pending_sync(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def pending_directory(mode):
+    if mode not in ("automatic", "manual"):
+        fail("Invalid operation index mode.")
+    path = STATE / (mode + "-pending")
+    try:
+        path.mkdir(mode=0o700)
+        pending_sync(STATE)
+    except FileExistsError:
+        pass
+    st = path.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
+        fail("Unsafe pending operation index.")
+    return path
+
+
+def pending_ready(mode):
+    path = pending_directory(mode) / "ready.json"
+    if not os.path.lexists(path):
+        return False
+    if operation_read(path) != {"schema": 1, "mode": mode}:
+        fail("Invalid pending operation index version.")
+    return True
+
+
+def pending_ids(mode):
+    directory = pending_directory(mode)
+    result = []
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.name == "ready.json":
+                continue
+            if re.fullmatch(r"\.incident-[a-z0-9_]+", entry.name):
+                # Incomplete atomic writes do not establish authority.
+                continue
+            if not re.fullmatch(r"[0-9a-f]{32}\.json", entry.name):
+                fail("Invalid pending operation index member.")
+            identity = entry.name[:-5]
+            if operation_read(directory / entry.name) != {"schema": 1, "mode": mode, "id": identity}:
+                fail("Pending operation index identity differs.")
+            result.append(identity)
+            if len(result) > PENDING_LIMIT:
+                fail("Pending operation index requires offline reconciliation.")
+    return result
+
+
+def pending_begin(mode, identity):
+    operation_owner_path(identity)
+    directory = pending_directory(mode)
+    path = directory / (identity + ".json")
+    if os.path.lexists(path):
+        fail("Duplicate pending operation identity.")
+    persist_json(directory, {"schema": 1, "mode": mode, "id": identity}, path.name)
+
+
+def pending_finish(mode, identity):
+    operation_owner_path(identity)
+    directory = pending_directory(mode)
+    path = directory / (identity + ".json")
+    if not os.path.lexists(path):
+        return
+    if operation_read(path) != {"schema": 1, "mode": mode, "id": identity}:
+        fail("Pending operation index identity differs.")
+    path.unlink()
+    pending_sync(directory)
+
+
+def pending_initialize(mode):
+    persist_json(pending_directory(mode), {"schema": 1, "mode": mode}, "ready.json")
+
+
+def operation_reconcile(path):
+    """Called only with monitor-wide or manual admission exclusion held.
+
+    No transport, no retry, no deletion. An existing terminal outcome is
+    retained; all other unfinished targets become explicitly uncertain.
+    """
+    record=operation_read(path)
+    if record.get("status")!="running" or operation_active(record):
+        return record
+    identity=record.get("id")
+    operation_owner_path(identity)
+    nodes=record.get("nodes")
+    if not isinstance(nodes,dict) or not nodes or any(not isinstance(n,dict) for n in nodes.values()):
+        fail("Invalid orphan operation inventory.")
+    for target in nodes.values():
+        if target.get("state") not in ("accepted","readiness_failed","not_sent","expired","preflight_failed"):
+            target.update(state="uncertain",result="Operation interrupted; verify independently")
+    record.update(status="interrupted",updated=runtime_wall(),reconciled_at=runtime_wall())
+    save_state(record,path.name)
+    return record
+
+
+def reconcile_automatic_startup():
+    """Monitor admission held; stream historical records, never replay them.
+
+    The immutable history remains separate from current reservations. One
+    bounded journal and incident are resident at a time, rather than retaining
+    the complete archive in RAM.
+    """
+    ready = pending_ready("automatic")
+    identities = pending_ids("automatic")
+    journals = (STATE / automatic_journal_name(i) for i in identities) if ready else STATE.glob("automatic-operation-*.json")
+    for path in journals:
+        if not os.path.lexists(path):
+            continue
+        if not re.fullmatch(r"automatic-operation-[0-9a-f]{32}\.json", path.name):
+            continue
+        record = operation_reconcile(path)
+        if automatic_journal_name(record.get("id")) != path.name:
+            fail("Automatic operation identity differs.")
+    state = read_state()
+    changed = False
+    def reconcile_record(record):
+        nonlocal changed
+        identity = record.get("incident_id")
+        operation_owner_path(identity)
+        if operation_active({"id": identity}):
+            return
+        delivery = record.get("delivery", {})
+        if not isinstance(delivery, dict):
+            fail("Invalid incident delivery evidence.")
+        modified = False
+        journal = None
+        for address, target in delivery.items():
+            if not isinstance(target, dict):
+                fail("Invalid incident target evidence.")
+            if target.get("state") != "dispatching":
+                continue
+            if journal is None:
+                path = STATE / automatic_journal_name(identity)
+                journal = operation_read(path) if os.path.lexists(path) else {}
+                if journal and journal.get("id") != identity:
+                    fail("Automatic operation identity differs.")
+            known = journal.get("nodes", {}).get(address, {})
+            if (known.get("enrollment_id") == target.get("enrollment_id")
+                    and known.get("state") == "accepted"):
+                target.update(state="accepted", result=known.get("result"))
+            else:
+                target.update(state="uncertain", result="Operation interrupted; verify independently")
+            modified = True
+        if modified:
+            record["results"] = [(address, target.get("result")) for address, target in delivery.items()]
+            record["reconciled_at"] = runtime_wall()
+            persist_incident_evidence(record)
+            changed = True
+        for scope in state.get("node_scopes", {}).values():
+            ref = scope.get("sent")
+            if isinstance(ref, dict) and ref.get("incident_id") == identity:
+                scope["retry_blocked"] = True
+                changed = True
+    evidence = (STATE / ("incident-evidence-" + i + ".json") for i in identities) if ready else STATE.glob("incident-evidence-*.json")
+    for path in evidence:
+        if not os.path.lexists(path):
+            continue
+        if not re.fullmatch(r"incident-evidence-[0-9a-f]{32}\.json", path.name):
+            continue
+        record = operation_read(path)
+        if path.name != "incident-evidence-" + str(record.get("incident_id")) + ".json":
+            fail("Incident evidence identity differs.")
+        reconcile_record(record)
+    for record in [state.get("sent"), *state.get("incidents", [])]:
+        if isinstance(record, dict) and isinstance(record.get("incident_id"), str):
+            reconcile_record(record)
+    if changed:
+        save_state(state)
+    # Per-target reservations remain authoritative even without a journal.
+    for identity in identities:
+        if not operation_active({"id": identity}):
+            pending_finish("automatic", identity)
+    if not ready:
+        pending_initialize("automatic")
+
+
+def reconcile_manual_history(*, all_archives=False):
+    """Caller holds manual-operation.lock, so no new manual writer races."""
+    latest=STATE/"manual-operation.json"
+    if os.path.lexists(latest):
+        record=operation_reconcile(latest)
+        identity=record.get("id")
+        operation_owner_path(identity)
+        archive=STATE/("manual-operation-"+identity+".json")
+        if os.path.lexists(archive):
+            operation_reconcile(archive)
+        else:
+            # Preserve pre-coordinator latest history before overwriting it.
+            save_state(record,archive.name)
+    ready = pending_ready("manual")
+    identities = pending_ids("manual")
+    paths = (STATE / ("manual-operation-" + i + ".json") for i in identities) if ready else STATE.glob("manual-operation-*.json")
+    for path in paths:
+        if os.path.lexists(path) and re.fullmatch(r"manual-operation-[0-9a-f]{32}\.json", path.name):
+            record = operation_reconcile(path)
+            if path.name != "manual-operation-" + str(record.get("id")) + ".json":
+                fail("Manual operation identity differs.")
+    for identity in identities:
+        if not operation_active({"id": identity}):
+            pending_finish("manual", identity)
+    if not ready:
+        pending_initialize("manual")
+
+
+def reconcile_manual_startup():
+    import fcntl
+    with open(STATE/"manual-operation.lock","a") as lock:
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        reconcile_manual_history(all_archives=True)
+# END MODULE operations.py
+
+
+# BEGIN MODULE notifications.py
+"""Pure notification events and a bounded, per-destination retry queue.
+
+No socket, process, credential, shutdown, or configuration mutation occurs
+here. The eventual isolated sender owns its queue and egress privileges.
+"""
+import hashlib
+import json
+
+MAX_QUEUE = 128
+MAX_ATTEMPTS = 5
+MAX_DESTINATIONS = 8
+SEVERITIES = {"info": 0, "warning": 1, "critical": 2}
+EVENTS = {
+    "utility_lost": "warning", "utility_restored": "info",
+    "ups_unreachable": "warning", "ups_reachable": "info",
+    "receiver_failed": "warning", "receiver_restored": "info",
+    "shutdown_started": "critical", "shutdown_accepted": "info",
+    "shutdown_failed": "critical", "shutdown_uncertain": "critical",
+    "protection_disabled": "warning", "update_completed": "info",
+    "update_failed": "critical", "test_notification": "info",
+}
+
+
+def make_event(kind, subject, occurrence, at):
+    if kind not in EVENTS or not isinstance(subject, str) or not 1 <= len(subject) <= 128:
+        raise ValueError("Invalid notification event.")
+    if not isinstance(occurrence, str) or not 1 <= len(occurrence) <= 128:
+        raise ValueError("Invalid event occurrence.")
+    if type(at) not in (int, float) or not 0 <= at < 2**53:
+        raise ValueError("Invalid event timestamp.")
+    # No arbitrary diagnostic text, SNMP profile, host key or credentials.
+    digest = hashlib.sha256(json.dumps([kind, subject, occurrence], separators=(",", ":")).encode()).hexdigest()
+    return dict(id=digest, kind=kind, severity=EVENTS[kind], subject=subject, at=at)
+
+
+def power_transitions(previous, current, at, occurrence):
+    """Return power events without interpreting an invalid reading as restoration.
+
+    Reachability and last known power are distinct. The caller provides only
+    validated source states: utility, battery, other or unknown.
+    """
+    history = dict(previous)
+    events = []
+    for address, state in current.items():
+        if state not in ("utility", "battery", "other", "unknown"):
+            state = "unknown"
+        old = previous.get(address, {})
+        known = old.get("known")
+        reachable = state != "unknown"
+        if old and reachable != old.get("reachable"):
+            events.append(make_event("ups_reachable" if reachable else "ups_unreachable", address, occurrence, at))
+        elif not old and not reachable:
+            events.append(make_event("ups_unreachable", address, occurrence, at))
+        if state == "battery" and known != "battery":
+            events.append(make_event("utility_lost", address, occurrence, at))
+        elif state == "utility" and known == "battery":
+            events.append(make_event("utility_restored", address, occurrence, at))
+        history[address] = dict(reachable=reachable, known=state if state in ("utility", "battery") else known)
+    return {a: history[a] for a in current}, events
+
+
+def delivery_events(operation, at):
+    """Build stable events from persisted operation phases; no raw result text."""
+    events = []
+    incident = operation["id"]
+    for address, node in operation["nodes"].items():
+        state = node.get("state")
+        kind = {"accepted": "shutdown_accepted", "readiness_failed": "shutdown_failed",
+                "not_sent": "shutdown_failed", "guest_barrier_failed": "shutdown_failed",
+                "preflight_failed": "shutdown_failed", "uncertain": "shutdown_uncertain"}.get(state)
+        if kind:
+            events.append(make_event(kind, address, incident, at))
+        elif state == "dispatching":
+            events.append(make_event("shutdown_started", address, incident, at))
+    return events
+
+
+def enqueue(queue, events, destinations, now):
+    """Return a new bounded queue and explicit count of dropped jobs.
+
+    Destinations contain public IDs, enabled flags and severity filters only.
+    Secrets belong exclusively to the sender's root-provisioned config.
+    """
+    if len(destinations) > MAX_DESTINATIONS:
+        raise ValueError("Too many notification destinations.")
+    result = list(queue)
+    existing = {(job["destination"], job["event"]["id"]) for job in result}
+    dropped = 0
+    for event in events:
+        for dest in destinations:
+            if not dest.get("enabled") or (event["kind"] != "test_notification" and SEVERITIES[event["severity"]] < SEVERITIES[dest.get("minimum", "info")]):
+                continue
+            key = (dest["id"], event["id"])
+            if key in existing:
+                continue
+            if len(result) >= MAX_QUEUE:
+                # Never silently evict an in-flight or more severe message.
+                dropped += 1
+                continue
+            result.append(dict(destination=dest["id"], event=event, status="queued", attempts=0, due=now))
+            existing.add(key)
+    return result, dropped
+
+
+def next_due(queue, now):
+    return next((j for j in queue if j["status"] in ("queued", "retry") and j["due"] <= now), None)
+
+
+def begin_attempt(job, now):
+    if job["status"] not in ("queued", "retry") or job["due"] > now or job["attempts"] >= MAX_ATTEMPTS:
+        raise ValueError("Notification attempt unavailable.")
+    return dict(job, status="sending", attempts=job["attempts"]+1, started=now)
+
+
+def finish_attempt(job, result, now):
+    if job["status"] != "sending":
+        raise ValueError("No notification attempt in progress.")
+    if result == "accepted":
+        return dict(job, status="accepted", finished=now)
+    if result == "uncertain":
+        # SMTP and HTTPS can have accepted a message before disconnecting.
+        return dict(job, status="uncertain", finished=now)
+    if result == "permanent" or job["attempts"] >= MAX_ATTEMPTS:
+        return dict(job, status="failed", finished=now)
+    if result != "retryable":
+        raise ValueError("Invalid notification result.")
+    return dict(job, status="retry", due=now + min(3600, 30 * 2**(job["attempts"]-1)))
+
+
+def recover_queue(queue, now):
+    """Interrupted sends are uncertain and never blindly replayed."""
+    return [finish_attempt(j, "uncertain", now) if j["status"] == "sending" else j for j in queue]
+# END MODULE notifications.py
+
+# BEGIN MODULE notification_events.py
+import socket
+
+
+NOTIFICATION_SOCKET = "/run/pveups-notify.sock"
+
+
+def emit_notifications(events, socket_factory=socket.socket):
+    """Best-effort local datagrams only, with no waits or network egress."""
+    if not events:
+        return
+    try:
+        with socket_factory(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as sock:
+            for event in events:
+                try:
+                    sock.sendto(json.dumps(event, allow_nan=False, separators=(",", ":")).encode(),
+                                NOTIFICATION_SOCKET)
+                except (OSError, ValueError, TypeError):
+                    # A missing/full notification socket must never inhibit poweroff.
+                    continue
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def notification_power_states(readings, validate):
+    states = {}
+    for address, reading in readings:
+        try:
+            source = validate(reading)["source"]
+            states[address] = "utility" if source == 3 else "battery" if source == 5 else "other"
+        except (RuntimeError, TypeError, KeyError, ValueError):
+            states[address] = "unknown"
+    return states
+# END MODULE notification_events.py
+
 
 def manual_cluster(c, name, native=False):
     if name not in c.get("clusters", {}):
@@ -1391,13 +3773,37 @@ def manual_cluster(c, name, native=False):
     if native:
         # Explicit emergency selection: deliver() checks each enrolled pinned
         # receiver independently; one offline node does not suppress others.
-        return live_dispatch(dict(c, nodes=nodes, authorization=None))
+        return live_dispatch(dict(c, nodes=nodes, authorization=None,
+                                  _poweroff_deadline=runtime_monotonic() + POWEROFF_WINDOW))
+    if c.get("_journal"):
+        for n in nodes:
+            c["_journal"].update(n["ip"], "cluster_preflight")
+    preflight_end = runtime_monotonic() + 5 * SSH_WINDOW
     if any(n.get("receiver") != "live" for n in nodes) or parallel(nodes, verify_node) != ["live"] * len(nodes):
         return [(n["ip"], "NOT SENT — cluster receiver preflight failed") for n in nodes]
+    if runtime_monotonic() > preflight_end:
+        return [(n["ip"], "NOT SENT — shutdown request deadline expired") for n in nodes]
     manual = dict(c, nodes=nodes, authorization=None)
-    if cluster_mode(c, name) == "coordinated":
-        return coordinated_dispatch(manual, name, nodes)
-    return live_dispatch(manual)
+    return dispatch_scopes(manual, nodes, ())
+
+
+# BEGIN MODULE decision.py
+def validate_reading(r):
+    if not isinstance(r, dict) or any(type(r.get(k)) is not int for k in ("battery_status", "seconds", "runtime", "charge", "source")):
+        raise RuntimeError("Invalid UPS reading.")
+    if (
+        r["battery_status"] not in (2, 3, 4)
+        or r["source"] not in (1, 2, 3, 4, 5, 6, 7)
+        or not 0 <= r["charge"] <= 100
+        or not 0 <= r["runtime"] <= 10080
+        or r["seconds"] < 0
+    ):
+        raise RuntimeError("Invalid UPS reading.")
+    if r["source"] == 1:
+        raise RuntimeError("Unknown UPS output source.")
+    if r["source"] == 3 and r["seconds"] > 0:
+        raise RuntimeError("Inconsistent utility-power reading.")
+    return r
 
 
 def evaluate(c, history, addr, r, now):
@@ -1408,11 +3814,12 @@ def evaluate(c, history, addr, r, now):
         try:
             validate_reading(r)
         except RuntimeError:
-            h.update(threshold_count=0, battery_count=0)
+            h.update(threshold_count=0, battery_count=0, battery_since=None)
             return False, "invalid reading"
     if r is None:
         h["threshold_count"] = 0
         h["battery_count"] = 0
+        h["battery_since"] = None
         last = h["last_battery"]
         elapsed = now - last if last is not None else -1
         return (
@@ -1422,39 +3829,113 @@ def evaluate(c, history, addr, r, now):
     on = r["source"] == 5
     if not on:
         # Other sources (bypass, booster, reducer, off) do not establish battery outage.
-        h.update(battery_count=0, threshold_count=0, last_battery=None, confirmed=False)
+        h.update(battery_count=0, threshold_count=0, last_battery=None, confirmed=False, battery_since=None)
         return False, "not on battery"
+    last = h.get("last_battery")
+    if h.get("battery_since") is None or now < h["battery_since"] or (last is not None and now - last > 2 * c.get("poll", 5) + 10):
+        h.update(battery_since=now, battery_count=0, threshold_count=0, confirmed=False)
     h["battery_count"] += 1
     h["last_battery"] = now
     if h["battery_count"] >= 2:
         h["confirmed"] = True
     if r["battery_status"] in (3, 4):
         return True, "UPS reports low/depleted battery while on battery"
+    limit = c.get("max_battery_seconds", 0)
+    if limit and h["battery_count"] >= 2 and now - h["battery_since"] >= limit:
+        return True, "maximum time on battery reached"
     critical = r["charge"] <= c["charge"] or r["runtime"] <= c["runtime"]
     h["threshold_count"] = h["threshold_count"] + 1 if critical else 0
     return h["threshold_count"] >= c["confirm"], "battery charge/runtime threshold"
 
 
-def read_state():
-    p = STATE / "incident.json"
+def utility_reading(r):
+    try:
+        return validate_reading(r)["source"] == 3
+    except (RuntimeError, TypeError, KeyError):
+        return False
+
+
+def recovery_step(c, state, restored, now):
+    """Require continuous fresh utility samples; zero retains legacy two-poll behavior."""
+    last = state.get("recovery_last")
+    if not restored or (last is not None and (now < last or now - last > 2 * c.get("poll", 5) + 10)):
+        state.update(recovery=0, recovery_since=None, recovery_last=None)
+    if not restored:
+        return False
+    if state.get("recovery_since") is None:
+        state["recovery_since"] = now
+    state["recovery_last"] = now
+    state["recovery"] = min(2, state.get("recovery", 0) + 1)
+    return state["recovery"] >= 2 and now - state["recovery_since"] >= c.get("recovery_seconds", 0)
+
+
+def incident_step(c, state, readings, now, mode, recovery_blocked=False, allow_latched=False):
+    # Shared by the monitor and isolated tests. Never performs network I/O.
+    if mode != "cluster":
+        return []
+    reasons = []
+    overrides = {u["ip"]: u.get("thresholds", {}) for u in c.get("ups", [])}
+    for address, r in readings:
+        local = dict(c)
+        for key,value in overrides.get(address, {}).items():
+            # Explicit node charge/runtime thresholds take precedence.
+            # Node policy does not currently override elapsed time.
+            if key in ("charge","runtime") and c.get("_node_threshold_override"):
+                continue
+            if key in ("charge","runtime","max_battery_seconds"):
+                local[key] = value
+        trip, reason = evaluate(local, state["history"], address, r, now)
+        if trip:
+            reasons.append(address + " " + reason)
+    restored = bool(readings) and all(utility_reading(r) for _, r in readings)
+    if recovery_step(c, state, restored and not recovery_blocked, now):
+        state["sent"] = None
+    if c.get("ups_policy", "any") == "all" and len(reasons) != len(readings):
+        return []
+    return reasons if state["sent"] is None or allow_latched else []
+
+
+def initialize_decision_clock(state, boot_id):
+    # Keep durable delivery latches; reset timing evidence on reboot/legacy migration.
+    scopes = [state, *state.get("node_scopes", {}).values(), *state.get("cluster_scopes", {}).values()]
+    for scope in scopes:
+        scope.update(recovery=0, recovery_since=None, recovery_last=None)
+        if state.get("clock_boot_id") != boot_id:
+            scope["history"] = {}
+        else:
+            for history in scope.get("history", {}).values():
+                # Require fresh readings after a service restart.
+                history.update(battery_count=0, threshold_count=0, confirmed=False)
+    state["clock_boot_id"] = boot_id
+# END MODULE decision.py
+
+
+# BEGIN MODULE state.py
+import json
+import os
+import tempfile
+
+
+def load_incident(directory):
+    p = directory / "incident.json"
     if not p.exists():
         return {"history": {}, "sent": None}
     s = json.loads(p.read_text())
-    if not isinstance(s.get("history"), dict) or "sent" not in s:
-        fail("Invalid incident state; inspect before restarting.")
+    if not isinstance(s, dict) or not isinstance(s.get("history"), dict) or "sent" not in s:
+        raise RuntimeError("Invalid incident state; inspect before restarting.")
     return s
 
 
-def save_state(s, filename="incident.json"):
-    p = STATE / filename
-    fd, tmp = tempfile.mkstemp(dir=STATE, prefix=".incident-")
+def persist_json(directory, s, filename="incident.json"):
+    p = directory / filename
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".incident-")
     try:
         with os.fdopen(fd, "w") as f:
             json.dump(s, f)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, p)
-        dirfd = os.open(STATE, os.O_DIRECTORY)
+        dirfd = os.open(directory, os.O_DIRECTORY)
         try:
             os.fsync(dirfd)
         finally:
@@ -1462,22 +3943,18 @@ def save_state(s, filename="incident.json"):
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+# END MODULE state.py
 
 
-def incident_step(c, state, readings, now, mode):
-    # Shared by the monitor and isolated tests. Never performs network I/O.
-    if mode != "cluster":
-        return []
-    reasons = []
-    for address, r in readings:
-        trip, reason = evaluate(c, state["history"], address, r, now)
-        if trip:
-            reasons.append(address + " " + reason)
-    restored = bool(readings) and all(r is not None and r["source"] == 3 for _, r in readings)
-    state["recovery"] = min(2, state.get("recovery", 0) + 1) if restored else 0
-    if state["recovery"] >= 2:
-        state["sent"] = None
-    return reasons if state["sent"] is None else []
+def read_state():
+    return load_incident(STATE)
+
+
+def save_state(s, filename="incident.json"):
+    return persist_json(STATE, s, filename)
+
+
+
 
 
 def simulation_report(policy, scenario, charge=25, runtime=8):
@@ -1577,30 +4054,59 @@ def simulation_report(policy, scenario, charge=25, runtime=8):
     return {"scenario": scenario, "status": "PASS" if ok else "FAIL", "events": events}
 
 
-def scoped_automatic_step(c, state, readings, now, worker=None):
+# BEGIN MODULE scoped_planner.py
+def scoped_plan(c, state, readings, clock, recovery_blocked=False):
     # Independent durable intent per address; prior global intent is inherited
     # conservatively. Reconfiguration/restart never clears an unrecovered latch.
+    by_address = dict(readings)
+    readings = [(u["ip"], by_address.get(u["ip"])) for u in c["ups"]]
     scopes = state.setdefault("node_scopes", {})
     previous = state.get("sent")
+    # Runtime passes affected addresses; retain the bool contract for pure simulations.
+    def blocked(address):
+        return recovery_blocked if isinstance(recovery_blocked, bool) else address in recovery_blocked
     authorization = c["authorization"]
     targets, reasons = [], []
+    attempts = {}
+    known_records = {r.get("incident_id"): r for r in state.get("incidents", [])
+                     if isinstance(r, dict) and r.get("incident_id")}
+    external_controller = not any(n.get("local") for n in c["nodes"])
     triggered_groups = set()
     selected_groups = []
     for n in c["nodes"]:
         address = n["ip"]
-        ns = scopes.setdefault(address, dict(history={}, sent=previous, recovery=0))
+        inherited=previous
+        if isinstance(previous,dict) and isinstance(previous.get("delivery"),dict) and address not in previous["delivery"]:
+            inherited=None
+        ns = scopes.setdefault(address, dict(history={}, sent=inherited, recovery=0))
         if ns.get("authorization") != authorization:
-            ns.update(history={}, recovery=0, authorization=authorization)
+            ns.update(history={}, recovery=0, recovery_since=None, recovery_last=None,
+                      authorization=authorization, retry_blocked=True)
         policy, selected = node_policy(c, n)
         relevant = [(a, r) for a, r in readings if not selected or a in selected]
-        trips = incident_step(policy, ns, relevant, now, "cluster")
-        if trips and n.get("policy_mode", "global") != "disabled":
-            name = n.get("cluster", "")
-            if name and cluster_mode(c, name) == "coordinated":
-                triggered_groups.add(name)
-            else:
-                targets.append(n)
-            reasons.extend(address + " via " + reason for reason in trips)
+        trips = incident_step(policy, ns, relevant, clock, "cluster", blocked(address), allow_latched=True)
+        if not trips or n.get("policy_mode", "global") == "disabled":
+            continue
+        name = n.get("cluster", "")
+        coordinated = bool(name and cluster_mode(c, name) == "coordinated")
+        if ns["sent"] is not None:
+            # Do not replay a coordinated guest operation or a local-controller
+            # sequence. Extra native retries require fresh battery evidence,
+            # enough reserve, the original enrollment, and an exact recorded
+            # pre-POWER failure. A crash, ambiguous ACK or inventory edit holds.
+            ref = ns["sent"]
+            prior = known_records.get(ref.get("incident_id")) if isinstance(ref, dict) else None
+            budget = runtime_budget(c, [n], relevant, 60)
+            if (coordinated or not external_controller or ns.get("retry_blocked")
+                    or budget is None or budget < 45
+                    or not retryable_readiness(prior, n, clock, state.get("clock_boot_id"))):
+                continue
+            attempts[address] = 2
+        if coordinated:
+            triggered_groups.add(name)
+        else:
+            targets.append(n)
+        reasons.extend(address + " via " + reason for reason in trips)
     cluster_scopes = state.setdefault("cluster_scopes", {})
     for name in c.get("clusters", {}):
         if cluster_mode(c, name) != "coordinated":
@@ -1613,9 +4119,8 @@ def scoped_automatic_step(c, state, readings, now, worker=None):
             group_state["sent"] = True
         selected = [node_policy(c, n)[1] for n in members]
         relevant = [r for a, r in readings if any(not ips or a in ips for ips in selected)]
-        restored = bool(relevant) and all(r is not None and r["source"] == 3 for r in relevant)
-        group_state["recovery"] = min(2, group_state.get("recovery", 0) + 1) if restored else 0
-        if group_state["recovery"] >= 2:
+        restored = bool(relevant) and all(utility_reading(r) for r in relevant)
+        if recovery_step(c, group_state, restored and not any(blocked(n["ip"]) for n in members), clock):
             group_state["sent"] = None
         if name in triggered_groups and group_state["sent"] is None:
             targets.extend(members)
@@ -1624,38 +4129,76 @@ def scoped_automatic_step(c, state, readings, now, worker=None):
             for n in members:
                 if scopes[n["ip"]]["sent"] is None:
                     scopes[n["ip"]]["sent"] = True
-    if not targets:
-        if all(scopes[n["ip"]]["sent"] is None for n in c["nodes"]):
-            state["sent"] = None
-        save_state(state)
-        return
-    record = dict(at=now, reasons=reasons, results="Dispatch started — delivery unconfirmed")
-    def mark():
-        for n in targets:
-            scopes[n["ip"]]["sent"] = dict(record)
-        for name in selected_groups:
-            cluster_scopes[name]["sent"] = True
-    snapshot = dict(c, nodes=list(c["nodes"]))
-    return launch_automatic(state, record, targets, mark,
-                            lambda: dispatch_scopes(snapshot, targets, readings), worker)
+    return targets, reasons, attempts, selected_groups, readings
+# END MODULE scoped_planner.py
 
+# BEGIN MODULE simulator.py
+"""Synthetic timeline using the shared, side-effect-free scoped planner."""
 
-def automatic_step(c, state, readings, now, worker=None):
-    if c.get("protection") is not True or not c.get("authorization"):
-        return
-    if scoped_config(c) or "node_scopes" in state:
-        return scoped_automatic_step(c, state, readings, now, worker)
-    if state.get("authorization") != c["authorization"]:
-        state.update(history={}, recovery=0, authorization=c["authorization"])
-    reasons = incident_step(c, state, readings, now, "cluster")
-    if not reasons:
-        save_state(state)
-        return
-    # Durable intent before any I/O. A crash may lose delivery, never replay it.
-    record = {"at": now, "reasons": reasons, "results": "Dispatch started — delivery unconfirmed"}
-    snapshot = dict(c, nodes=list(c["nodes"]))
-    return launch_automatic(state, record, snapshot["nodes"], lambda: None,
-                            lambda: live_dispatch(snapshot), worker)
+def simulate_topology(config, phases):
+    """Predict shutdown intent only; all simulated deliveries are assumed accepted.
+
+    No live SSH/SNMP, subprocesses, state files, clock or global monkeypatches.
+    """
+    if not 1 <= len(phases) <= 3:
+        raise ValueError("Use one to three simulation phases.")
+    addresses = {u["ip"] for u in config["ups"]}
+    if not addresses or not config["nodes"] or len(addresses)>20 or len(config["nodes"])>32:
+        raise ValueError("Configure UPS devices and nodes before simulating.")
+    c = dict(config, authorization="simulation")
+    poll = c["poll"]
+    if type(poll) is not int or not 5 <= poll <= 60:
+        raise ValueError("Invalid simulation poll.")
+    # Validate all inputs before evaluating any phase.
+    for phase in phases:
+        if (not isinstance(phase,dict) or set(phase)!={"duration","charge","runtime","feeds"}
+                or type(phase["duration"]) is not int or not 5<=phase["duration"]<=3600
+                or type(phase["charge"]) is not int or not 0<=phase["charge"]<=100
+                or type(phase["runtime"]) is not int or not 0<=phase["runtime"]<=10080
+                or not isinstance(phase["feeds"],dict) or set(phase["feeds"])!=addresses
+                or any(v not in ("utility","battery","low","unknown") for v in phase["feeds"].values())):
+            raise ValueError("Invalid simulated phase.")
+    state = {"history":{}, "sent":None}
+    elapsed = 0
+    events = ["SIMULATION ONLY — starts with a fresh incident state; assumes every planned delivery is accepted instantly.",
+              "Real receiver, guest barrier, quorum, runtime reserve, deadline and network behavior are not simulated."]
+    count = 0
+    for index, phase in enumerate(phases,1):
+        ticks = (phase["duration"]+poll-1)//poll
+        events.append("Phase "+str(index)+" at +"+str(elapsed)+"s · "+", ".join(a+"="+v for a,v in sorted(phase["feeds"].items())))
+        for tick in range(ticks):
+            readings=[]
+            for address, source in sorted(phase["feeds"].items()):
+                r = None
+                if source != "unknown":
+                    r = dict(source=3 if source=="utility" else 5, seconds=0 if source=="utility" else tick*poll,
+                             battery_status=3 if source=="low" else 2,
+                             charge=100 if source=="utility" else phase["charge"],
+                             runtime=120 if source=="utility" else phase["runtime"])
+                readings.append((address,r))
+            prior = {a for a,n in state.get("node_scopes",{}).items() if n["sent"] is not None}
+            targets,reasons,attempts,groups,_ = scoped_plan(c,state,readings,elapsed)
+            current = {a for a,n in state["node_scopes"].items() if n["sent"] is not None}
+            recovered = sorted(prior-current)
+            if recovered and len(events)<96:
+                events.append("+"+str(elapsed)+"s · rearmed: "+", ".join(recovered))
+            if targets:
+                count += 1
+                if len(events)<96:
+                    events.append("+"+str(elapsed)+"s · planned shutdown batch "+str(count))
+                    for stage,nodes in stage_batches(c,targets):
+                        if len(events)<96:
+                            events.append("Stage "+str(stage)+": "+", ".join(n["ip"] for n in nodes))
+                    if reasons and len(events)<96:
+                        events.append("Trigger: "+"; ".join(reasons)[:600])
+                for n in targets:
+                    state["node_scopes"][n["ip"]]["sent"]=True
+                for name in groups:
+                    state["cluster_scopes"][name]["sent"]=True
+            elapsed += poll
+    events.append("Total simulated shutdown batches: "+str(count)+" · elapsed "+str(elapsed)+"s (rounded to poll intervals).")
+    return dict(scenario="Configured topology timeline",status="SIMULATED",events=events)
+# END MODULE simulator.py
 
 
 def monitor():
@@ -1673,16 +4216,345 @@ def monitor():
 
     with open(STATE / "monitor.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        started=runtime_monotonic()
+        reconcile_automatic_startup()
+        reconcile_manual_startup()
+        elapsed=runtime_monotonic()-started
+        LOG.info("Startup evidence reconciliation completed in %.3f seconds",elapsed)
+        try:
+            save_state(dict(generation=c.get("generation"),boot_id=coordinator_boot(),
+                            at=runtime_wall(),elapsed_ms=round(elapsed*1000)),"startup-status.json")
+        except (OSError,ValueError,RuntimeError):
+            LOG.warning("Optional startup timing report unavailable.")
         monitor_loop(c, armed)
 
 
+
+
+# BEGIN MODULE health.py
+def health_snapshot(config, verify, cluster_check, targets, parallel, now):
+    """Read-only checks. No credentials or raw transport output enter the report."""
+    nodes = config["nodes"]
+    statuses = parallel(nodes, verify)
+    node_status = {n["ip"]: status if status in ("live", "legacy", "unverified") else "unverified"
+                   for n, status in zip(nodes, statuses)}
+    target_ips = {n["ip"] for n in targets}
+    clusters = {}
+    for name, spec in config.get("clusters", {}).items():
+        if isinstance(spec, dict) and spec.get("mode") == "coordinated":
+            members = [n for n in nodes if n.get("cluster") == name]
+            if any(n["ip"] in target_ips for n in members):
+                clusters[name] = bool(cluster_check(config, name, members))
+    return dict(at=now(), revision=config.get("revision"), nodes=node_status, clusters=clusters,
+                targets=sorted(target_ips), ok=bool(target_ips)
+                and all(node_status.get(a) == "live" for a in target_ips) and all(clusters.values()))
+# END MODULE health.py
+
+
+def scheduled_health(config):
+    try:
+        data = health_snapshot(config, verify_node, cluster_preflight, protection_targets(config), parallel, runtime_wall)
+        save_state(data, "health.json")
+    except Exception:
+        LOG.warning("Scheduled receiver health check failed")
+
+
+# BEGIN MODULE history.py
+"""Bounded optional history. No network or shutdown commands."""
+import ipaddress
+import os
+import queue
+import sqlite3
+import threading
+import time
+
+HISTORY_MAX_ROWS = 6000000
+HISTORY_MAX_BYTES = 1024 * 1024 * 1024
+HISTORY_BASELINE_DAYS = 14
+HISTORY_BASELINE_UPS = 20
+# Optional telemetry must yield well before emergency incident storage does.
+HISTORY_MIN_FREE_BYTES = 256 * 1024 * 1024
+HISTORY_MIN_FREE_INODES = 512
+HISTORY_INTERVAL = 60
+HISTORY_WINDOWS = (1, 6, 24, 168, 336, 720, 2160)
+HISTORY_POINTS = 720
+
+
+def history_sample(address, reading, stamp, validate, metrics=None):
+    address = str(ipaddress.IPv4Address(address))
+    at = int(stamp)
+    if not 0 <= at < 2**53:
+        raise ValueError("Invalid sample time.")
+    try:
+        r = validate(reading)
+    except (RuntimeError, ValueError, TypeError, KeyError):
+        return at, address, "unknown", None, None, None, None
+    source = "utility" if r["source"] == 3 else "battery" if r["source"] == 5 else "other"
+    metrics = metrics if isinstance(metrics, dict) else {}
+    load, voltage = metrics.get("load"), metrics.get("input_voltage")
+    return (at, address, source, r["charge"], r["runtime"],
+            load if type(load) is int and 0 <= load <= 200 else None,
+            voltage if type(voltage) is int and 0 <= voltage <= 1000 else None)
+
+
+def history_storage_available(path):
+    """Best-effort headroom check; other processes can still consume storage."""
+    v = os.statvfs(path.parent)
+    return (v.f_bavail * v.f_frsize >= HISTORY_MIN_FREE_BYTES
+            and (v.f_files == 0 or v.f_favail >= HISTORY_MIN_FREE_INODES))
+
+
+class HistoryStore:
+    def __init__(self, path):
+        self.path = path
+        if not history_storage_available(path):
+            raise OSError("Optional history paused to preserve incident storage headroom.")
+        self.db = sqlite3.connect(str(path), timeout=0.25)
+        self.db.execute("PRAGMA trusted_schema=OFF")
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.execute("PRAGMA wal_autocheckpoint=128")
+        # Best-effort truncation after checkpoint; not an absolute WAL cap.
+        self.db.execute("PRAGMA journal_size_limit=16777216")
+        page_size = self.db.execute("PRAGMA page_size").fetchone()[0]
+        self.db.execute("PRAGMA max_page_count=%d" % (HISTORY_MAX_BYTES // page_size))
+        self.db.execute("""CREATE TABLE IF NOT EXISTS samples (
+            at INTEGER NOT NULL, address TEXT NOT NULL, source TEXT NOT NULL,
+            charge INTEGER, runtime INTEGER, load INTEGER, voltage INTEGER,
+            PRIMARY KEY(address, at)) WITHOUT ROWID""")
+        self.db.execute("CREATE INDEX IF NOT EXISTS samples_at ON samples(at)")
+        # Rebuild the counter once on opening (including upgrade from an older
+        # database). SQLite maintains it atomically with every row mutation.
+        # UPSERT below avoids REPLACE deleting an existing primary key.
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("""CREATE TABLE IF NOT EXISTS history_count (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                rows INTEGER NOT NULL CHECK(rows>=0))""")
+            self.db.execute("DROP TRIGGER IF EXISTS history_count_insert")
+            self.db.execute("DROP TRIGGER IF EXISTS history_count_delete")
+            self.db.execute("DELETE FROM history_count")
+            self.db.execute("INSERT INTO history_count SELECT 1,count(*) FROM samples")
+            self.db.execute("""CREATE TRIGGER history_count_insert AFTER INSERT ON samples
+                BEGIN UPDATE history_count SET rows=rows+1 WHERE id=1; END""")
+            self.db.execute("""CREATE TRIGGER history_count_delete AFTER DELETE ON samples
+                BEGIN UPDATE history_count SET rows=rows-1 WHERE id=1; END""")
+
+    def append(self, rows, now, retention, max_rows=HISTORY_MAX_ROWS):
+        if not 1 <= retention <= 90 or not 1 <= max_rows <= HISTORY_MAX_ROWS:
+            raise ValueError("Invalid history retention.")
+        if not history_storage_available(self.path):
+            raise OSError("Optional history paused to preserve incident storage headroom.")
+        with self.db:
+            self.db.executemany("""INSERT INTO samples VALUES (?,?,?,?,?,?,?)
+                ON CONFLICT(address,at) DO UPDATE SET source=excluded.source,
+                charge=excluded.charge,runtime=excluded.runtime,
+                load=excluded.load,voltage=excluded.voltage""", rows)
+            self.db.execute("DELETE FROM samples WHERE at < ?", (int(now)-retention*86400,))
+            # At 20 UPS and the minimum five-second poll, even a transition on
+            # every poll fits a 14-day window (4,838,420 inclusive samples).
+            # The database and row bounds remain independent safety limits.
+            count = self.db.execute("SELECT rows FROM history_count WHERE id=1").fetchone()
+            if count is None or type(count[0]) is not int or count[0] < 0:
+                raise sqlite3.DatabaseError("History row count unavailable.")
+            excess = max(0, count[0]-max_rows)
+            if excess:
+                self.db.execute("""DELETE FROM samples WHERE (address,at) IN
+                    (SELECT address,at FROM samples ORDER BY at,address LIMIT ?)""", (excess,))
+
+    def close(self):
+        self.db.close()
+
+
+def history_read(path, address, hours, now, retention=None, dropped=None):
+    address = str(ipaddress.IPv4Address(address))
+    if type(hours) is not int or hours not in HISTORY_WINDOWS:
+        raise ValueError("Invalid history window.")
+    end = int(now)
+    start = max(0, end-hours*3600)
+    width = max(1, (end-start+HISTORY_POINTS-1)//HISTORY_POINTS)
+    empty = dict(address=address, start=start, end=end, bucket_seconds=width, rows=[])
+    if not path.exists():
+        return dict(empty, diagnostics=dict(total_rows=0,max_rows=HISTORY_MAX_ROWS, oldest=None,
+                    newest=None, address_oldest=None, address_newest=None, estimated_days=None,
+                    configured_days=retention, dropped_session=dropped))
+    # Only the monitor identity opens its own database. Read-only SQL and a
+    # progress budget bound this diagnostic independently of the writer.
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Unsafe history database.")
+    db = sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True, timeout=0.25)
+    try:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        deadline = time.monotonic()+1
+        db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        db.execute("BEGIN")  # Consistent read snapshot across all diagnostics.
+        # Keep the latest actual sample in each bucket; never interpolate a
+        # missing reading or invent a utility interval.
+        rows = db.execute("""SELECT at,source,charge,runtime,load,voltage
+            FROM samples WHERE address=? AND at IN (
+              SELECT max(at) FROM samples
+              WHERE address=? AND at>=? AND at<=?
+              GROUP BY (at-?)/?
+            ) ORDER BY at LIMIT ?""",
+            (address,address,start,end,start,width,HISTORY_POINTS+1)).fetchall()
+        # Use the transactional count on current databases; older databases
+        # remain readable until the first successful writer migration.
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_count'").fetchone():
+            total, = db.execute("SELECT rows FROM history_count WHERE id=1").fetchone()
+        else:
+            total, = db.execute("SELECT count(*) FROM samples").fetchone()
+        oldest, = db.execute("SELECT min(at) FROM samples").fetchone()
+        newest, = db.execute("SELECT max(at) FROM samples").fetchone()
+        first,last = db.execute("SELECT min(at),max(at) FROM samples WHERE address=?", (address,)).fetchone()
+        recent, recent_first, recent_last = db.execute(
+            "SELECT count(*),min(at),max(at) FROM samples WHERE at>=? AND at<=?",
+            (max(0,end-86400),end)).fetchone()
+        estimate = None
+        if recent_first is not None and recent_last-recent_first >= 3600 and recent > 0:
+            estimate = round(HISTORY_MAX_ROWS*(recent_last-recent_first)/recent/86400,2)
+            if retention is not None:
+                estimate = min(retention,estimate)
+        return dict(empty, rows=[list(row) for row in rows], diagnostics=dict(
+            total_rows=total,max_rows=HISTORY_MAX_ROWS,oldest=oldest,newest=newest,
+            address_oldest=first,address_newest=last,estimated_days=estimate,
+            configured_days=retention,dropped_session=dropped))
+    finally:
+        db.close()
+
+
+def history_events(path, address, hours, now):
+    """Recorded transitions; gaps are missing evidence, never restored power."""
+    address = str(ipaddress.IPv4Address(address))
+    if type(hours) is not int or hours not in HISTORY_WINDOWS:
+        raise ValueError("Invalid history window.")
+    end = int(now)
+    start = max(0, end-hours*3600)
+    result = dict(address=address,start=start,end=end,events=[],truncated=False)
+    if not path.exists():
+        return result
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Unsafe history database.")
+    db = sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=.25)
+    try:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        deadline = time.monotonic()+1
+        db.set_progress_handler(lambda:int(time.monotonic()>=deadline),1000)
+        rows = db.execute("""WITH observations AS (
+            SELECT at,source,charge,runtime,
+            lag(at) OVER (ORDER BY at) AS previous_at,
+            lag(source) OVER (ORDER BY at) AS previous_source
+            FROM samples WHERE address=? AND at>=? AND at<=?
+            )
+            SELECT at,source,charge,runtime,previous_at,previous_source
+            FROM observations
+            WHERE previous_at IS NULL OR source!=previous_source OR at-previous_at>120
+            ORDER BY at LIMIT 513""",(address,start,end)).fetchall()
+        result["truncated"] = len(rows)>512
+        result["events"] = [list(row) for row in rows[:512]]
+        return result
+    finally:
+        db.close()
+
+
+class HistoryWriter:
+    """A bounded nonblocking producer and a single optional background writer."""
+    def __init__(self, path, retention, validate, log):
+        self.path = path
+        self.retention = retention
+        self.validate = validate
+        self.log = log
+        self.queue = queue.Queue(maxsize=16)
+        self.last = {}
+        self.dropped = 0
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True, name="pveups-history")
+        self.thread.start()
+
+    def submit(self, readings, stamp, metrics=None):
+        rows, pending = [], {}
+        metrics = metrics or {}
+        for address, reading in readings:
+            row = history_sample(address, reading, stamp, self.validate, metrics.get(address))
+            previous = self.last.get(address)
+            if not previous or row[0]-previous[0] >= HISTORY_INTERVAL or row[2] != previous[1] or row[0] < previous[0]:
+                rows.append(row)
+                pending[address] = (row[0], row[2])
+        if not rows:
+            return
+        try:
+            self.queue.put_nowait((rows, stamp))
+            self.last.update(pending)
+        except queue.Full:
+            self.dropped += len(rows)
+
+    def close(self, timeout=2):
+        # Called only after the producer exits. Bounded join; telemetry can
+        # never hold emergency dispatch or prevent controller termination.
+        self.stopping.set()
+        self.thread.join(timeout)
+        return not self.thread.is_alive()
+
+    def run(self):
+        store = None
+        warned = False
+        try:
+            while not self.stopping.is_set() or not self.queue.empty():
+                try:
+                    rows, stamp = self.queue.get(timeout=.1)
+                except queue.Empty:
+                    continue
+                try:
+                    if store is None:
+                        store = HistoryStore(self.path)
+                    store.append(rows, stamp, self.retention)
+                    warned = False
+                except Exception:
+                    self.dropped += len(rows)
+                    if store is not None:
+                        try:
+                            store.close()
+                        except Exception:
+                            pass
+                        store = None
+                    if not warned:
+                        self.log.warning("Optional history writer unavailable; shutdown monitoring continues.")
+                        warned = True
+                finally:
+                    self.queue.task_done()
+        finally:
+            if store is not None:
+                store.close()
+# END MODULE history.py
+
+
 def monitor_loop(c, armed):
+    import secrets
+    epoch = secrets.token_hex(16)
     state = read_state() if armed else None
+    if state is not None:
+        initialize_decision_clock(state, Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+        state["coordinator_epoch"] = epoch
     worker = AutomaticDispatchWorker() if armed else None
     LOG.info("PVEUPS %s started. Automatic protection enabled: %s", VERSION, armed)
     import threading
 
     threading.Thread(target=local_metrics_loop, args=(c,), daemon=True).start()
+    health_executor = cf.ThreadPoolExecutor(max_workers=1)
+    health_future = None
+    health_due = 0
+    health_revision = None
+    notification_history = {}
+    history_writer = None
+    history_status_due = 0
+    try:
+        days = number(c.get("history_days", 0), 0, 90)
+        if days:
+            history_writer = HistoryWriter(STATE / "history.sqlite3", days, validate_reading, LOG)
+    except Exception:
+        LOG.warning("Optional history initialization failed; monitoring continues.")
+    import secrets
 
     def poll(u):
         try:
@@ -1691,31 +4563,149 @@ def monitor_loop(c, armed):
             LOG.warning("UPS %s: SNMP read failed", u["ip"])
             return u["ip"], None
 
-    while True:
-        start = time.monotonic()
-        if worker is not None:
-            worker.collect(state)
-        readings = parallel(c["ups"], poll)
-        now = time.time()
-        save_state(
-            {"generation": c.get("generation"), "at": now, "readings": dict(readings)}, "telemetry.json"
-        )
-        for address, r in readings:
-            if r is not None:
-                LOG.info("UPS %s %s", address, r)
-        if armed:
-            latest = json.loads((CFG / "config.json").read_text())
-            armed = (
-                latest.get("authorization") == c["authorization"] and latest.get("protection") is True
+    try:
+        while True:
+            start = runtime_monotonic()
+            if worker is not None:
+                worker.collect(state)
+            sample_started = runtime_monotonic()
+            readings = parallel(c["ups"], poll)
+            sample_completed = runtime_monotonic()
+            now = runtime_wall()
+            save_state(
+                {"generation": c.get("generation"), "at": now, "readings": dict(readings),
+                 "sample_started": sample_started, "sample_completed": sample_completed, "boot_id": coordinator_boot()}, "telemetry.json"
             )
-            if not armed:
-                c["nodes"] = []
-        if armed:
-            automatic_step(c, state, readings, now, worker)
-        time.sleep(max(0, c["poll"] - (time.monotonic() - start)))
+            for address, r in readings:
+                if r is not None:
+                    LOG.info("UPS %s %s", address, r)
+            if armed:
+                latest = json.loads((CFG / "config.json").read_text())
+                armed = (
+                    latest.get("authorization") == c["authorization"] and latest.get("protection") is True
+                )
+                if not armed:
+                    c["nodes"] = []
+            if armed:
+                automatic_step(c, state, readings, now, worker, runtime_monotonic(), sample_started)
+            else:
+                # Manual operations may occur while monitoring is disarmed.
+                # Use current inventory rather than the emptied automatic snapshot.
+                try:
+                    current = json.loads((CFG / "config.json").read_text())
+                    if current.get("generation") == c.get("generation"):
+                        coordinator_import_missing(current)
+                        coordinator_recover(current, readings, runtime_monotonic(), epoch, sample_started,
+                                            coordinator_busy_scopes(current, worker))
+                except (OSError, ValueError, KeyError, RuntimeError, TypeError):
+                    LOG.warning("Shared incident recovery unavailable; held evidence preserved.")
+            try:
+                notification_history, events = power_transitions(notification_history,
+                    notification_power_states(readings, validate_reading), now, secrets.token_hex(16))
+                emit_notifications(events)
+            except Exception:
+                LOG.warning("Local power notification unavailable")
+            if history_writer is not None:
+                try:
+                    metric_data = json.loads((STATE / "metrics.json").read_text())
+                    metrics = metric_data.get("metrics", {}) if (metric_data.get("generation") == c.get("generation")
+                        and 0 <= now - metric_data["at"] <= 90) else {}
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    metrics = {}
+                try:
+                    history_writer.submit(readings, now, metrics)
+                    if runtime_monotonic() >= history_status_due:
+                        save_state(dict(generation=c.get("generation"),at=now,dropped_session=history_writer.dropped), "history-status.json")
+                        history_status_due = runtime_monotonic()+60
+                except Exception:
+                    LOG.warning("Optional history sample unavailable.")
+            # Receiver checks never block polling or send power-changing commands.
+            # Do not start new scheduled checks while an outage or dispatch is active.
+            try:
+                current = json.loads((CFG / "config.json").read_text())
+                interval = int(current.get("health_interval", 3600))
+                if current.get("revision") != health_revision:
+                    health_due = 0
+                if (900 <= interval <= 86400 and current["nodes"] and readings
+                        and runtime_monotonic() >= health_due
+                        and (health_future is None or health_future.done())
+                        and not (worker and worker.pending)
+                        and all(utility_reading(r) for _, r in readings)):
+                    health_future = health_executor.submit(scheduled_health, current)
+                    health_revision = current.get("revision")
+                    health_due = runtime_monotonic() + interval
+            except (OSError, ValueError, KeyError, TypeError):
+                LOG.warning("Scheduled health configuration unavailable")
+            runtime_sleep(max(0, c["poll"] - (runtime_monotonic() - start)))
+    finally:
+        if history_writer is not None and not history_writer.close():
+            LOG.warning("Optional history writer did not drain before monitor exit.")
+        health_executor.shutdown(wait=False, cancel_futures=True)
 
 
-def firewall_text(c, web=None):
+# BEGIN MODULE notification_policy.py
+"""Closed notification egress policy; no credentials or network operations."""
+import ipaddress
+import json
+import os
+from pathlib import Path
+import stat
+
+NOTIFY_POLICY = Path("/etc/pveups-notify/egress.json")
+
+
+def notification_pairs(entries, protected=()):
+    if not isinstance(entries, list) or len(entries) > 8:
+        raise ValueError("Invalid notification egress inventory.")
+    result = set()
+    for item in entries:
+        if not isinstance(item, dict) or set(item) != {"address", "port"}:
+            raise ValueError("Invalid notification egress endpoint.")
+        address = ipaddress.IPv4Address(item["address"])
+        port = item["port"]
+        if (address.is_unspecified or address.is_multicast or address.is_loopback
+                or address.is_link_local or address.is_reserved or type(port) is not int
+                or port not in (443, 465, 587)):
+            raise ValueError("Invalid notification egress endpoint.")
+        if str(address) in protected:
+            # An inventory edit must never accidentally grant access to a UPS,
+            # Proxmox receiver or the controller management address.
+            continue
+        result.add((str(address), port))
+    return sorted(result)
+
+
+def read_notification_policy(path=NOTIFY_POLICY, owner=0):
+    try:
+        parent = path.parent.lstat()
+        if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != owner or parent.st_mode & 0o022:
+            raise ValueError("Unsafe notification configuration directory.")
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            st = os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != owner or st.st_mode & 0o022 or st.st_nlink != 1:
+                raise ValueError("Unsafe notification egress policy.")
+            raw = stream.read(16385)
+        if len(raw) > 16384:
+            raise ValueError("Oversized notification egress policy.")
+        entries = json.loads(raw)
+        notification_pairs(entries)
+        return entries
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, TypeError, KeyError):
+        # Optional notifications fail closed without blocking the UPS firewall.
+        return []
+
+
+def notification_firewall(entries, protected=()):
+    pairs = notification_pairs(entries, protected)
+    inp = [f"ip saddr {a} tcp sport {p} ct state established accept" for a, p in pairs]
+    out = [f'meta skuid "pveups-notify" ip daddr {a} tcp dport {p} accept' for a, p in pairs]
+    return inp, out
+# END MODULE notification_policy.py
+
+
+def firewall_text(c, web=None, notification_egress=()):
     inp = [
         'iifname "lo" accept',
         "ip protocol udp udp sport 67 udp dport 68 accept",
@@ -1728,6 +4718,13 @@ def firewall_text(c, web=None):
             port = 22 if protocol == "tcp" else number(target.get("port", 161), 1, 65535)
             inp.append(f"ip saddr {address} {protocol} sport {port} ct state established accept")
             out.append(f'meta skuid "pveups-monitor" ip daddr {address} {protocol} dport {port} accept')
+    protected = {ip(n["ip"]) for n in c["ups"] + c["nodes"]}
+    if web:
+        protected.add(ip(web["bind"]))
+    if notification_egress:
+        notify_in, notify_out = notification_firewall(notification_egress, protected)
+        inp.extend(notify_in)
+        out.extend(notify_out)
     if web:
         bind = ip(web["bind"])
         nets = [ipaddress.IPv4Network(x.strip(), strict=False) for x in web["clients"].split(",")]
@@ -1782,7 +4779,7 @@ def firewall_apply_config(c):
         == 0
     ):
         prefix = "delete table inet pveups_guard\n"
-    text = prefix + firewall_text(c, web)
+    text = prefix + firewall_text(c, web, read_notification_policy())
     run(["nft", "-c", "-f", "-"], input=text)
     run(["nft", "-f", "-"], input=text)
 
@@ -1800,6 +4797,10 @@ def finish_removal():
     import fcntl, secrets
 
     marker = CFG / ".removal"
+    if receiver_maintenance_active():
+        if os.path.lexists(marker):
+            fail("Receiver maintenance active; removal recovery blocked.")
+        return False
     if not marker.exists():
         return False
     a = ip(marker.read_text().strip())
@@ -1856,7 +4857,9 @@ def firewall_apply():
     firewall_apply_config(c)
 
 
-def workflow(source):
+def workflow(source, ssh_connection="", revision=None):
+    if revision is not None and not re.fullmatch(r"[0-9a-f]{40}", revision):
+        fail("Invalid verified installation revision.")
     root()
     vm_only()
     administrator()
@@ -1887,8 +4890,13 @@ def workflow(source):
     }
     try:
         vm_init(source)
+        if revision is not None:
+            # The reviewed launcher verified immutable payload bytes before
+            # entering this privileged workflow; this is provenance, not a
+            # signed trust anchor or authorization to publish a release.
+            put(CFG / ".revision", revision + "\n", 0o600)
         run(
-            ["/usr/bin/python3", "-I", Path(source).with_name("pveups-web.py"), "install", *sys.argv[2:]]
+            ["/usr/bin/python3", "-I", Path(source).with_name("pveups-web.py"), "install", ssh_connection]
         )
     except BaseException:
         rollback_install(files, units, [CFG, web, STATE], forwarding)
@@ -1935,12 +4943,12 @@ def local_metrics_loop(c):
         try:
             metrics = dict(parallel(c["ups"], lambda u: (u["ip"], local_read_metrics(u))))
             save_state(
-                {"generation": c.get("generation"), "at": time.time(), "metrics": metrics},
+                {"generation": c.get("generation"), "at": runtime_wall(), "metrics": metrics},
                 "metrics.json",
             )
         except Exception:
             LOG.warning("Optional UPS metrics unavailable.")
-        time.sleep(30)
+        runtime_sleep(30)
 
 
 def local_test_all_ups():
@@ -1982,17 +4990,75 @@ def local_probe_ups(u):
     say(json.dumps(r, indent=2))
 
 
+def operation_lock_busy(path):
+    import fcntl
+    try:
+        with path.open("rb") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return False
+            except BlockingIOError:
+                return True
+    except OSError:
+        return False
+
+
 def local_telemetry():
     p = STATE / "telemetry.json"
     data = json.loads(p.read_text()) if p.is_file() else {}
-    generation = json.loads((CFG / "config.json").read_text()).get("generation")
+    config = json.loads((CFG / "config.json").read_text())
+    generation = config.get("generation")
     if data.get("generation") != generation:
         data = {}
+    data["incident_storage"] = incident_storage_health(config.get("nodes", []))
     p = STATE / "metrics.json"
     if p.is_file():
         extra = json.loads(p.read_text())
-        if extra.get("generation") == generation and 0 <= time.time() - extra.get("at", 0) < 90:
+        if extra.get("generation") == generation and 0 <= runtime_wall() - extra.get("at", 0) < 90:
             data["metrics"] = extra.get("metrics", {})
+    try:
+        health = json.loads((STATE / "health.json").read_text())
+        config = json.loads((CFG / "config.json").read_text())
+        if (health.get("revision") == config.get("revision")
+                and 0 <= runtime_wall() - health["at"] <= config.get("health_interval", 3600) + 120
+                and config.get("health_interval", 3600)):
+            data["health"] = health
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    try:
+        manual = json.loads((STATE / "manual-operation.json").read_text())
+        data["manual_operation"] = operation_summary(manual, operation_active(manual))
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    try:
+        startup=operation_read(STATE/"startup-status.json")
+        if (startup.get("generation")==generation and startup.get("boot_id")==coordinator_boot()
+                and type(startup.get("elapsed_ms")) is int and 0<=startup["elapsed_ms"]<=2**53
+                and type(startup.get("at")) in (int,float) and 0<=startup["at"]<=runtime_wall()):
+            data["startup_reconciliation"]=dict(at=startup["at"],elapsed_ms=startup["elapsed_ms"])
+    except (OSError,ValueError,KeyError,TypeError,RuntimeError):
+        pass
+    try:
+        incident = read_state()
+        try:
+            data["deadline_diagnostics"]=deadline_diagnostics(config,incident,data,runtime_monotonic(),coordinator_boot())
+        except (OSError,ValueError,KeyError,TypeError,RuntimeError,AttributeError):
+            data["deadline_diagnostics"]={"status":"unavailable","nodes":{}}
+        record = incident.get("sent") or (incident.get("incidents") or [None])[-1]
+        if isinstance(record, dict) and record.get("delivery"):
+            data["automatic_operation"] = dict(at=record["at"],
+                status="running" if operation_active({"id":record.get("incident_id")}) else
+                    ("interrupted_or_unknown" if any(n.get("state")=="dispatching" for n in record["delivery"].values()) else "finished"), nodes={
+                a: {k: n.get(k) for k in ("state", "result", "attempt")}
+                for a, n in record["delivery"].items()})
+            try:
+                journal = json.loads((STATE / automatic_journal_name(record["incident_id"])).read_text())
+                if journal.get("id") == record["incident_id"]:
+                    data["automatic_operation"] = operation_summary(journal, operation_active(journal))
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                pass
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        pass
     say(json.dumps(data))
 
 
@@ -2398,7 +5464,9 @@ def main():
     if cmd == "self-test":
         selftest()
     elif cmd == "install":
-        workflow(__file__)
+        if len(args) > 2:
+            fail("Unexpected installation arguments.")
+        workflow(__file__, args[0] if args else "", (args[1] or None) if len(args) == 2 else None)
     elif cmd == "reset-web-password":
         root()
         vm_only()
@@ -2411,19 +5479,42 @@ def main():
         vm_only()
         with open("/run/pveups-web-broker.lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            if receiver_maintenance_active():
+                fail("Receiver maintenance active; enrollment blocked.")
             finish_removal()
             vm_enroll(args[0])
     elif cmd == "incident-status-internal":
         state = read_state()
-        say(json.dumps({"current": state["sent"], "history": state.get("incidents", [])}, indent=2))
-    elif cmd == "manual-internal":
+        def summary(record):
+            return {k: v for k, v in record.items() if k != "observation"} if isinstance(record, dict) else record
+        say(json.dumps({"current": summary(state["sent"]), "history": [summary(r) for r in state.get("incidents", [])]}, indent=2))
+    elif cmd == "web-incident-detail":
+        if len(args) != 1:
+            fail("Expected one incident identifier.")
+        say(json.dumps(recent_incident_detail(read_state(), args[0]), allow_nan=False))
+    elif cmd in ("manual-internal", "manual-override-internal"):
         d = json.loads((CFG / "config.json").read_text())
         n = next(n for n in d["nodes"] if n["ip"] == ip(args[0]))
-        say(operation_dispatch(lambda: deliver(n), [n]))
+        override = cmd == "manual-override-internal"
+        results = run_manual_operation(d, [n], "manual_override" if override else "manual_node",
+            lambda config, journal: [(n["ip"], journal_delivery(n, None, journal, override))])
+        say(results[0][1])
     elif cmd in ("manual-cluster-internal", "manual-cluster-native-internal"):
         d = json.loads((CFG / "config.json").read_text())
         members = [n for n in d["nodes"] if n.get("cluster") == args[0]]
-        say(json.dumps(operation_dispatch(lambda: manual_cluster(d, args[0], native=cmd == "manual-cluster-native-internal"), members)))
+        native = cmd == "manual-cluster-native-internal"
+        say(json.dumps(run_manual_operation(d, members, "manual_native_cluster" if native else "manual_cluster",
+            lambda config, journal: manual_cluster(config, args[0], native=native))))
+    elif cmd == "receiver-maintenance-verify-internal":
+        # Read-only verification of the explicitly selected protocol, without
+        # changing configuration or sending either power verb.
+        if len(args) != 2 or args[1] not in ("1", "2"):
+            fail("Expected enrolled address and receiver protocol.")
+        d = json.loads((CFG / "config.json").read_text())
+        matches = [n for n in d["nodes"] if n["ip"] == ip(args[0])]
+        if len(matches) != 1:
+            fail("Expected one enrolled receiver.")
+        say(verify_node(dict(matches[0], receiver_protocol=int(args[1]))))
     elif cmd == "verify-cluster":
         d = json.loads((CFG / "config.json").read_text())
         name = args[0]
@@ -2453,6 +5544,29 @@ def main():
         local_probe_ups(json.loads(raw))
     elif cmd == "web-test-node":
         web_test_node(args[0])
+    elif cmd in ("web-history","web-history-events"):
+        d = json.loads((CFG / "config.json").read_text())
+        address = ip(args[0])
+        if not d.get("history_days", 0) or address not in {u["ip"] for u in d["ups"]}:
+            fail("History is disabled or UPS is not configured.")
+        try:
+            if cmd == "web-history-events":
+                result=history_events(STATE / "history.sqlite3", address, int(args[1]), runtime_wall())
+            else:
+                dropped=None
+                try:
+                    status=json.loads((STATE/"history-status.json").read_text())
+                    if (status.get("generation")==d.get("generation")
+                            and 0<=runtime_wall()-status["at"]<120
+                            and type(status["dropped_session"]) is int and status["dropped_session"]>=0):
+                        dropped=status["dropped_session"]
+                except (OSError,ValueError,TypeError,KeyError):
+                    pass
+                result=history_read(STATE / "history.sqlite3", address, int(args[1]), runtime_wall(),
+                                    retention=d["history_days"],dropped=dropped)
+            say(json.dumps(result))
+        except sqlite3.Error:
+            fail("History storage unavailable.")
     elif cmd == "web-telemetry":
         local_telemetry()
     elif cmd == "monitor":

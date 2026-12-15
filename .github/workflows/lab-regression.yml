@@ -13,6 +13,38 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0, Node 24
       - name: Verify installer and source checksums
         run: sha256sum -c SHA256SUMS
+      - name: Verify notification queue and TLS transport contracts
+        run: |
+          python3 tools/test-notifications.py
+          python3 tools/test-notification-worker.py
+          python3 tools/test-notification-agent.py
+          python3 tools/test-optional-provision.py
+      - name: Verify candidate receiver expiry and deduplication
+        run: |
+          python3 tools/test-receiver-protocol.py
+          python3 tools/test-archive-receiver-ledger.py
+          python3 tools/test-receiver-v2-integration.py
+          python3 tools/test-receiver-migration.py
+          python3 tools/test-receiver-transaction.py
+          python3 tools/test-receiver-migration-files.py
+          python3 tools/test-receiver-v2-policy.py
+          python3 tools/test-controller-maintenance.py
+          python3 tools/test-controller-maintenance-review.py
+          python3 tools/test-incident-archive.py
+          python3 tools/test-pending-operation-index.py
+          python3 tools/test-receiver-migration-rehearsal.py
+          python3 tools/test-stage-deadlines.py
+          python3 tools/test-deadline-diagnostics.py
+          python3 tools/test-runtime-clock.py
+      - name: Verify bounded historical telemetry storage
+        run: python3 tools/test-history.py
+      - name: Verify owner-signed release primitives
+        run: |
+          python3 tools/test-signed-release.py
+          python3 tools/test-prepare-signed-release.py
+          python3 tools/test-browser-update.py
+          python3 tools/test-signed-update-recovery.py
+          python3 tools/test-controller-effective.py
       - name: Verify release updater launcher
         run: |
           bash -n pveups-update.sh
@@ -24,6 +56,7 @@ jobs:
           bash pveups-install.sh --self-test
           bash archive/installers/pveups-installer-v0.5.4.sh --self-test
           python3 tools/test-release.py
+          python3 tools/test-configuration-restore.py
           bash -n tools/pveups-host-cleanup.sh
           python3 tools/test-removal.py
       - name: Check generated firewall in a disposable network namespace

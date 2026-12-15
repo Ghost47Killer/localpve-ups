@@ -53,3 +53,38 @@ Confirm manual shutdown of the VM-hosting node cannot overlap another pending op
 - [ ] From Nodes and Testing, exercise both manual confirmation stages, cancel at each stage, reject stale revision and session/CSRF failures. Use inert tests first; live tests only in the approved maintenance window.
 - [ ] Add IPv4 and CIDR entries without password; remove/narrow entries with both confirmations, cancel each stage, reject stale settings and current-browser lockout. Verify rollback and second-session connectivity. Keep console available.
 - [ ] Confirm fresh protection off, enable without password after readiness checks, reject missing/wrong password on disable, preserve monitoring after disable, block stopping while armed, verify config reset/reload and re-enable. Check normal reboot persistence. Do not leave protection off unintentionally after configuration or update.
+
+## R-03 / R-04 / R-05 exact-candidate acceptance (not passed)
+
+From a reviewed matching checkout on a disposable Debian controller, disarm protection, verify utility power and retain hypervisor console access. Run `sudo python3 -I tools/verify-controller-effective.py`. The inspector checks installed runtime and unit bytes, effective systemd settings and live UID/GID/capabilities/seccomp, broker socket permissions, kernel-normalized managed nftables table (reference compiled in a temporary isolated network namespace), forwarding disabled and certificate expiration. It performs no power command or live firewall writes. Refusal is evidence to investigate, not permission to relax a control. Inactive monitor is reported separately. This does not inspect all root broker actions, unrelated firewall tables, TLS client trust, optional service runtime or actual transport.
+
+For each disposable receiver, use the reviewed existing host verifier and migration console workflow; preserve independent host/key fingerprint review and check actual effective sudo list, source restriction, locked account, host clock, unauthorized commands, shell/PTY/forwarding and v1/v2 rollback. Record results before migration, after each durable phase, after simulated interruption/reboot on either endpoint, after explicit rollback, and after finalization. Never issue a real shutdown for policy inspection. For real power tests, use the separately authorized disposable non-HA cluster procedure.
+
+For signed maintenance, retain private backups and the exact signed development bundle. Exercise interruption before staging, after staging, before recovery plan, during each managed replacement, after signed metadata writes, during activation, during rollback, and after commit. After every interruption verify installed identity, protection disarmed, service/firewall health and absence of automatic replay; either verified original or verified completed candidate must result. Repeated recovery must converge. Do not use production signing keys or production endpoints. Record the exact commit, environment, observations and failures privately; an independent auditor must review before release promotion.
+
+### Timing diagnostics and startup measurements
+The Dashboard shows retained per-feed/battery/stage timing estimates only after a fresh matching decision generation and boot. Zero-runtime text is diagnostic, not authorization. A dash or unavailable status never implies unlimited time. The optional last startup reconciliation timing and service journal are observations, not proof of safe poweroff or a benchmark guarantee. For soak acceptance, compare repeated fresh/legacy/indexed restarts with retained evidence at representative capacities, record duration/RSS/inodes and check no operation replays. No actual long-duration result has been recorded.
+
+### Receiver attempt diagnostics
+The controller can label a bounded receiver response as busy, uncertain, refused, or transport failure. These are support hints only: all non-ACK power-changing attempts remain delivery-unconfirmed. Independently inspect the receiver clock, request ledger, exact enrollment policy and host state before any new authorized operation. Local deadline expiry before transmission is reported separately. No automatic retry is authorized by a refusal, and arbitrary remote output is not included in the result.
+
+## Consolidated next audit
+Use [NEXT-AUDIT-CHECKPOINT.md](NEXT-AUDIT-CHECKPOINT.md) for the finding-by-finding independent review and soak protocol. See [UPS-RUNTIME-COMPATIBILITY.md](UPS-RUNTIME-COMPATIBILITY.md) for the implemented telemetry contract and unverified hardware matrix. Code availability, exact-head CI, independent audit and installed-system acceptance are separate evidence categories.
+
+## v1.0.3 deployment readiness matrix
+
+Do not count fixture success as installed acceptance. Record exact commit, environment, measured result, evidence location and PASS/FAIL/NOT RUN for each gate. Use disposable isolated VMs and stubbed power dispatch unless the owner explicitly authorizes a physical shutdown test. Keep production protection, release channel and keys untouched during review.
+
+| Gate | Required evidence before release |
+| --- | --- |
+| Build and provenance | Exact-head push and PR regression, deterministic bundles, all SHA-256 pins, clean source, installer/updater version agreement. |
+| Fresh installation and migration | Debian 13 controller from normal sudo administrator; old v0.5.4 and v1.0.2 migration; reboot, retained TLS/pins/credentials/explicit history, disarmed state, no unmanaged egress. |
+| Protection | Direct SNMP, receiver readiness, independent and coordinated non-HA groups, redundant feeds, stage deadlines, native fallback, interrupted/ambiguous requests and persistent dedup; physical proof separately. |
+| History | 20 UPS and 32 targets configured; 14-day nominal minute and five-second transition datasets, oldest per device, every window, pruning, restart, writer pressure, free bytes/inodes and shutdown isolation. Six million rows / 1 GiB database cap; WAL measured separately. |
+| Lifecycle | V2 migration/rollback, interrupted retirement, archived request identities, no old-ticket reactivation; preserve unresolved evidence. |
+| Updates | Initial trust setup interruption/resume, signed staging and expiry, exact CI receipt, wrong key/sequence rejection, interrupted migration/boot recovery, firewall and service readback. |
+| Recovery | Redacted policy export, apply, rollback via same review flow, current trust preserved, stale digest/changed inventory refused, monitor remains stopped, reverify and explicitly rearm only after approval. |
+| Security | Effective systemd, SSH, sudo, TLS, nftables, account and path checks, negative privilege tests, no credential leaks. |
+| Release | Independent Codex finding-by-finding acceptance, owner physical/scale acceptance, reviewed exact main CI, owner-controlled signature and separate production promotion approval. |
+
+No actual installed or 14-day wall-clock soak result is recorded. Synthetic datasets demonstrate capacity, not uninterrupted production operation. Record poll/write/query latency, queue drops, WAL and DB bytes, RSS, evidence growth and per-device coverage; investigate every missed critical poll or unexpected dispatch. Do not relax deadline or evidence safeguards to obtain a pass.

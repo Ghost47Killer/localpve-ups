@@ -32,9 +32,9 @@ if [[ $mode == install ]]; then
     fi
 fi
 cat > "$work/pins" <<'PINS'
-d3389f2d830c8442d33968673534e0c1289c2deae64f193852654af1b76410b8  pveups-update.sh
-b4158f3de00bc6e4b37ebc5030c4e10ba5be4a7091e678af0b5ddf777e5a732f  src/pveups-web.py
-a945f8983d4e0fbd731250ccbc09e2958858edc850813f45b32b78c05982f63b  src/pveups.py
+cc017b3b8544539e0d2d0fd82ec677271756e36678dc38f74e28505a0f44a9dd  pveups-update.sh
+8c756ea9d04e356cf58a37261c3c55734108d4f2c4bca0bc8a04588bae13a214  src/pveups-web.py
+33f5bfd5d6ab57a740ab016678d9cf38bb2fc142fcb169ce76f7bbf3538e928e  src/pveups.py
 PINS
 if [[ -n ${PVEUPS_COMMIT:-} ]]; then
     [[ $PVEUPS_COMMIT =~ ^[a-f0-9]{40}$ ]]
@@ -97,13 +97,13 @@ if [[ $mode == --build-only ]]; then
     exit 0
 fi
 check_update_home "$HOME" "$src/pveups-update.sh"
-echo 'Installing PVEUPS v1.0.2'
+echo 'Installing PVEUPS v1.0.3'
 sudo -v
 if ! sudo test -x /usr/sbin/sshd || ! command -v ip; then
     sudo apt-get update
     sudo apt-get install -y --no-install-recommends openssh-server iproute2
 fi
-sudo -- /usr/bin/python3 -I "$src/src/pveups.py" install "${SSH_CONNECTION:-}"
+sudo -- /usr/bin/python3 -I "$src/src/pveups.py" install "${SSH_CONNECTION:-}" "${PVEUPS_COMMIT:-}"
 configure_update_home "$HOME" "$src/pveups-update.sh"
 echo 'Installation complete. Verified development channel selected.'
 echo 'Future updates use bash ~/pveups-update.sh'

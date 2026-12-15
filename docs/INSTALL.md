@@ -1,4 +1,4 @@
-# Installing UPS Control v1.0.2 (development candidate)
+# Installing UPS Control v1.0.3 (development candidate)
 
 ## Fresh installation — copy and paste
 
@@ -74,7 +74,7 @@ Open the printed HTTPS URL on port 8443 and compare the certificate SHA-256 fing
 
 ### Check the installed candidate
 
-The fresh installer installs v1.0.2 directly and selects the verified development update channel for the installing administrator. It does not install 0.5.4 first or silently retain an incompatible home-directory launcher. Protection starts off. The production channel remains unchanged.
+The fresh installer installs v1.0.3 directly and selects the verified development update channel for the installing administrator. It does not install 0.5.4 first or silently retain an incompatible home-directory launcher. Protection starts off. The production channel remains unchanged.
 
 From the normal controller administrator account, with console access and protection off:
 
@@ -129,3 +129,5 @@ ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
 ```
 
 Review all remaining nodes and re-enable automatic protection explicitly when ready. Retire obsolete downloaded enrollment scripts securely. Do not reinstall an old authorization from a backup.
+
+A fresh installation using the immutable `PVEUPS_COMMIT` launcher records that revision atomically during installation, before web setup. Local source-only installs without an immutable revision do not invent a provenance marker; establish the exact reviewed revision by the existing verified synchronization workflow before provisioning signed maintenance. This provenance marker is not an owner signature.

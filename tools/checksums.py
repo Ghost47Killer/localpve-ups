@@ -2,6 +2,11 @@
 
 from pathlib import Path
 from hashlib import sha256
+import runpy
+
+builder = runpy.run_path("tools/build-modules.py")
+core = Path("src/pveups.py")
+core.write_text(builder["bundled"](core.read_text()))
 
 
 def hashes(files):
@@ -12,7 +17,7 @@ import base64, zlib
 
 web = Path("src/pveups-web.py")
 encoded = base64.b64encode(zlib.compress(Path("tools/pveups-host-cleanup.sh").read_bytes(), 0))
-source = web.read_text()
+source = builder["bundled"](web.read_text(), builder["WEB_NAMES"])
 start = source.index("CLEANUP = ")
 end = source.index("  # generated cleanup payload", start)
 web.write_text(

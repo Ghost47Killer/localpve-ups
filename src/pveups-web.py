@@ -21,6 +21,7 @@ import re
 import secrets
 import socket
 import ssl
+import stat
 import struct
 import subprocess as sp
 import sys
@@ -35,7 +36,7 @@ LIB = Path("/usr/local/libexec")
 SOCKET = "/run/pveups-web-broker.sock"
 PORT = 8443
 LIMIT = 65536
-POLICY = {"poll": 5, "charge": 30, "runtime": 10, "confirm": 3, "loss_timeout": 0}
+POLICY = {"poll": 5, "charge": 30, "runtime": 10, "confirm": 3, "loss_timeout": 0, "recovery_seconds": 300, "max_battery_seconds": 0, "health_interval": 3600, "history_days": 14}
 CORE = None
 
 
@@ -120,15 +121,21 @@ def label(v):
 def validate_policy(f):
     c = core()
     p = {
-        k: c.number(f[k], lo, hi)
+        k: c.number(f.get(k, 3600 if k == "health_interval" else 0) if k in ("recovery_seconds", "max_battery_seconds", "health_interval", "history_days") else f[k], lo, hi)
         for k, lo, hi in [
             ("poll", 5, 60),
             ("charge", 1, 100),
             ("runtime", 1, 120),
             ("confirm", 2, 10),
             ("loss_timeout", 0, 3600),
+            ("recovery_seconds", 0, 3600),
+            ("max_battery_seconds", 0, 86400),
+            ("health_interval", 0, 86400),
+            ("history_days", 0, 90),
         ]
     }
+    if 0 < p["health_interval"] < 900:
+        fail("Health interval must be zero or at least 900 seconds.")
     if 0 < p["loss_timeout"] < 30:
         fail("Communication loss timeout must be 0 or at least 30 seconds.")
     return p
@@ -144,8 +151,8 @@ def ups_metadata(value):
 
 
 def validate_draft(d):
-    if len(d["ups"]) > 16 or len(d["nodes"]) > 32:
-        fail("Maximum 16 UPS units and 32 nodes.")
+    if len(d["ups"]) > 20 or len(d["nodes"]) > 32:
+        fail("Maximum 20 UPS units and 32 nodes.")
     ips = [addr(x["ip"]) for x in d["ups"] + d["nodes"]]
     if len(ips) != len(set(ips)):
         fail("Duplicate or overlapping endpoint.")
@@ -237,7 +244,7 @@ def save_config(new, arming=False):
     restart = (
         old.get("protection")
         or arming
-        or any(new.get(k) != old.get(k) for k in ("ups", "poll", "monitor_enabled"))
+        or any(new.get(k) != old.get(k) for k in ("ups", "poll", "monitor_enabled", "history_days"))
     )
     if restart:
         new["generation"] = secrets.token_hex(16)
@@ -295,21 +302,23 @@ def sanitized(d):
                     "level",
                     "auth",
                     "privacy",
+                    "thresholds",
                 )
                 if k in u
             }
             for u in d["ups"]
         ],
         "nodes": [
-            {k: n[k] for k in ("ip", "name", "local", "receiver", "enrollment_id", "cluster", "policy_mode", "ups_ips", "charge", "runtime", "late_guests") if k in n}
+            {k: n[k] for k in ("ip", "name", "local", "receiver", "receiver_protocol", "enrollment_id", "cluster", "policy_mode", "ups_ips", "charge", "runtime", "late_guests", "ups_policy", "stage") if k in n}
             | {"pinned": bool(n.get("hostkey"))}
             for n in d["nodes"]
         ],
         "clusters": d.get("clusters", {}),
-        "policy": {k: d[k] for k in POLICY},
+        "policy": {k: d.get(k, 3600 if k == "health_interval" else 0) if k in ("recovery_seconds", "max_battery_seconds", "health_interval", "history_days") else d[k] for k in POLICY},
         "protection": d.get("protection") is True,
         "monitor_enabled": d.get("monitor_enabled", True),
         "revision": d.get("revision", ""),
+        "manual_override": override_offer(d),
     }
 
 
@@ -532,12 +541,29 @@ def manual_cluster_shutdown(d, f, name, native=False):
     return testing_save([dict(scenario=("Native emergency cluster shutdown: " if native else "Actual cluster shutdown: ") + name, status="Review per-node delivery", events=events)])
 
 
+def override_offer(d):
+    offer = d.get("manual_override")
+    if not isinstance(offer, dict) or offer.get("revision") != d.get("revision"):
+        return None
+    if not 0 <= time.time() - offer.get("at", 0) <= 120:
+        return None
+    n = next((n for n in d["nodes"] if n["ip"] == offer.get("ip")), None)
+    if not n or not n.get("hostkey") or n.get("receiver") != "live":
+        return None
+    if not n.get("enrollment_id") or n["enrollment_id"] != offer.get("enrollment_id"):
+        return None
+    return dict(ip=n["ip"], name=n["name"])
+
+
 def manual_shutdown(d, f):
     # Authenticated administrator session and CSRF are checked by the web handler.
     # Both explicit confirmations are required for every manual target.
     if f.get("review") != "yes" or f.get("confirm") != "yes":
         fail("Complete both shutdown confirmations.")
     raw = f.get("ip", "")
+    override = f.get("override") == "yes"
+    if override and raw.startswith(("cluster:", "cluster-native:")):
+        fail("Send anyway is only available for an individually verified node.")
     if raw.startswith("cluster-native:"):
         return manual_cluster_shutdown(d, f, raw[15:], native=True)
     if raw.startswith("cluster:"):
@@ -552,22 +578,32 @@ def manual_shutdown(d, f):
         fail("Restore the managed firewall first.")
     if not n.get("hostkey"):
         fail("Enroll the host and pin its key first.")
+    if override and n.get("receiver_protocol",1) == 2:
+        fail("V2 receiver requires a fresh clock/capability check; readiness override unavailable.")
+    if override and (override_offer(d) or {}).get("ip") != a:
+        fail("Readiness override expired or unavailable. Run normal shutdown readiness again.")
     if n.get("receiver") != "live":
         # Safe verification before allowing a real request from an enrolled host.
         verify_receiver(d, n)
         if n.get("receiver") != "live":
             fail("No shutdown sent: live receiver verification failed.")
-    # Consume this page revision before invoking the monitor to prevent POST replay.
+    # Consume the offer and page revision before invoking the monitor to prevent replay.
+    d.pop("manual_override", None)
     d["revision"] = secrets.token_hex(16)
     write_config(d)
     try:
-        result = monitor_command("manual-internal", a, timeout=25)
+        result = monitor_command("manual-override-internal" if override else "manual-internal", a, timeout=45)
     except (ValueError, OSError, sp.SubprocessError):
         result = "DELIVERY UNCONFIRMED — inspect host before any further attempt."
+    if (not override and result == "NOT SENT — capability or SSH unavailable"
+            and n.get("enrollment_id") and n.get("receiver_protocol",1) == 1):
+        d["manual_override"] = dict(ip=a, enrollment_id=n["enrollment_id"], revision=d["revision"], at=time.time())
+        write_config(d)
+        result += "\nThree readiness attempts failed. Send anyway is available below for two minutes; or cancel by leaving it unused."
     return testing_save(
         [
             {
-                "scenario": "Actual shutdown",
+                "scenario": "Actual shutdown (readiness override)" if override else "Actual shutdown",
                 "status": result,
                 "events": [
                     "Target " + a,
@@ -585,6 +621,22 @@ def ups_from_form(d, f):
     u = dict(ip=a, name=label(f["name"]), version=v, port=core().number(f.get("port", "161"), 1, 65535))
     for k in ("brand", "location"):
         u[k] = ups_metadata(f.get(k, old.get(k, "")))
+
+    # Preserve per-device policy on legacy form submissions and protocol changes.
+    existing = next((x for x in d["ups"] if x["ip"] == a), {})
+    thresholds = dict(existing.get("thresholds", {}))
+    for key,(low,high) in core().UPS_THRESHOLD_FIELDS.items():
+        field_name = "ups_threshold_" + key
+        if field_name not in f:
+            continue
+        value = f[field_name].strip()
+        if not value:
+            thresholds.pop(key, None)
+        else:
+            thresholds[key] = core().number(value, low, high)
+    if thresholds:
+        u["thresholds"] = thresholds
+    core().validate_ups_thresholds(u)
 
     def secret(k, m=1):
         return credential(f.get(k) or old.get(k, ""), m)
@@ -681,6 +733,7 @@ def local_telemetry(d):
     return {
         "ups": sanitized(d)["ups"],
         "telemetry": t,
+        "manual_job": manual_job_status() if manual_worker_available() else {"state":"disabled"},
         "monitor": active("pveups.service"),
         "protection": d.get("protection", False),
         "firewall": firewall_ok(),
@@ -766,6 +819,22 @@ def protection_confirmation(s, message):
     )
 
 
+def topology_simulation_panel(csrf,s):
+    if not s.get("ups") or not s.get("nodes"):
+        return ""
+    fields = '<p class="muted">Configure three synthetic power phases. This uses saved UPS-to-node assignments, AND/OR, thresholds, elapsed battery time, recovery and cluster/stage ordering. It does not contact any equipment.</p>'
+    for index,(title,duration,default) in enumerate((("Initial utility",15,"utility"),("Outage",90,"battery"),("Recovery",300,"utility"))):
+        fields += '<h3>'+title+'</h3><div class="grid">'
+        fields += field("duration"+str(index),"Duration (seconds; 5–3600)",duration,"number")
+        fields += field("charge"+str(index),"Synthetic battery charge (%)",20,"number")
+        fields += field("runtime"+str(index),"Synthetic runtime (minutes)",5,"number")
+        for u in s["ups"]:
+            fields += select("feed"+str(index)+"_"+u["ip"],u["name"]+" · "+u["ip"],
+                [("utility","Utility"),("battery","Battery"),("low","Low battery alarm"),("unknown","Unreachable")],default)
+        fields += '</div>'
+    return '<section class="test-card"><h2>Configured topology simulation</h2>'+form(csrf,"topology_simulation",fields,"Simulate topology")+'</section>'
+
+
 def testing_panel(csrf, s):
     scenarios = [
         ("normal", "Normal utility power"),
@@ -834,6 +903,7 @@ def testing_panel(csrf, s):
         + form(csrf, "testing_run", hidden("scenario", "all"), "Run all simulations", "secondary", True)
         + "</div></section>"
     )
+    p += topology_simulation_panel(csrf, s)
     p += '<section class="test-card"><h2>Connection tests</h2>' + local_control(
         csrf, "test_ups_all", "", "Test all UPS", "secondary", True, not s["ups"]
     )
@@ -873,6 +943,13 @@ def testing_panel(csrf, s):
         )
     else:
         p += "<p>No Proxmox nodes configured. Add a node first.</p>"
+    offer = s.get("manual_override")
+    if offer and s.get("firewall"):
+        p += '<div class="result error"><h3>Readiness failed — ' + esc(offer["name"]) + '</h3><p>No poweroff request was sent. Send anyway bypasses only the read-only readiness check, not pinned SSH or receiver permissions. This offer expires after two minutes.</p>'
+        p += form(csrf, "manual_shutdown", hidden("ip", offer["ip"]) + hidden("revision", s["revision"])
+                  + hidden("override", "yes") + check("review", "Review target and accept connectivity risk")
+                  + check("confirm", "Confirm one actual shutdown request"), "Send anyway", "danger")
+        p += '<p class="muted">To cancel, leave this offer unused.</p></div>'
     p += '<p>Check the host console or BMC independently. If delivery is uncertain, inspect it before requesting again.</p><pre id="test-journal-command">journalctl -t pveups -f -n 0</pre><button type="button" class="secondary" id="test-copy-journal">Copy command</button><span id="test-copy-note"></span></section></div>'
     p += (
         '<section class="test-card test-history"><div><h2>Test history</h2><p>Separate from real UPS incidents. Last 20 reports retained locally.</p></div>'
@@ -926,14 +1003,510 @@ def save_node_assignments(d, f):
     return "Node assignments saved together. Automatic protection is off; review and enable it again."
 
 
+# BEGIN MODULE notification_admin.py
+"""Bounded redaction of unprivileged notification queue status."""
+
+
+def summarize_notification_queue(data):
+    if not isinstance(data, dict) or data.get("schema") != 1:
+        raise ValueError("Invalid notification queue.")
+    jobs, history = data["jobs"], data["history"]
+    if not isinstance(jobs, list) or len(jobs) > 128 or not isinstance(history, list) or len(history) > 1024:
+        raise ValueError("Invalid notification queue.")
+    dropped = data["dropped"]
+    if type(dropped) is not int or not 0 <= dropped < 2**63:
+        raise ValueError("Invalid notification queue.")
+    counts = dict(accepted=0, failed=0, uncertain=0)
+    for item in history:
+        state = item.get("status")
+        if state not in counts:
+            raise ValueError("Invalid notification history.")
+        counts[state] += 1
+    return dict(queued=len(jobs), dropped=dropped, **counts)
+# END MODULE notification_admin.py
+
+
+BROWSER_UPDATE_SERVICE = "pveups-browser-update.service"
+
+
+def browser_update_info():
+    # A browser cannot provision the trust anchor, installer or systemd unit.
+    # The trusted console must install these root-owned files independently.
+    paths = (LIB / "pveups-browser-update.py", LIB / "pveups-verify-release.py",
+             Path("/etc/systemd/system") / BROWSER_UPDATE_SERVICE)
+    try:
+        for path in paths:
+            st = path.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022 or st.st_nlink != 1:
+                return dict(state="unavailable")
+        data = json.loads(cmd(["/usr/bin/python3", "-I", str(paths[0]), "status"], timeout=20))
+        state = data.get("state")
+        if state != "ready":
+            return dict(state=state if state in ("queued", "inspect_console") else "unavailable")
+        commit, sequence, version = data["commit"], data["sequence"], data["version"]
+        if (not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit)
+                or type(sequence) is not int or not 0 < sequence < 2**63
+                or not isinstance(version, str) or not re.fullmatch(r"[1-9][0-9]{0,3}\.[0-9]{1,4}\.[0-9]{1,4}", version)
+                or data.get("candidate") != commit + ":" + str(sequence)):
+            return dict(state="unavailable")
+        return dict(state="ready", commit=commit, sequence=sequence, version=version, candidate=data["candidate"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, sp.SubprocessError):
+        return dict(state="unavailable")
+
+
+def request_browser_update(d, f):
+    if not d.get("revision") or f.get("revision") != d["revision"] or f.get("confirm") != "yes":
+        fail("Confirm the current update from the latest Settings page.")
+    if not check_password(f.get("current", ""), auth_record()):
+        fail("Current administrator password required for maintenance.")
+    if d.get("protection") or d.get("authorization"):
+        fail("Disable automatic protection before installing updates.")
+    if not firewall_ok():
+        fail("Restore the managed firewall before maintenance.")
+    candidate = browser_update_info()
+    if candidate.get("state") != "ready" or candidate.get("candidate") != f.get("candidate"):
+        fail("Signed update unavailable or changed. Restage from trusted console.")
+    if d["ups"]:
+        if not active("pveups.service"):
+            fail("Start monitoring and establish utility power before updating.")
+        try:
+            telemetry = json.loads(monitor_command("web-telemetry", timeout=10))
+            valid = (telemetry.get("generation") == d.get("generation")
+                     and 0 <= time.time() - telemetry["at"] < max(25, d["poll"] * 3 + 10)
+                     and all(core().utility_reading(telemetry["readings"].get(u["ip"])) for u in d["ups"]))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, sp.SubprocessError):
+            valid = False
+        if not valid:
+            fail("Every configured UPS must have fresh utility-power readings before updating.")
+    d["revision"] = secrets.token_hex(16)
+    write_config(d)
+    cmd(["/usr/bin/python3", "-I", str(LIB / "pveups-browser-update.py"), "authorize",
+         candidate["candidate"], d["revision"]], timeout=30)
+    cmd(["systemctl", "start", "--no-block", BROWSER_UPDATE_SERVICE])
+    return "Verified update requested. Management will reconnect after maintenance. Inspect the console if unavailable; protection stays off."
+
+
+def notification_info(d):
+    c = core()
+    policy = c.read_notification_policy()
+    protected = {n["ip"] for n in d["ups"] + d["nodes"]} | {settings()["bind"]}
+    pairs = c.notification_pairs(policy, protected)
+    if not pairs:
+        return dict(state="disabled", endpoints=0)
+    enabled = active("pveups-notify.socket")
+    result = dict(state="ready" if enabled else "unavailable", endpoints=len(pairs))
+    # The sender owns queue state. Root reads only a fixed regular file and
+    # returns closed numeric counters, never arbitrary content or secrets.
+    try:
+        root = Path("/var/lib/pveups-notify")
+        uid = pwd.getpwnam("pveups-notify").pw_uid
+        parent = root.lstat()
+        if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != uid or parent.st_mode & 0o077:
+            return result
+        fd = os.open(root / "notifications.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            st = os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_nlink != 1 or st.st_mode & 0o077:
+                return result
+            raw = stream.read(2*1024*1024 + 1)
+        if len(raw) <= 2*1024*1024:
+            result["queue"] = summarize_notification_queue(json.loads(raw))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return result
+
+
+def request_notification_test(d, f, socket_factory=socket.socket):
+    if not d.get("revision") or f.get("revision") != d["revision"] or f.get("confirm") != "yes":
+        fail("Confirm the notification test from the latest Settings page.")
+    if not check_password(f.get("current", ""), auth_record()):
+        fail("Current administrator password required for a notification test.")
+    if not firewall_ok() or notification_info(d)["state"] != "ready":
+        fail("Notification service or its managed firewall policy is unavailable.")
+    c = core()
+    event = c.make_event("test_notification", "UPS Control", secrets.token_hex(16), time.time())
+    # Rate-limit explicit test requests independently of automatic shutdowns.
+    # The broker already serializes this action. Use a root-owned config-side
+    # marker, not a monitor-owned file. A failed send consumes the cooldown.
+    marker = WCFG / ".notification-test.json"
+    try:
+        with os.fdopen(os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            st = os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o077 or st.st_nlink != 1:
+                fail("Unsafe notification test marker.")
+            prior = json.loads(stream.read(4096))["at"]
+            if type(prior) not in (int, float) or not 0 <= prior < 2**53:
+                fail("Invalid notification test marker.")
+            if time.time() - prior < 60:
+                fail("Wait at least 60 seconds between notification tests.")
+    except FileNotFoundError:
+        pass
+    except (OSError, KeyError, TypeError, json.JSONDecodeError):
+        fail("Notification test marker unavailable; inspect from console.")
+    c.put(marker, json.dumps({"at": time.time()}) + "\n", 0o600)
+    try:
+        with socket_factory(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as sock:
+            sock.sendto(json.dumps(event, separators=(",", ":")).encode(), c.NOTIFICATION_SOCKET)
+    except OSError:
+        fail("Notification test could not reach the local sender.")
+    return "Test submitted to local notification ingress. Delivery is not confirmed; refresh Settings and check the destination."
+
+
+# BEGIN MODULE history_view.py
+"""Closed history response validation and CSV formatting."""
+import csv
+import io
+
+HISTORY_WINDOWS = (1, 6, 24, 168, 336, 720, 2160)
+
+
+def checked_history(data, address):
+    if not isinstance(data, dict) or data.get("address") != address:
+        raise ValueError("Invalid history response.")
+    start, end, width = (data.get(k) for k in ("start","end","bucket_seconds"))
+    if (any(type(v) is not int for v in (start,end,width)) or not 0 <= start <= end < 2**53
+            or not 1 <= width <= 10800 or end-start > 90*86400):
+        raise ValueError("Invalid history range.")
+    rows = data.get("rows")
+    if not isinstance(rows, list) or len(rows) > 721:
+        raise ValueError("Invalid history rows.")
+    prior = -1
+    clean = []
+    for row in rows:
+        if not isinstance(row,list) or len(row) != 6:
+            raise ValueError("Invalid history row.")
+        at, source, *values = row
+        if (type(at) is not int or not start <= at <= end or at <= prior
+                or source not in ("utility","battery","other","unknown")
+                or any(v is not None and (type(v) is not int or not 0 <= v <= limit)
+                       for v,limit in zip(values,(100,10080,200,1000)))
+                or source == "unknown" and any(v is not None for v in values)):
+            raise ValueError("Invalid history value.")
+        clean.append(row)
+        prior = at
+    result=dict(address=address,start=start,end=end,bucket_seconds=width,rows=clean)
+    diag=data.get("diagnostics")
+    if diag is not None:
+        fields={"total_rows","max_rows","oldest","newest","address_oldest","address_newest",
+                "estimated_days","configured_days","dropped_session"}
+        if (not isinstance(diag,dict) or set(diag)!=fields
+                or type(diag["total_rows"]) is not int or not 0<=diag["total_rows"]<=6000000
+                or diag["max_rows"]!=6000000
+                or any(v is not None and (type(v) is not int or not 0<=v<2**53)
+                       for v in (diag["oldest"],diag["newest"],diag["address_oldest"],diag["address_newest"],diag["dropped_session"]))
+                or diag["configured_days"] is not None and (type(diag["configured_days"]) is not int or not 1<=diag["configured_days"]<=90)
+                or diag["estimated_days"] is not None and (type(diag["estimated_days"]) not in (int,float) or not 0<=diag["estimated_days"]<=250000)):
+            raise ValueError("Invalid history diagnostics.")
+        result["diagnostics"]=diag
+    return result
+
+
+def history_csv(data):
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(("timestamp_utc_epoch","source","charge_percent","runtime_minutes","load_percent","input_voltage"))
+    writer.writerows(data["rows"])
+    return out.getvalue()
+
+
+def history_segments(data, metric):
+    """Plot only observed readings; break at missing values and sampling gaps."""
+    if metric not in (2,3,4,5):
+        raise ValueError("Invalid history metric.")
+    gap = max(120, 2*data["bucket_seconds"])
+    segments, current = [], []
+    for row in data["rows"]:
+        at, value = row[0], row[metric]
+        if row[1] == "unknown" or value is None or (current and at-current[-1][0] > gap):
+            if current:
+                segments.append(current)
+                current = []
+        if row[1] != "unknown" and value is not None:
+            current.append((at,value))
+    if current:
+        segments.append(current)
+    return segments
+
+
+def history_svg(data, metric, maximum, label):
+    """Numeric SVG only; caller provides a fixed trusted label and axis maximum."""
+    start, end = data["start"], data["end"]
+    def x(at):
+        return 56 + 648*(at-start)/max(1,end-start)
+    def y(value):
+        return 12 + 148*(1-value/maximum)
+    out = '<svg viewBox="0 0 720 183" width="100%" role="img" aria-label="' + label + '">'
+    for ratio in (0, .25, .5, .75, 1):
+        yy = y(ratio*maximum)
+        out += f'<path d="M56 {yy:.2f} H704" stroke="currentColor" opacity=".16"/><text x="49" y="{yy+4:.2f}" text-anchor="end" font-size="10" fill="currentColor">{ratio*maximum:g}</text>'
+    for row in data["rows"]:
+        if row[1] in ("battery","unknown"):
+            color = "#d97706" if row[1]=="battery" else "#94a3b8"
+            out += f'<path d="M{x(row[0]):.2f} 12 V160" stroke="{color}" opacity=".22"/>'
+    for segment in history_segments(data,metric):
+        if len(segment)==1:
+            at,val=segment[0]
+            out += f'<circle cx="{x(at):.2f}" cy="{y(val):.2f}" r="2.5" fill="#36c5ad"/>'
+        else:
+            points = " ".join(f"{x(at):.2f},{y(val):.2f}" for at,val in segment)
+            out += '<polyline points="'+points+'" fill="none" stroke="#36c5ad" stroke-width="2" stroke-linejoin="round"/>'
+    out += '<text x="56" y="177" font-size="11" fill="currentColor">Start</text><text x="704" y="177" text-anchor="end" font-size="11" fill="currentColor">End</text></svg>'
+    return out
+
+
+def checked_history_events(data,address):
+    if not isinstance(data,dict) or set(data)!={"address","start","end","events","truncated"} or data["address"]!=address:
+        raise ValueError("Invalid history events.")
+    start,end=data["start"],data["end"]
+    rows=data["events"]
+    if (type(start) is not int or type(end) is not int or not 0<=start<=end<2**53
+            or end-start>90*86400 or type(data["truncated"]) is not bool
+            or not isinstance(rows,list) or len(rows)>512):
+        raise ValueError("Invalid history event range.")
+    states=("utility","battery","other","unknown")
+    prior=-1
+    for row in rows:
+        if not isinstance(row,list) or len(row)!=6:
+            raise ValueError("Invalid history event.")
+        at,source,charge,runtime,previous,previous_source=row
+        if (type(at) is not int or not start<=at<=end or at<=prior or source not in states
+                or any(v is not None and (type(v) is not int or not 0<=v<=maximum)
+                       for v,maximum in ((charge,100),(runtime,10080)))
+                or source=="unknown" and (charge is not None or runtime is not None)
+                or (previous is None)!=(previous_source is None)
+                or previous is not None and (type(previous) is not int or not start<=previous<at or previous_source not in states)):
+            raise ValueError("Invalid history event value.")
+        prior=at
+    return data
+
+
+def history_event_label(row):
+    at,source,charge,runtime,previous,previous_source=row
+    if previous is None:
+        return "First retained observation in range"
+    if at-previous>120:
+        return "Observation after data gap (power state during gap unknown)"
+    if source=="unknown":
+        return "Reading unavailable"
+    if previous_source=="unknown":
+        return "Reading available again (intervening power state unknown)"
+    if source=="battery":
+        return "Observed battery power"
+    if source=="utility":
+        return "Observed utility power"
+    return "Observed other UPS output source"
+# END MODULE history_view.py
+
+
+# BEGIN MODULE manual_jobs.py
+"""Optional fixed-service manual shutdown queue."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import time
+MANUAL_WORKER_SERVICE = "pveups-manual-worker.service"
+MANUAL_WORKER_UNIT = """[Unit]
+Description=UPS Control authorized manual shutdown worker
+After=pveups-firewall.service
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/pveups-web.py manual-worker
+UMask=0077
+TimeoutStartSec=480
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+"""
+MANUAL_JOB_TTL = 120
+
+
+def manual_worker_path():
+    return Path("/etc/systemd/system") / MANUAL_WORKER_SERVICE
+
+
+def manual_worker_available():
+    try:
+        with os.fdopen(os.open(manual_worker_path(),os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb") as stream:
+            st=os.fstat(stream.fileno())
+            return (stat.S_ISREG(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022
+                    and st.st_nlink==1 and stream.read(8192)==MANUAL_WORKER_UNIT.encode())
+    except OSError:
+        return False
+
+
+def validate_manual_fields(d,f):
+    if not isinstance(f,dict) or not {"ip","revision","review","confirm"} <= set(f) <= {"ip","revision","review","confirm","override"}:
+        fail("Invalid manual shutdown request.")
+    if f.get("review")!="yes" or f.get("confirm")!="yes" or not d.get("revision") or f.get("revision")!=d["revision"]:
+        fail("Complete both confirmations on the current configuration.")
+    if f.get("override","") not in ("","yes"):
+        fail("Invalid readiness override.")
+    target=f["ip"]
+    if not isinstance(target,str) or len(target)>64:
+        fail("Invalid shutdown target.")
+    if target.startswith(("cluster:","cluster-native:")):
+        native=target.startswith("cluster-native:")
+        name=target[15:] if native else target[8:]
+        members=[n for n in d["nodes"] if n.get("cluster")==name]
+        if f.get("override") or name not in d.get("clusters",{}) or not members:
+            fail("Invalid cluster shutdown target.")
+        verified=[n for n in members if n.get("receiver")=="live" and n.get("hostkey")]
+        if not verified or not native and len(verified)!=len(members):
+            fail("Verify cluster receivers before requesting shutdown.")
+    else:
+        n=find(d["nodes"],addr(target))
+        if not n.get("hostkey") or n.get("receiver")!="live":
+            fail("Verify and pin the receiver before requesting asynchronous shutdown.")
+        if f.get("override")=="yes" and (n.get("receiver_protocol",1)==2 or (override_offer(d) or {}).get("ip")!=target):
+            fail("Readiness override expired or unavailable.")
+    return dict(f)
+
+
+def manual_job_path():
+    return WCFG / ".manual-job.json"
+
+
+def read_manual_job():
+    try:
+        with os.fdopen(os.open(manual_job_path(),os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb") as stream:
+            st=os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_mode&0o077 or st.st_nlink!=1:
+                fail("Unsafe manual shutdown job; inspect from console.")
+            raw=stream.read(8193)
+    except FileNotFoundError:
+        return None
+    if len(raw)>8192:
+        fail("Invalid manual shutdown job.")
+    data=json.loads(raw)
+    if (not isinstance(data,dict) or set(data)!={"schema","id","state","at","fields","finished"}
+            or data["schema"]!=1 or not isinstance(data["id"],str) or not re.fullmatch(r"[0-9a-f]{32}",data["id"])
+            or data["state"] not in ("queued","running","completed","uncertain","expired")
+            or type(data["at"]) not in (int,float) or not 0<=data["at"]<2**53
+            or not isinstance(data["fields"],dict) or set(data["fields"])-{"ip","revision","review","confirm","override"}
+            or not all(isinstance(v,str) and len(v)<=128 for v in data["fields"].values())
+            or data["finished"] is not None and (type(data["finished"]) not in (int,float) or not data["at"]<=data["finished"]<2**53)):
+        fail("Invalid manual shutdown job; inspect from console.")
+    return data
+
+
+def persist_manual_job(data):
+    core().put(manual_job_path(),json.dumps(data,sort_keys=True)+"\n",0o600)
+
+
+def manual_job_status():
+    try:
+        job=read_manual_job()
+        if not job:
+            return dict(state="idle")
+        state=job["state"]
+        if state=="queued" and not 0<=time.time()-job["at"]<=MANUAL_JOB_TTL:
+            state="expired"
+        return dict(id=job["id"],state=state,target=job["fields"].get("ip",""),at=job["at"])
+    except (OSError,ValueError,TypeError,KeyError):
+        return dict(state="inspect_console")
+
+
+def queue_manual_job(d,f):
+    if not firewall_ok():
+        fail("Restore the managed firewall first.")
+    fields=validate_manual_fields(d,f)
+    prior=read_manual_job()
+    if prior and prior["state"] in ("running","uncertain"):
+        fail("Previous manual operation needs console inspection; do not replay.")
+    if prior and prior["state"]=="queued" and 0<=time.time()-prior["at"]<=MANUAL_JOB_TTL:
+        fail("A manual shutdown is already queued.")
+    job=dict(schema=1,id=secrets.token_hex(16),state="queued",at=time.time(),fields=fields,finished=None)
+    persist_manual_job(job)
+    try:
+        cmd(["systemctl","start","--no-block",MANUAL_WORKER_SERVICE])
+    except (OSError,sp.SubprocessError):
+        return "Manual shutdown authorization recorded; worker start unconfirmed. Inspect progress, do not resubmit."
+    return "Manual shutdown queued: "+job["id"]+". Monitor Dashboard progress; closing this browser does not cancel it."
+
+
+def consume_manual_job(clock=time.time):
+    job=read_manual_job()
+    if not job or job["state"]!="queued":
+        return
+    try:
+        if not 0<=clock()-job["at"]<=MANUAL_JOB_TTL or setup_required(auth_record()) or not firewall_ok():
+            fail("Manual authorization unavailable.")
+        d=draft()
+        fields=validate_manual_fields(d,job["fields"])
+    except (OSError,ValueError,KeyError,TypeError,RuntimeError):
+        job.update(state="expired",finished=max(job["at"],clock()))
+        persist_manual_job(job)
+        return
+    job["state"]="running"
+    persist_manual_job(job)
+    try:
+        manual_shutdown(d,fields)
+    except BaseException:
+        job.update(state="uncertain",finished=max(job["at"],clock()))
+        persist_manual_job(job)
+        raise
+    # Completed means the worker returned, not successful physical poweroff.
+    job.update(state="completed",finished=max(job["at"],clock()))
+    persist_manual_job(job)
+
+
+def run_manual_worker():
+    c=core()
+    c.root()
+    c.vm_only()
+    if not manual_worker_available() or not os.environ.get("INVOCATION_ID"):
+        fail("Start only through the trusted fixed systemd unit.")
+    with open("/run/pveups-web-broker.lock","a+") as lock:
+        end=time.monotonic()+15
+        while True:
+            try:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic()>=end:
+                    fail("Manual worker could not acquire management lock.")
+                time.sleep(.1)
+        if c.receiver_maintenance_active() is True:
+            fail("Receiver maintenance active; manual worker blocked.")
+        c.finish_removal()
+        job=read_manual_job()
+        if not job or job["state"]!="queued":
+            return
+        lock.seek(0)
+        lock.truncate(0)
+        lock.write(job["fields"].get("ip",""))
+        lock.flush()
+        try:
+            consume_manual_job()
+        finally:
+            lock.seek(0)
+            lock.truncate(0)
+# END MODULE manual_jobs.py
+
+
 def perform(action, f):
     # Only this closed dispatch is callable by the separate web account.
     if action != "password" and setup_required(auth_record()):
         fail("Change the initial password before using management functions.")
     c = core()
     d = draft()
+    if c.receiver_maintenance_active() is True and action not in ("status", "telemetry", "history", "history_events", "incident_detail"):
+        fail("Receiver maintenance active; configuration and power actions blocked.")
     if action == "status":
         out = sanitized(d)
+        out["receiver_maintenance"] = c.receiver_maintenance_active() is True
+        out["browser_update"] = browser_update_info()
+        out["notifications"] = notification_info(d)
+        out["manual_job"] = manual_job_status() if manual_worker_available() else {"state":"disabled"}
         st = settings()
         out.update(
             monitor=active("pveups.service"),
@@ -949,10 +1522,40 @@ def perform(action, f):
         except (sp.SubprocessError, OSError, ValueError):
             out["telemetry"] = {}
         return out
+    if action == "incident_detail":
+        if set(f) != {"id"} or not isinstance(f["id"], str) or not re.fullmatch(r"[0-9a-f]{32}", f["id"]):
+            fail("Invalid incident identifier.")
+        result = monitor_command("web-incident-detail", f["id"], timeout=5)
+        if len(result.encode("utf-8")) > 65536:
+            fail("Incident detail exceeds display limit.")
+        data = json.loads(result)
+        if not isinstance(data, dict) or data.get("incident_id") != f["id"]:
+            fail("Invalid incident detail.")
+        return data
+    if action in ("history","history_events"):
+        if set(f) != {"ip", "hours"} or not d.get("history_days", 0):
+            fail("History is disabled or request is invalid.")
+        address = addr(f["ip"])
+        if address not in {u["ip"] for u in d["ups"]} or int(f["hours"]) not in HISTORY_WINDOWS:
+            fail("Select a configured UPS and supported history window.")
+        command = "web-history-events" if action == "history_events" else "web-history"
+        check = checked_history_events if action == "history_events" else checked_history
+        return check(json.loads(monitor_command(command, address, str(int(f["hours"])), timeout=5)), address)
+    if action == "browser_update":
+        return request_browser_update(d, f)
+    if action == "notification_test":
+        return request_notification_test(d, f)
     if action in ("save_management", "save_ssh"):
         return fresh_save_network(action, d, f)
     if action == "manual_shutdown":
         try:
+            if manual_worker_available():
+                return queue_manual_job(d, f)
+            if manual_worker_path().exists() or manual_worker_path().is_symlink():
+                fail("Manual worker unit is unsafe; inspect from console.")
+            prior = read_manual_job()
+            if prior and prior["state"] in ("queued","running","uncertain"):
+                fail("Existing manual worker authorization requires console inspection.")
             return manual_shutdown(d, f)
         except (OSError, sp.SubprocessError):
             fail("Delivery unconfirmed. Check the physical console and history before another request.")
@@ -963,6 +1566,8 @@ def perform(action, f):
         if issues:
             fail(" ".join(issues)[:330])
         targets = c.protection_targets(d)
+        if not c.incident_capacity_available(d["nodes"]):
+            fail("Incident storage headroom is insufficient or unknown. Preserve evidence and free space before enabling protection.")
         statuses = json.loads(monitor_command("verify-all", timeout=45))
         if not targets or statuses != ["live"] * len(targets):
             fail("Receiver verification failed. Recheck nodes in Testing.")
@@ -970,6 +1575,8 @@ def perform(action, f):
             checks = json.loads(monitor_command("verify-clusters", timeout=45))
             if not checks or not all(checks.values()):
                 fail("Coordinated cluster preflight failed. Verify full membership, quorum, receiver upgrade, no HA and controller placement.")
+        # Fresh SNMP success is mandatory before automatic protection is authorized.
+        monitor_command("web-test-all-ups", timeout=45)
         d.update(protection=True, authorization=secrets.token_hex(16))
         save_config(d, arming=True)
         if not active("pveups.service"):
@@ -983,6 +1590,13 @@ def perform(action, f):
             fail("Current administrator password required to disable protection.")
         save_config(d)
         return "Automatic protection disabled. Monitoring preference preserved."
+    if action == "topology_simulation":
+        phases = []
+        for index in range(3):
+            k = str(index)
+            phases.append(dict(duration=c.number(f["duration"+k],5,3600), charge=c.number(f["charge"+k],0,100),
+                runtime=c.number(f["runtime"+k],0,10080), feeds={u["ip"]:f["feed"+k+"_"+u["ip"]] for u in d["ups"]}))
+        return testing_save([c.simulate_topology(d, phases)])
     if action == "testing_run":
         return testing_action(c, d, f)
     if action == "testing_history":
@@ -1054,8 +1668,9 @@ def perform(action, f):
         elif name not in groups:
             fail("Create a cluster first.")
         groups[name] = dict(mode=f.get("mode", ""),
-            deadline=c.number(f.get("deadline", 180), 30, 240), reserve=c.number(f.get("reserve", 60), 30, 300),
-            fallback=f.get("fallback", "hold"), outside=f.get("outside") == "yes")
+            deadline=c.number(f.get("deadline", 180), c.COORDINATED_MIN_DEADLINE if f.get("mode") == "coordinated" else 30, 240), reserve=c.number(f.get("reserve", 60), 30, 300),
+            fallback=f.get("fallback", "hold"), outside=f.get("outside") == "yes",
+            stage=c.number(f.get("stage", c.cluster_settings(d, name).get("stage", 1)), 1, 8))
         save_config(d)
         return "Cluster saved. Automatic protection is off."
     if action == "remove_cluster":
@@ -1080,6 +1695,8 @@ def perform(action, f):
         n["cluster"] = ensure_cluster(d, f.get("cluster", old.get("cluster", "")))
         n["late_guests"] = f.get("late_guests") == "yes" if "policy_mode" in f else old.get("late_guests", False)
         n["policy_mode"] = f.get("policy_mode", old.get("policy_mode", "global"))
+        n["ups_policy"] = f.get("ups_policy", old.get("ups_policy", "any"))
+        n["stage"] = c.number(f.get("stage", old.get("stage", 1)), 1, 8)
         if "ups_assignment" in f:
             scope = "all" if f.get("all_ups") == "yes" else f["ups_assignment"]
             available = {u["ip"] for u in d["ups"]}
@@ -1096,6 +1713,8 @@ def perform(action, f):
             n["charge"] = c.number(f.get("charge", old.get("charge", d["charge"])), 1, 100)
             n["runtime"] = c.number(f.get("runtime", old.get("runtime", d["runtime"])), 1, 120)
         d["nodes"] = replace(d["nodes"], n)
+        if old.get("receiver_protocol") is not None:
+            n["receiver_protocol"] = old["receiver_protocol"]
         if old.get("receiver"):
             n["receiver"] = old["receiver"]
         save_config(d)
@@ -1153,7 +1772,7 @@ def perform(action, f):
             "A shutdown was already in flight. Verify power state independently." if busy else ""
         )
     if action == "policy":
-        d.update(validate_policy(f))
+        d.update(validate_policy(dict(d, **f)))
         save_config(d)
         return "Policy saved. Review and enable protection when ready."
     if action == "test_ups":
@@ -1238,13 +1857,34 @@ def broker():
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    if req["action"] != "remove_node":
-                        fail("Another operation is running; retry when it finishes.")
                     lock.seek(0)
                     marker = lock.read()
+                    # A manual shutdown holds the mutation lock. Only the existing
+                    # read-only, password-gated telemetry action may bypass it.
+                    if req["action"] in ("telemetry","status") and not req["fields"] and marker:
+                        is_manual = marker.startswith(("cluster:", "cluster-native:"))
+                        if not is_manual:
+                            try:
+                                is_manual = addr(marker) == marker
+                            except ValueError:
+                                pass
+                        if is_manual:
+                            result = perform(req["action"], {})
+                            conn.sendall(json.dumps({"ok": True, "result": result}).encode() + b"\n")
+                            return
+                    if req["action"] != "remove_node":
+                        fail("Another operation is running; retry when it finishes.")
                     manual = marker.startswith(("cluster:", "cluster-native:")) or marker == addr(req["fields"]["ip"])
                     fcntl.flock(lock, fcntl.LOCK_EX)
-                c.finish_removal()
+                if c.receiver_maintenance_active() is True:
+                    if req["action"] not in ("status", "telemetry", "history", "history_events", "incident_detail"):
+                        fail("Receiver maintenance active; configuration and power actions blocked.")
+                else:
+                    c.finish_removal()
+                if manual_worker_available() and req["action"] not in ("status","telemetry","manual_shutdown"):
+                    pending = manual_job_status()["state"]
+                    if pending in ("queued","running"):
+                        fail("A manual shutdown operation is pending; review progress before changing settings.")
                 lock.truncate(0)
                 if req["action"] == "manual_shutdown":
                     target = req["fields"]["ip"]
@@ -1658,7 +2298,7 @@ dialog .grid{grid-template-columns:repeat(auto-fit,minmax(190px,1fr))}
 .topology{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:12px 0 8px}
 .topology small{display:block;margin-bottom:4px}
 .topology .tile{background:var(--field)}
-[data-page],[data-subpage]{scroll-margin-top:75px}
+[data-page],[data-subpage]{scroll-margin-top:var(--sticky-offset,75px)}
 @media(min-width:960px){
 .ups-card:only-child{display:grid;grid-template-columns:1fr 1.1fr 2fr;grid-template-rows:auto auto;column-gap:24px;align-items:center;padding:20px}
 .ups-card:only-child .panelhead:first-child{grid-area:1/1/3/2;display:block;margin:0}
@@ -1677,14 +2317,14 @@ dialog .grid{grid-template-columns:repeat(auto-fit,minmax(190px,1fr))}
 @media(max-width:780px){header{padding:8px 12px;gap:6px}
 nav{order:3;flex-basis:100%;flex-wrap:wrap;justify-content:space-between}
 nav a{padding:8px 5px;font-size:12px}
-[data-page],[data-subpage],section{scroll-margin-top:155px}
+[data-page],[data-subpage],section{scroll-margin-top:var(--sticky-offset,155px)}
 #dashboard .toolbar .actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%}
 #dashboard .toolbar .actions form{margin:0}
 #dashboard .toolbar .actions button{width:100%;height:100%;min-height:38px}
 .topology{flex-direction:column;align-items:stretch;gap:4px}
 .topology .arrow{transform:rotate(90deg);align-self:center;line-height:1}
 .topology .tile{width:100%;flex:auto}
-@media(max-width:420px){nav{display:grid;grid-template-columns:repeat(3,1fr);text-align:center}}
+@media(max-width:420px){nav{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));text-align:center}nav a{padding:8px 2px}}
 main{padding:12px}
 .summary-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
 .right{gap:4px}
@@ -1770,13 +2410,18 @@ main{padding:12px}
 .allowlist-row label{flex:1;min-width:0;margin:0}
 .allowlist-row button{flex-shrink:0;margin-bottom:4px}
 #shutdown-dialog [hidden],#allowlist-editor[hidden],label[data-allowlist-raw][hidden]{display:none!important}
-#shutdown-dialog .danger{margin-top:8px}
+#shutdown-dialog form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-areas:"step step" "cancel action";gap:10px;align-items:stretch}
+#shutdown-step{grid-area:step;min-height:3.2em;margin:0}
+#shutdown-dialog form>button{margin:0;min-height:44px;width:100%;white-space:normal}
+#shutdown-cancel{grid-area:cancel}
+#shutdown-next,#shutdown-dialog form>button[type=submit]{grid-area:action}
 #dashboard-nodes{margin:12px 0}
 #dashboard-nodes .node-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:6px}
 #dashboard-nodes .node-mini{display:flex;align-items:center;justify-content:space-between;gap:8px;border:1px solid var(--line);border-radius:6px;padding:8px 10px;min-width:0}
 #dashboard-nodes .node-mini>div{min-width:0}
 #dashboard-nodes .node-mini small{display:block}
 #dashboard-nodes .node-mini button{flex-shrink:0}
+.dashboard-group{margin:8px 0;padding:8px;border:1px solid var(--line);border-radius:8px}.dashboard-group h3{margin:0 0 6px}.node-mini-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:5px}.topology-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr));gap:6px}.topology-grid .tile{display:grid;gap:5px}
 #dashboard-nodes .panelhead{margin-bottom:8px}
 
 
@@ -1995,6 +2640,7 @@ def wrap(body, title="UPS Control", csrf=None):
                     ("protection", "Protection"),
                     ("testing", "Testing"),
                     ("events", "Events"),
+                    ("history", "History"),
                     ("settings", "Settings"),
                 ]
             )
@@ -2010,7 +2656,7 @@ def wrap(body, title="UPS Control", csrf=None):
         + esc(title)
         + '</title><link rel="icon" type="image/svg+xml" href="/favicon.svg"><style>'
         + CSS
-        + '</style><script src="/appearance.js"></script></head><body><header><strong>◈ UPS Control <small>v1.0.2</small></strong>'
+        + '</style><script src="/appearance.js"></script></head><body><header><strong>◈ UPS Control <small>v1.0.3</small></strong>'
         + nav
         + right
         + "</header><main>"
@@ -2099,6 +2745,10 @@ def ups_form(csrf, u=None, version="3"):
         + secret("community", "Read-only community")
         + "</div>"
     )
+    fields += '<h3>UPS-specific protection thresholds</h3><p class="muted">Leave blank to inherit global policy. Explicit custom node charge/runtime limits take precedence. Zero elapsed seconds disables that UPS time trigger.</p><div class="grid">'
+    for key,label in (("charge","Battery charge (%)"),("runtime","Remaining runtime (minutes)"),("max_battery_seconds","Maximum on battery (seconds)")):
+        fields += field("ups_threshold_"+key,label,u.get("thresholds",{}).get(key,""),"number",False)
+    fields += '</div>'
     fields += '<p class="warn">Use read-only access. MD5 and DES are weak legacy algorithms. Only authPriv encrypts readings. Use isolated networks for v2c or unauthenticated SNMP.</p>'
     out = form(csrf, "save_ups", fields, "Save UPS")
     out = out.replace(
@@ -2126,14 +2776,14 @@ def ups_assignment_fields(n, s, compact=False):
     if not s.get("ups"):
         out += '<p class="muted">No UPS devices configured. Add a UPS first.</p>'
     if not compact:
-        out += '<p class="muted">Any attached UPS can trigger the node policy; coordinated clusters shut down as a group.</p>'
+        out += '<p class="muted">The node dependency setting determines whether any or all attached UPS feeds must trigger; coordinated clusters shut down as a group.</p>'
     return out + '</fieldset>'
 
 
 def ups_assignment_label(n, s):
     selected = n.get("ups_ips", [])
     if not selected:
-        return "All UPS devices (ANY)"
+        return "All UPS devices (" + n.get("ups_policy", "any").upper() + ")"
     names = {u["ip"]: u["name"] for u in s.get("ups", [])}
     return ", ".join(names.get(ip, ip) + " (" + ip + ")" for ip in selected)
 
@@ -2151,6 +2801,8 @@ def node_form(csrf, n=None, s=None):
         + field("cluster", "Cluster ID / Name", n.get("cluster", ""), required=False, placeholder="Blank = standalone").replace('<input name="cluster"', '<input list="cluster-suggestions" maxlength="40" name="cluster"', 1)
         + '<p class="muted">Enter any valid ID/name or choose a suggestion. New groups start in independent mode.</p>'
         + select("policy_mode", "Automatic policy", [("global", "Global thresholds"), ("custom", "Node thresholds"), ("disabled", "Monitor only")], n.get("policy_mode", "global"))
+        + select("ups_policy", "UPS dependency", [("any", "OR — any feed triggers"), ("all", "AND — all feeds trigger (redundant)")], n.get("ups_policy", "any"))
+        + field("stage", "Shutdown stage (1–8; independent nodes)", n.get("stage", 1), "number")
         + field("charge", "Node battery threshold (%)", n.get("charge", p["charge"]), "number")
         + field("runtime", "Node runtime threshold (minutes)", n.get("runtime", p["runtime"]), "number")
         + "</div>" + ups_assignment_fields(n, s)
@@ -2205,11 +2857,16 @@ def ui_policy(csrf, s, monitor=False):
         ("runtime", "Runtime threshold (minutes)"),
         ("confirm", "Consecutive critical readings"),
         ("loss_timeout", "Communication-loss timeout (0 = disabled)"),
+        ("recovery_seconds", "Stable utility recovery (seconds; 0 = legacy two polls)"),
+        ("max_battery_seconds", "Maximum time on battery (seconds; 0 = disabled)"),
+        ("health_interval", "Scheduled receiver check interval (seconds; 0 = disabled)"),
+        ("history_days", "UPS history retention (days; 0 = disabled)"),
     ]
     inside = '<div class="grid">'
     for k, label in fields:
-        visible = (k == "poll") if monitor else (k != "poll")
-        inside += field(k, label, p[k], "number") if visible else hidden(k, p[k])
+        visible = (k in ("poll", "history_days")) if monitor else (k not in ("poll", "history_days"))
+        value = p.get(k, 3600 if k == "health_interval" else 0)
+        inside += field(k, label, value, "number") if visible else hidden(k, value)
     inside += "</div>"
     return form(csrf, "policy", inside, "Save settings" if monitor else "Save policy")
 
@@ -2224,12 +2881,12 @@ def ui_action_route(action, requested=""):
     if action in allowed:
         return requested if requested in allowed[action] else allowed[action][0]
     for route, actions in [
-        ("testing", ("testing_run", "testing_history", "manual_shutdown")),
+        ("testing", ("testing_run", "testing_history", "manual_shutdown", "topology_simulation")),
         ("events", ("logs",)),
         ("ups", ("save_ups", "remove_ups")),
         ("nodes", ("save_node", "save_assignments", "remove_node", "enroll", "download_cleanup", "pin", "save_cluster", "remove_cluster", "verify_cluster")),
         ("policy", ("enable_protection", "disable_protection")),
-        ("settings", ("save_management", "save_ssh", "backup", "backups", "password")),
+        ("settings", ("save_management", "save_ssh", "backup", "backups", "password", "browser_update", "notification_test")),
     ]:
         if action in actions:
             return route
@@ -2251,14 +2908,14 @@ def ui_place_feedback(out, feedback, route):
 
 
 # fmt: off
-CLEANUP = zlib.decompress(base64.b64decode('eAEBFSPq3CMhL2Jpbi9iYXNoCnNldCAtZXUKZXhwb3J0IFBBVEg9L3Vzci9zYmluOi91c3IvYmluOi9zYmluOi9iaW4KZXhlYyAvdXNyL2Jpbi9weXRob24zIC1JIC0gPDwnUFlfQ0xFQU5VUCcKIiIiT2ZmbGluZSBQcm94bW94IGNsZWFudXAuIE9ubHkgcmVtb3ZlIGV4YWN0LCBsb2NhbGx5IHZlcmlmaWVkIGFydGlmYWN0cy4iIiIKCmltcG9ydCBiYXNlNjQsIGhhc2hsaWIsIGlwYWRkcmVzcywgb3MsIHJlLCBzdGF0LCBzdWJwcm9jZXNzCmZyb20gcGF0aGxpYiBpbXBvcnQgUGF0aAoKUk9PVCA9IFBhdGgoIi8iKQpSRUNFSVZFUlMgPSB7CiAgICAiYjI1YjY4ZGJlZWZhMWEyYmFiM2JkZWYzOWYzMmRjNjdmNDFkNzYxYzJlZGQyODhmNzE3YmU3ZWY5ZTdkYjE5OCIsCiAgICAiOWQwYjEwOTgwMTRjNWQ5Y2UxOWI4ZDFjNzliNDlhZTEyN2Q2YzhlNjM1OTIzMGM0MjJlMWYzNWFiZTNiMzY1YyIsCiAgICAiODA2NmY4NTU5YWQwYTJkNDUyNmM3OWFlNjlkOTQxYzFhYjVmODBhMzRiMzU2ZTc2ODZlNDU0YzBmYmNjZTI2MiIsCiAgICAiYjIxMjk2NzRhMTJiMTU1Y2U0Y2Q2Yzg5YmQ2MGYzYmRkZDY4NmFmZTQ0OGNkNzEwMGFhNDFhNTI1NmUxMDJjNCIsCiAgICAiOWQwYjEwOTgwMTRjNWQ5Y2UxOWI4ZDFjNzliNDlhZTEyN2Q2YzhlNjM1OTIzMGM0MjJlMWYzNWFiZTNiMzY1YyIsCn0KTEFCID0gIjNjYmUzNzUyNDViYTA5ZmVmYTVmN2NhYTlhMjA4Y2I3MzJkZjIxNTVkMTMwM2FmYjY1YjE1NjVhZDMxZjU4ZDgiCk1BVENIID0gImEwZjhiNDgxNjU1MjMxM2ZmODZhYjE1ODlmNDU1NTVhOGI4MjkzZjhlNDlkZDQwNzMzOTQ2NmQyOTIyNTE3NTIiCgoKZGVmIGluc3BlY3QocGF0aCwgZGlyZWN0b3J5PUZhbHNlKToKICAgIHAgPSBST09UCiAgICBmb3IgcGFydCBpbiBQYXRoKHBhdGgpLnBhcnRzWzE6XToKICAgICAgICBwIC89IHBhcnQKICAgICAgICBzdCA9IHAubHN0YXQoKQogICAgICAgIGlmIHN0LnN0X3VpZCBvciBzdC5zdF9tb2RlICYgMG8wMjIgb3Igc3RhdC5TX0lTTE5LKHN0LnN0X21vZGUpOgogICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yCiAgICAgICAgaWYgcCAhPSBST09UIC8gcGF0aFsxOl0gb3IgZGlyZWN0b3J5OgogICAgICAgICAgICBpZiBub3Qgc3RhdC5TX0lTRElSKHN0LnN0X21vZGUpOgogICAgICAgICAgICAgICAgcmFpc2UgVmFsdWVFcnJvcgogICAgICAgICAgICBjb250aW51ZQogICAgICAgIGlmIG5vdCBzdGF0LlNfSVNSRUcoc3Quc3RfbW9kZSkgb3Igc3Quc3RfbmxpbmsgIT0gMSBvciBzdC5zdF9zaXplID4gNjU1MzY6CiAgICAgICAgICAgIHJhaXNlIFZhbHVlRXJyb3IKICAgICAgICB3aXRoIG9zLmZkb3Blbihvcy5vcGVuKHAsIG9zLk9fUkRPTkxZIHwgb3MuT19OT0ZPTExPVyksICJyYiIpIGFzIGY6CiAgICAgICAgICAgIGlmIG5vdCBvcy5wYXRoLnNhbWVzdGF0KHN0LCBvcy5mc3RhdChmLmZpbGVubygpKSk6CiAgICAgICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yCiAgICAgICAgICAgIHJldHVybiBmLnJlYWQoNjU1MzcpCiAgICByZXR1cm4gTm9uZQoKCmRlZiB2YWxpZF9rZXkoZGF0YSwgdXNlcik6CiAgICBtID0gcmUuZnVsbG1hdGNoKAogICAgICAgIHJiJ2Zyb209IihbMC05Ll0rKSIscmVzdHJpY3QsY29tbWFuZD0iJwogICAgICAgICsgdXNlci5lbmNvZGUoKQogICAgICAgICsgcmInLXJlY2VpdmVyIiBzc2gtZWQyNTUxOSAoW0EtWmEtejAtOSsvXSspXG4nLAogICAgICAgIGRhdGEsCiAgICApCiAgICBpZiBub3QgbToKICAgICAgICByZXR1cm4gRmFsc2UKICAgIGlwYWRkcmVzcy5JUHY0QWRkcmVzcyhtWzFdLmRlY29kZSgpKQogICAgYmxvYiA9IGJhc2U2NC5iNjRkZWNvZGUobVsyXSwgdmFsaWRhdGU9VHJ1ZSkKICAgIHJldHVybiBsZW4oYmxvYikgPT0gNTEgYW5kIGJsb2Iuc3RhcnRzd2l0aChiIlwwXDBcMFx4MGJzc2gtZWQyNTUxOVwwXDBcMCAiKQoKCmRlZiBhY2NvdW50cyh1c2VyLCBob21lLCBzaGVsbCk6CiAgICBkZWYgcm93cyhuYW1lKToKICAgICAgICByZXR1cm4gW2xpbmUuc3BsaXQoIjoiKSBmb3IgbGluZSBpbiBpbnNwZWN0KCIvZXRjLyIgKyBuYW1lKS5kZWNvZGUoKS5zcGxpdGxpbmVzKCldCgogICAgdXNlcnMsIGdyb3VwcyA9IHJvd3MoInBhc3N3ZCIpLCByb3dzKCJncm91cCIpCiAgICB1ID0gW3IgZm9yIHIgaW4gdXNlcnMgaWYgclswXSA9PSB1c2VyXQogICAgZyA9IFtyIGZvciByIGluIGdyb3VwcyBpZiByWzBdID09IHVzZXJdCiAgICBpZiBnOgogICAgICAgIGdpZCA9IGdbMF1bMl0KICAgICAgICBpZiAoCiAgICAgICAgICAgIGxlbihnKSAhPSAxCiAgICAgICAgICAgIG9yIGdbMF1bMV0gIT0gIngiCiAgICAgICAgICAgIG9yIGdbMF1bM10KICAgICAgICAgICAgb3Igbm90IDAgPCBpbnQoZ2lkKSA8IDEwMDAKICAgICAgICAgICAgb3IgYW55KHJbMF0gIT0gdXNlciBhbmQgclsyXSA9PSBnaWQgZm9yIHIgaW4gZ3JvdXBzKQogICAgICAgICAgICBvciBhbnkoclswXSAhPSB1c2VyIGFuZCByWzNdID09IGdpZCBmb3IgciBpbiB1c2VycykKICAgICAgICApOgogICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yCiAgICBpZiB1OgogICAgICAgIHJvdyA9IHVbMF0KICAgICAgICBoYXNoZXMgPSBbclsxXSBmb3IgciBpbiByb3dzKCJzaGFkb3ciKSBpZiByWzBdID09IHVzZXJdCiAgICAgICAgaWYgKAogICAgICAgICAgICBsZW4odSkgIT0gMQogICAgICAgICAgICBvciBub3QgZwogICAgICAgICAgICBvciByb3dbM10gIT0gZ2lkCiAgICAgICAgICAgIG9yIHJvd1s0Ol0gIT0gWyIiLCBob21lLCBzaGVsbF0KICAgICAgICAgICAgb3Igcm93WzFdICE9ICJ4IgogICAgICAgICAgICBvciBub3QgMCA8IGludChyb3dbMl0pIDwgMTAwMAogICAgICAgICAgICBvciBzdW0oclsyXSA9PSByb3dbMl0gZm9yIHIgaW4gdXNlcnMpICE9IDEKICAgICAgICAgICAgb3IgYW55KHVzZXIgaW4gclszXS5zcGxpdCgiLCIpIGZvciByIGluIGdyb3VwcykKICAgICAgICAgICAgb3IgbGVuKGhhc2hlcykgIT0gMQogICAgICAgICAgICBvciBub3QgcmUuZnVsbG1hdGNoKCIhKyIsIGhhc2hlc1swXSkKICAgICAgICApOgogICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yCiAgICByZXR1cm4gYm9vbCh1KSwgYm9vbChnKQoKCmRlZiBpbnZlbnRvcnkoKToKICAgIHBsYW4sIG1pc3NpbmcsIGNvbmZsaWN0cyA9IHt9LCBbXSwgW10KICAgIGZvciB1c2VyLCBob21lLCBzaGVsbCBpbiAoCiAgICAgICAgKCJwdmV1cHMiLCAiL3Zhci9saWIvcHZldXBzLWhvc3QiLCAiL3Vzci9sb2NhbC9saWJleGVjL3B2ZXVwcy1yZWNlaXZlciIpLAogICAgICAgICgicHZldXBzLWxhYiIsICIvdmFyL2xpYi9wdmV1cHMtbGFiLXNzaCIsICIvdXNyL2xvY2FsL2xpYmV4ZWMvcHZldXBzLWxhYi1zaGVsbCIpLAogICAgKToKICAgICAgICBsYWIgPSB1c2VyLmVuZHN3aXRoKCItbGFiIikKICAgICAgICBydWxlID0gIi9ldGMvc3Vkb2Vycy5kLyIgKyB1c2VyCiAgICAgICAgc3NoID0gaG9tZSArICIvLnNzaCIKICAgICAgICBmaWxlcyA9IHsKICAgICAgICAgICAgcnVsZTogbGFtYmRhIGI6IGIgPT0gZiJ7dXNlcn0gQUxMPShyb290KSBOT1BBU1NXRDogL3Vzci9iaW4vc3lzdGVtY3RsIHBvd2Vyb2ZmXG4iLmVuY29kZSgpIG9yIChub3QgbGFiIGFuZCBiID09ICJwdmV1cHMgQUxMPShyb290KSBOT1BBU1NXRDogL3Vzci9iaW4vc3lzdGVtY3RsIHBvd2Vyb2ZmLCAvdXNyL2Jpbi9zeXN0ZW1kLXJ1biAtLXVuaXQ9cHZldXBzLWd1ZXN0LXN0b3Auc2VydmljZSAtLWNvbGxlY3QgLS1uby1ibG9jayAvdXNyL2Jpbi9wdmVub2RlIHN0b3BhbGwgLS1mb3JjZS1zdG9wIDAgLS10aW1lb3V0IDEyMCwgL3Vzci9iaW4vcHZlc2ggZ2V0IC9ub2Rlcy9sb2NhbGhvc3QvcWVtdSAtLW91dHB1dC1mb3JtYXQganNvbiwgL3Vzci9iaW4vcHZlc2ggZ2V0IC9ub2Rlcy9sb2NhbGhvc3QvbHhjIC0tb3V0cHV0LWZvcm1hdCBqc29uLCAvdXNyL2Jpbi9wdmVzaCBnZXQgL2NsdXN0ZXIvc3RhdHVzIC0tb3V0cHV0LWZvcm1hdCBqc29uLCAvdXNyL2Jpbi9wdmVzaCBnZXQgL2NsdXN0ZXIvaGEvcmVzb3VyY2VzIC0tb3V0cHV0LWZvcm1hdCBqc29uXG4iLmVuY29kZSgpKSwKICAgICAgICAgICAgc2hlbGw6IGxhbWJkYSBiOiBoYXNobGliLnNoYTI1NihiKS5oZXhkaWdlc3QoKSBpbiAoe0xBQn0gaWYgbGFiIGVsc2UgUkVDRUlWRVJTKSwKICAgICAgICAgICAgc3NoICsgIi9hdXRob3JpemVkX2tleXMiOiBsYW1iZGEgYjogdmFsaWRfa2V5KGIsIHVzZXIpLAogICAgICAgIH0KICAgICAgICBpZiBub3QgbGFiOgogICAgICAgICAgICBmaWxlcy51cGRhdGUoCiAgICAgICAgICAgICAgICB7CiAgICAgICAgICAgICAgICAgICAgIi9ydW4vcHZldXBzLWhvc3QtYXJtZWQiOiBsYW1iZGEgYjogYiA9PSBiImFybWVkXG4iLAogICAgICAgICAgICAgICAgICAgICIvZXRjL3NzaC9zc2hkX2NvbmZpZy5kLzAwLXB2ZXVwcy5jb25mIjogbGFtYmRhIGI6IGhhc2hsaWIuc2hhMjU2KGIpLmhleGRpZ2VzdCgpCiAgICAgICAgICAgICAgICAgICAgPT0gTUFUQ0gsCiAgICAgICAgICAgICAgICAgICAgaG9tZSArICIvYXV0aG9yaXplZF9rZXlzIjogbGFtYmRhIGI6IHZhbGlkX2tleShiLCB1c2VyKSwKICAgICAgICAgICAgICAgICAgICBob21lICsgIi8ubWFuYWdlZCI6IGxhbWJkYSBiOiBiCiAgICAgICAgICAgICAgICAgICAgPT0gKHN0cihpcGFkZHJlc3MuSVB2NEFkZHJlc3MoYi5kZWNvZGUoKS5zdHJpcCgpKSkgKyAiXG4iKS5lbmNvZGUoKSwKICAgICAgICAgICAgICAgIH0KICAgICAgICAgICAgKQogICAgICAgIHN0YXJ0ID0gbGVuKGNvbmZsaWN0cykKICAgICAgICBmb3IgcGF0aCwgY2hlY2sgaW4gZmlsZXMuaXRlbXMoKToKICAgICAgICAgICAgdHJ5OgogICAgICAgICAgICAgICAgZGF0YSA9IGluc3BlY3QocGF0aCkKICAgICAgICAgICAgICAgIGlmIG5vdCBjaGVjayhkYXRhKToKICAgICAgICAgICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yCiAgICAgICAgICAgICAgICBwbGFuW3BhdGhdID0gZGF0YQogICAgICAgICAgICBleGNlcHQgRmlsZU5vdEZvdW5kRXJyb3I6CiAgICAgICAgICAgICAgICBtaXNzaW5nLmFwcGVuZChwYXRoKQogICAgICAgICAgICBleGNlcHQgKE9TRXJyb3IsIFZhbHVlRXJyb3IpOgogICAgICAgICAgICAgICAgY29uZmxpY3RzLmFwcGVuZChwYXRoKQogICAgICAgIGZvciBwYXRoIGluIChzc2gsIGhvbWUpOgogICAgICAgICAgICB0cnk6CiAgICAgICAgICAgICAgICBpbnNwZWN0KHBhdGgsIFRydWUpCiAgICAgICAgICAgICAgICBmb3IgY2hpbGQgaW4gKFJPT1QgLyBwYXRoWzE6XSkuaXRlcmRpcigpOgogICAgICAgICAgICAgICAgICAgIG5hbWUgPSBwYXRoICsgIi8iICsgY2hpbGQubmFtZQogICAgICAgICAgICAgICAgICAgIGlmIG5hbWUgbm90IGluIGZpbGVzIGFuZCBuYW1lICE9IHNzaDoKICAgICAgICAgICAgICAgICAgICAgICAgY29uZmxpY3RzLmFwcGVuZChuYW1lKQogICAgICAgICAgICAgICAgcGxhbltwYXRoXSA9IE5vbmUKICAgICAgICAgICAgZXhjZXB0IEZpbGVOb3RGb3VuZEVycm9yOgogICAgICAgICAgICAgICAgbWlzc2luZy5hcHBlbmQocGF0aCkKICAgICAgICAgICAgZXhjZXB0IChPU0Vycm9yLCBWYWx1ZUVycm9yKToKICAgICAgICAgICAgICAgIGNvbmZsaWN0cy5hcHBlbmQocGF0aCkKICAgICAgICB0cnk6CiAgICAgICAgICAgIHUsIGcgPSBhY2NvdW50cyh1c2VyLCBob21lLCBzaGVsbCkKICAgICAgICAgICAgaWYgKHUgb3IgZykgYW5kICgKICAgICAgICAgICAgICAgIGxlbihjb25mbGljdHMpICE9IHN0YXJ0IG9yIChub3QgdSBhbmQgaG9tZSBub3QgaW4gcGxhbiBhbmQgc2hlbGwgbm90IGluIHBsYW4pCiAgICAgICAgICAgICk6CiAgICAgICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yCiAgICAgICAgICAgIGZvciBraW5kLCBmb3VuZCBpbiAoKCJ1c2VyIiwgdSksICgiZ3JvdXAiLCBnKSk6CiAgICAgICAgICAgICAgICBsYWJlbCA9IGtpbmQgKyAiICIgKyB1c2VyCiAgICAgICAgICAgICAgICBpZiBmb3VuZDoKICAgICAgICAgICAgICAgICAgICBwbGFuW2xhYmVsXSA9IChob21lLCBzaGVsbCkKICAgICAgICAgICAgICAgIGVsc2U6CiAgICAgICAgICAgICAgICAgICAgbWlzc2luZy5hcHBlbmQobGFiZWwpCiAgICAgICAgZXhjZXB0IChPU0Vycm9yLCBWYWx1ZUVycm9yLCBJbmRleEVycm9yKToKICAgICAgICAgICAgY29uZmxpY3RzLmFwcGVuZCgiYWNjb3VudC9ncm91cCAiICsgdXNlcikKICAgIHJldHVybiBwbGFuLCBtaXNzaW5nLCBjb25mbGljdHMKCgpkZWYgcnVuKCphcmdzKToKICAgIHRyeToKICAgICAgICByZXR1cm4gc3VicHJvY2Vzcy5ydW4oYXJncywgdGltZW91dD0zMCwgc3RkaW49c3VicHJvY2Vzcy5ERVZOVUxMKS5yZXR1cm5jb2RlID09IDAKICAgIGV4Y2VwdCAoT1NFcnJvciwgc3VicHJvY2Vzcy5UaW1lb3V0RXhwaXJlZCk6CiAgICAgICAgcmV0dXJuIEZhbHNlCgoKZGVmIHJlcG9ydChsYWJlbCwgaXRlbXMpOgogICAgcHJpbnQobGFiZWwsICIsICIuam9pbihyZXByKHgpIGZvciB4IGluIGl0ZW1zKSBvciAibm9uZSIsIGZsdXNoPVRydWUpCgoKZGVmIGNsZWFudXAoY29uZmlybSk6CiAgICBwbGFuLCBtaXNzaW5nLCBjb25mbGljdHMgPSBpbnZlbnRvcnkoKQogICAgcmVwb3J0KCJEZXRlY3RlZCIsIHBsYW4pCiAgICByZXBvcnQoIk1pc3NpbmciLCBtaXNzaW5nKQogICAgcmVwb3J0KCJDb25mbGljdHMiLCBjb25mbGljdHMpCiAgICBpZiBwbGFuIGFuZCBub3QgY29uZmlybSgpOgogICAgICAgIHJlcG9ydCgiUHJlc2VydmVkIiwgbGlzdChwbGFuKSArIGNvbmZsaWN0cykKICAgICAgICByZXR1cm4gMQogICAgaWYgaW52ZW50b3J5KCkgIT0gKHBsYW4sIG1pc3NpbmcsIGNvbmZsaWN0cyk6CiAgICAgICAgcHJpbnQoIkludmVudG9yeSBjaGFuZ2VkLiBOb3RoaW5nIHJlbW92ZWQuIEluc3BlY3QgYW5kIHJldHJ5LiIpCiAgICAgICAgcmV0dXJuIDEKICAgIHJlbW92ZWQgPSBbXQoKICAgIGRlZiBwcmlvcml0eShwYXRoKToKICAgICAgICBpZiBwYXRoLnN0YXJ0c3dpdGgoKCIvZXRjL3N1ZG9lcnMuZC8iLCAiL3J1bi8iKSk6CiAgICAgICAgICAgIHJldHVybiAwCiAgICAgICAgaWYgcGF0aC5zdGFydHN3aXRoKCgidXNlciAiLCAiZ3JvdXAgIikpOgogICAgICAgICAgICByZXR1cm4gMgogICAgICAgIGlmIHBsYW5bcGF0aF0gaXMgTm9uZToKICAgICAgICAgICAgcmV0dXJuIDMKICAgICAgICByZXR1cm4gMQoKICAgIGZvciBwYXRoIGluIHNvcnRlZChwbGFuLCBrZXk9cHJpb3JpdHkpOgogICAgICAgIHRyeToKICAgICAgICAgICAgaWYgcGF0aC5zdGFydHN3aXRoKCgidXNlciAiLCAiZ3JvdXAgIikpOgogICAgICAgICAgICAgICAga2luZCwgdXNlciA9IHBhdGguc3BsaXQoKQogICAgICAgICAgICAgICAgdSwgZyA9IGFjY291bnRzKHVzZXIsICpwbGFuW3BhdGhdKQogICAgICAgICAgICAgICAgaWYga2luZCA9PSAidXNlciI6CiAgICAgICAgICAgICAgICAgICAgaWYgbm90IHUgb3Igbm90IHJ1bigiL3Vzci9zYmluL3VzZXJkZWwiLCB1c2VyKToKICAgICAgICAgICAgICAgICAgICAgICAgcmFpc2UgVmFsdWVFcnJvcgogICAgICAgICAgICAgICAgZWxpZiB1IG9yIChnIGFuZCBub3QgcnVuKCIvdXNyL3NiaW4vZ3JvdXBkZWwiLCB1c2VyKSk6CiAgICAgICAgICAgICAgICAgICAgcmFpc2UgVmFsdWVFcnJvcgogICAgICAgICAgICBlbHNlOgogICAgICAgICAgICAgICAgaWYgaW5zcGVjdChwYXRoLCBwbGFuW3BhdGhdIGlzIE5vbmUpICE9IHBsYW5bcGF0aF06CiAgICAgICAgICAgICAgICAgICAgcmFpc2UgVmFsdWVFcnJvcgogICAgICAgICAgICAgICAgcCA9IFJPT1QgLyBwYXRoWzE6XQogICAgICAgICAgICAgICAgaWYgcGxhbltwYXRoXSBpcyBOb25lOgogICAgICAgICAgICAgICAgICAgIHAucm1kaXIoKQogICAgICAgICAgICAgICAgZWxzZToKICAgICAgICAgICAgICAgICAgICBwLnVubGluaygpCiAgICAgICAgICAgIHJlbW92ZWQuYXBwZW5kKHBhdGgpCiAgICAgICAgZXhjZXB0IChWYWx1ZUVycm9yLCBPU0Vycm9yLCBJbmRleEVycm9yKToKICAgICAgICAgICAgY29uZmxpY3RzLmFwcGVuZChwYXRoKQogICAgaWYgbm90IHJ1bigiL3Vzci9zYmluL3Zpc3VkbyIsICItYyIpOgogICAgICAgIGNvbmZsaWN0cy5hcHBlbmQoInN1ZG9lcnMgdmFsaWRhdGlvbiIpCiAgICBpZiBub3QgcnVuKCIvdXNyL3NiaW4vc3NoZCIsICItdCIpOgogICAgICAgIGNvbmZsaWN0cy5hcHBlbmQoIlNTSCB2YWxpZGF0aW9uIikKICAgIGVsaWYgYW55KHguc3RhcnRzd2l0aCgiL2V0Yy9zc2gvIikgZm9yIHggaW4gcmVtb3ZlZCk6CiAgICAgICAgaWYgbm90IHJ1bigiL3Vzci9iaW4vc3lzdGVtY3RsIiwgInJlbG9hZCIsICJzc2guc2VydmljZSIpOgogICAgICAgICAgICBjb25mbGljdHMuYXBwZW5kKCJTU0ggcmVsb2FkIikKICAgIHJlcG9ydCgiUmVtb3ZlZCIsIHJlbW92ZWQpCiAgICByZXBvcnQoIk1pc3NpbmciLCBtaXNzaW5nKQogICAgcmVwb3J0KCJQcmVzZXJ2ZWQiLCBjb25mbGljdHMpCiAgICByZXBvcnQoIkNvbmZsaWN0cyByZXF1aXJpbmcgbWFudWFsIHJldmlldyIsIGNvbmZsaWN0cykKICAgIHJldHVybiBpbnQoYm9vbChjb25mbGljdHMpKQoKCmRlZiBjb25maXJtKCk6CiAgICBwcmludCgiVGhpcyByZXZva2VzIFBWRVVQUyBzaHV0ZG93biBhY2Nlc3Mgb24gVEhJUyBob3N0LiBUeXBlIFJFTU9WRSB0byBwcm9jZWVkLiIsIGZsdXNoPVRydWUpCiAgICB3aXRoIG9wZW4oIi9kZXYvdHR5IikgYXMgdHR5OgogICAgICAgIHJldHVybiB0dHkucmVhZGxpbmUoKS5zdHJpcCgpID09ICJSRU1PVkUiCgoKaWYgX19uYW1lX18gPT0gIl9fbWFpbl9fIjoKICAgIGlmIG9zLmdldGV1aWQoKSAhPSAwIG9yIG5vdCBvcy5hY2Nlc3MoIi91c3IvYmluL3B2ZXZlcnNpb24iLCBvcy5YX09LKToKICAgICAgICByYWlzZSBTeXN0ZW1FeGl0KCJSdW4gYXMgcm9vdCBvbiBQcm94bW94LiIpCiAgICByYWlzZSBTeXN0ZW1FeGl0KGNsZWFudXAoY29uZmlybSkpClBZX0NMRUFOVVAKgM/k1Q==')).decode()  # generated cleanup payload
+CLEANUP = zlib.decompress(base64.b64decode('eAEBGiXl2iMhL2Jpbi9iYXNoCnNldCAtZXUKZXhwb3J0IFBBVEg9L3Vzci9zYmluOi91c3IvYmluOi9zYmluOi9iaW4KZXhlYyAvdXNyL2Jpbi9weXRob24zIC1JIC0gPDwnUFlfQ0xFQU5VUCcKIiIiT2ZmbGluZSBQcm94bW94IGNsZWFudXAuIE9ubHkgcmVtb3ZlIGV4YWN0LCBsb2NhbGx5IHZlcmlmaWVkIGFydGlmYWN0cy4iIiIKCmltcG9ydCBiYXNlNjQsIGhhc2hsaWIsIGlwYWRkcmVzcywgb3MsIHJlLCBzdGF0LCBzdWJwcm9jZXNzCmZyb20gcGF0aGxpYiBpbXBvcnQgUGF0aAoKUk9PVCA9IFBhdGgoIi8iKQpSRUNFSVZFUlMgPSB7CiAgICAiYjI1YjY4ZGJlZWZhMWEyYmFiM2JkZWYzOWYzMmRjNjdmNDFkNzYxYzJlZGQyODhmNzE3YmU3ZWY5ZTdkYjE5OCIsCiAgICAiOWQwYjEwOTgwMTRjNWQ5Y2UxOWI4ZDFjNzliNDlhZTEyN2Q2YzhlNjM1OTIzMGM0MjJlMWYzNWFiZTNiMzY1YyIsCiAgICAiODA2NmY4NTU5YWQwYTJkNDUyNmM3OWFlNjlkOTQxYzFhYjVmODBhMzRiMzU2ZTc2ODZlNDU0YzBmYmNjZTI2MiIsCiAgICAiYjIxMjk2NzRhMTJiMTU1Y2U0Y2Q2Yzg5YmQ2MGYzYmRkZDY4NmFmZTQ0OGNkNzEwMGFhNDFhNTI1NmUxMDJjNCIsCiAgICAiOWQwYjEwOTgwMTRjNWQ5Y2UxOWI4ZDFjNzliNDlhZTEyN2Q2YzhlNjM1OTIzMGM0MjJlMWYzNWFiZTNiMzY1YyIsCn0KTEFCID0gIjNjYmUzNzUyNDViYTA5ZmVmYTVmN2NhYTlhMjA4Y2I3MzJkZjIxNTVkMTMwM2FmYjY1YjE1NjVhZDMxZjU4ZDgiCk1BVENIID0gImEwZjhiNDgxNjU1MjMxM2ZmODZhYjE1ODlmNDU1NTVhOGI4MjkzZjhlNDlkZDQwNzMzOTQ2NmQyOTIyNTE3NTIiCgoKZGVmIGluc3BlY3QocGF0aCwgZGlyZWN0b3J5PUZhbHNlKToKICAgIHAgPSBST09UCiAgICBmb3IgcGFydCBpbiBQYXRoKHBhdGgpLnBhcnRzWzE6XToKICAgICAgICBwIC89IHBhcnQKICAgICAgICBzdCA9IHAubHN0YXQoKQogICAgICAgIGlmIHN0LnN0X3VpZCBvciBzdC5zdF9tb2RlICYgMG8wMjIgb3Igc3RhdC5TX0lTTE5LKHN0LnN0X21vZGUpOgogICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yCiAgICAgICAgaWYgcCAhPSBST09UIC8gcGF0aFsxOl0gb3IgZGlyZWN0b3J5OgogICAgICAgICAgICBpZiBub3Qgc3RhdC5TX0lTRElSKHN0LnN0X21vZGUpOgogICAgICAgICAgICAgICAgcmFpc2UgVmFsdWVFcnJvcgogICAgICAgICAgICBjb250aW51ZQogICAgICAgIGlmIG5vdCBzdGF0LlNfSVNSRUcoc3Quc3RfbW9kZSkgb3Igc3Quc3RfbmxpbmsgIT0gMSBvciBzdC5zdF9zaXplID4gNjU1MzY6CiAgICAgICAgICAgIHJhaXNlIFZhbHVlRXJyb3IKICAgICAgICB3aXRoIG9zLmZkb3Blbihvcy5vcGVuKHAsIG9zLk9fUkRPTkxZIHwgb3MuT19OT0ZPTExPVyksICJyYiIpIGFzIGY6CiAgICAgICAgICAgIGlmIG5vdCBvcy5wYXRoLnNhbWVzdGF0KHN0LCBvcy5mc3RhdChmLmZpbGVubygpKSk6CiAgICAgICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yCiAgICAgICAgICAgIHJldHVybiBmLnJlYWQoNjU1MzcpCiAgICByZXR1cm4gTm9uZQoKCmRlZiB2YWxpZF9rZXkoZGF0YSwgdXNlcik6CiAgICBtID0gcmUuZnVsbG1hdGNoKAogICAgICAgIHJiJ2Zyb209IihbMC05Ll0rKSIscmVzdHJpY3QsY29tbWFuZD0iJwogICAgICAgICsgdXNlci5lbmNvZGUoKQogICAgICAgICsgcmInLXJlY2VpdmVyIiBzc2gtZWQyNTUxOSAoW0EtWmEtejAtOSsvXSspXG4nLAogICAgICAgIGRhdGEsCiAgICApCiAgICBpZiBub3QgbToKICAgICAgICByZXR1cm4gRmFsc2UKICAgIGlwYWRkcmVzcy5JUHY0QWRkcmVzcyhtWzFdLmRlY29kZSgpKQogICAgYmxvYiA9IGJhc2U2NC5iNjRkZWNvZGUobVsyXSwgdmFsaWRhdGU9VHJ1ZSkKICAgIHJldHVybiBsZW4oYmxvYikgPT0gNTEgYW5kIGJsb2Iuc3RhcnRzd2l0aChiIlwwXDBcMFx4MGJzc2gtZWQyNTUxOVwwXDBcMCAiKQoKCmRlZiBhY2NvdW50cyh1c2VyLCBob21lLCBzaGVsbCk6CiAgICBkZWYgcm93cyhuYW1lKToKICAgICAgICByZXR1cm4gW2xpbmUuc3BsaXQoIjoiKSBmb3IgbGluZSBpbiBpbnNwZWN0KCIvZXRjLyIgKyBuYW1lKS5kZWNvZGUoKS5zcGxpdGxpbmVzKCldCgogICAgdXNlcnMsIGdyb3VwcyA9IHJvd3MoInBhc3N3ZCIpLCByb3dzKCJncm91cCIpCiAgICB1ID0gW3IgZm9yIHIgaW4gdXNlcnMgaWYgclswXSA9PSB1c2VyXQogICAgZyA9IFtyIGZvciByIGluIGdyb3VwcyBpZiByWzBdID09IHVzZXJdCiAgICBpZiBnOgogICAgICAgIGdpZCA9IGdbMF1bMl0KICAgICAgICBpZiAoCiAgICAgICAgICAgIGxlbihnKSAhPSAxCiAgICAgICAgICAgIG9yIGdbMF1bMV0gIT0gIngiCiAgICAgICAgICAgIG9yIGdbMF1bM10KICAgICAgICAgICAgb3Igbm90IDAgPCBpbnQoZ2lkKSA8IDEwMDAKICAgICAgICAgICAgb3IgYW55KHJbMF0gIT0gdXNlciBhbmQgclsyXSA9PSBnaWQgZm9yIHIgaW4gZ3JvdXBzKQogICAgICAgICAgICBvciBhbnkoclswXSAhPSB1c2VyIGFuZCByWzNdID09IGdpZCBmb3IgciBpbiB1c2VycykKICAgICAgICApOgogICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yCiAgICBpZiB1OgogICAgICAgIHJvdyA9IHVbMF0KICAgICAgICBoYXNoZXMgPSBbclsxXSBmb3IgciBpbiByb3dzKCJzaGFkb3ciKSBpZiByWzBdID09IHVzZXJdCiAgICAgICAgaWYgKAogICAgICAgICAgICBsZW4odSkgIT0gMQogICAgICAgICAgICBvciBub3QgZwogICAgICAgICAgICBvciByb3dbM10gIT0gZ2lkCiAgICAgICAgICAgIG9yIHJvd1s0Ol0gIT0gWyIiLCBob21lLCBzaGVsbF0KICAgICAgICAgICAgb3Igcm93WzFdICE9ICJ4IgogICAgICAgICAgICBvciBub3QgMCA8IGludChyb3dbMl0pIDwgMTAwMAogICAgICAgICAgICBvciBzdW0oclsyXSA9PSByb3dbMl0gZm9yIHIgaW4gdXNlcnMpICE9IDEKICAgICAgICAgICAgb3IgYW55KHVzZXIgaW4gclszXS5zcGxpdCgiLCIpIGZvciByIGluIGdyb3VwcykKICAgICAgICAgICAgb3IgbGVuKGhhc2hlcykgIT0gMQogICAgICAgICAgICBvciBub3QgcmUuZnVsbG1hdGNoKCIhKyIsIGhhc2hlc1swXSkKICAgICAgICApOgogICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yCiAgICByZXR1cm4gYm9vbCh1KSwgYm9vbChnKQoKCmRlZiBpbnZlbnRvcnkoKToKICAgIHBsYW4sIG1pc3NpbmcsIGNvbmZsaWN0cyA9IHt9LCBbXSwgW10KICAgIGZvciB1c2VyLCBob21lLCBzaGVsbCBpbiAoCiAgICAgICAgKCJwdmV1cHMiLCAiL3Zhci9saWIvcHZldXBzLWhvc3QiLCAiL3Vzci9sb2NhbC9saWJleGVjL3B2ZXVwcy1yZWNlaXZlciIpLAogICAgICAgICgicHZldXBzLWxhYiIsICIvdmFyL2xpYi9wdmV1cHMtbGFiLXNzaCIsICIvdXNyL2xvY2FsL2xpYmV4ZWMvcHZldXBzLWxhYi1zaGVsbCIpLAogICAgKToKICAgICAgICBsYWIgPSB1c2VyLmVuZHN3aXRoKCItbGFiIikKICAgICAgICBydWxlID0gIi9ldGMvc3Vkb2Vycy5kLyIgKyB1c2VyCiAgICAgICAgc3NoID0gaG9tZSArICIvLnNzaCIKICAgICAgICBmaWxlcyA9IHsKICAgICAgICAgICAgcnVsZTogbGFtYmRhIGI6IGIgPT0gZiJ7dXNlcn0gQUxMPShyb290KSBOT1BBU1NXRDogL3Vzci9iaW4vc3lzdGVtY3RsIHBvd2Vyb2ZmXG4iLmVuY29kZSgpIG9yIChub3QgbGFiIGFuZCBiID09ICJwdmV1cHMgQUxMPShyb290KSBOT1BBU1NXRDogL3Vzci9iaW4vc3lzdGVtY3RsIHBvd2Vyb2ZmLCAvdXNyL2Jpbi9zeXN0ZW1kLXJ1biAtLXVuaXQ9cHZldXBzLWd1ZXN0LXN0b3Auc2VydmljZSAtLWNvbGxlY3QgLS1uby1ibG9jayAvdXNyL2Jpbi9wdmVub2RlIHN0b3BhbGwgLS1mb3JjZS1zdG9wIDAgLS10aW1lb3V0IDEyMCwgL3Vzci9iaW4vcHZlc2ggZ2V0IC9ub2Rlcy9sb2NhbGhvc3QvcWVtdSAtLW91dHB1dC1mb3JtYXQganNvbiwgL3Vzci9iaW4vcHZlc2ggZ2V0IC9ub2Rlcy9sb2NhbGhvc3QvbHhjIC0tb3V0cHV0LWZvcm1hdCBqc29uLCAvdXNyL2Jpbi9wdmVzaCBnZXQgL2NsdXN0ZXIvc3RhdHVzIC0tb3V0cHV0LWZvcm1hdCBqc29uLCAvdXNyL2Jpbi9wdmVzaCBnZXQgL2NsdXN0ZXIvaGEvcmVzb3VyY2VzIC0tb3V0cHV0LWZvcm1hdCBqc29uXG4iLmVuY29kZSgpKSwKICAgICAgICAgICAgc2hlbGw6IGxhbWJkYSBiOiBoYXNobGliLnNoYTI1NihiKS5oZXhkaWdlc3QoKSBpbiAoe0xBQn0gaWYgbGFiIGVsc2UgUkVDRUlWRVJTKSwKICAgICAgICAgICAgc3NoICsgIi9hdXRob3JpemVkX2tleXMiOiBsYW1iZGEgYjogdmFsaWRfa2V5KGIsIHVzZXIpLAogICAgICAgIH0KICAgICAgICBpZiBub3QgbGFiOgogICAgICAgICAgICBmaWxlcy51cGRhdGUoCiAgICAgICAgICAgICAgICB7CiAgICAgICAgICAgICAgICAgICAgIi9ydW4vcHZldXBzLWhvc3QtYXJtZWQiOiBsYW1iZGEgYjogYiA9PSBiImFybWVkXG4iLAogICAgICAgICAgICAgICAgICAgICIvZXRjL3NzaC9zc2hkX2NvbmZpZy5kLzAwLXB2ZXVwcy5jb25mIjogbGFtYmRhIGI6IGhhc2hsaWIuc2hhMjU2KGIpLmhleGRpZ2VzdCgpCiAgICAgICAgICAgICAgICAgICAgPT0gTUFUQ0gsCiAgICAgICAgICAgICAgICAgICAgaG9tZSArICIvYXV0aG9yaXplZF9rZXlzIjogbGFtYmRhIGI6IHZhbGlkX2tleShiLCB1c2VyKSwKICAgICAgICAgICAgICAgICAgICBob21lICsgIi8ubWFuYWdlZCI6IGxhbWJkYSBiOiBiCiAgICAgICAgICAgICAgICAgICAgPT0gKHN0cihpcGFkZHJlc3MuSVB2NEFkZHJlc3MoYi5kZWNvZGUoKS5zdHJpcCgpKSkgKyAiXG4iKS5lbmNvZGUoKSwKICAgICAgICAgICAgICAgIH0KICAgICAgICAgICAgKQogICAgICAgIHN0YXJ0ID0gbGVuKGNvbmZsaWN0cykKICAgICAgICBmb3IgcGF0aCwgY2hlY2sgaW4gZmlsZXMuaXRlbXMoKToKICAgICAgICAgICAgdHJ5OgogICAgICAgICAgICAgICAgZGF0YSA9IGluc3BlY3QocGF0aCkKICAgICAgICAgICAgICAgIGlmIG5vdCBjaGVjayhkYXRhKToKICAgICAgICAgICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yCiAgICAgICAgICAgICAgICBwbGFuW3BhdGhdID0gZGF0YQogICAgICAgICAgICBleGNlcHQgRmlsZU5vdEZvdW5kRXJyb3I6CiAgICAgICAgICAgICAgICBtaXNzaW5nLmFwcGVuZChwYXRoKQogICAgICAgICAgICBleGNlcHQgKE9TRXJyb3IsIFZhbHVlRXJyb3IpOgogICAgICAgICAgICAgICAgY29uZmxpY3RzLmFwcGVuZChwYXRoKQogICAgICAgIGZvciBwYXRoIGluIChzc2gsIGhvbWUpOgogICAgICAgICAgICB0cnk6CiAgICAgICAgICAgICAgICBpbnNwZWN0KHBhdGgsIFRydWUpCiAgICAgICAgICAgICAgICBmb3IgY2hpbGQgaW4gKFJPT1QgLyBwYXRoWzE6XSkuaXRlcmRpcigpOgogICAgICAgICAgICAgICAgICAgIG5hbWUgPSBwYXRoICsgIi8iICsgY2hpbGQubmFtZQogICAgICAgICAgICAgICAgICAgIGlmIG5hbWUgbm90IGluIGZpbGVzIGFuZCBuYW1lICE9IHNzaDoKICAgICAgICAgICAgICAgICAgICAgICAgY29uZmxpY3RzLmFwcGVuZChuYW1lKQogICAgICAgICAgICAgICAgcGxhbltwYXRoXSA9IE5vbmUKICAgICAgICAgICAgZXhjZXB0IEZpbGVOb3RGb3VuZEVycm9yOgogICAgICAgICAgICAgICAgbWlzc2luZy5hcHBlbmQocGF0aCkKICAgICAgICAgICAgZXhjZXB0IChPU0Vycm9yLCBWYWx1ZUVycm9yKToKICAgICAgICAgICAgICAgIGNvbmZsaWN0cy5hcHBlbmQocGF0aCkKICAgICAgICB0cnk6CiAgICAgICAgICAgIHUsIGcgPSBhY2NvdW50cyh1c2VyLCBob21lLCBzaGVsbCkKICAgICAgICAgICAgaWYgKHUgb3IgZykgYW5kICgKICAgICAgICAgICAgICAgIGxlbihjb25mbGljdHMpICE9IHN0YXJ0IG9yIChub3QgdSBhbmQgaG9tZSBub3QgaW4gcGxhbiBhbmQgc2hlbGwgbm90IGluIHBsYW4pCiAgICAgICAgICAgICk6CiAgICAgICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yCiAgICAgICAgICAgIGZvciBraW5kLCBmb3VuZCBpbiAoKCJ1c2VyIiwgdSksICgiZ3JvdXAiLCBnKSk6CiAgICAgICAgICAgICAgICBsYWJlbCA9IGtpbmQgKyAiICIgKyB1c2VyCiAgICAgICAgICAgICAgICBpZiBmb3VuZDoKICAgICAgICAgICAgICAgICAgICBwbGFuW2xhYmVsXSA9IChob21lLCBzaGVsbCkKICAgICAgICAgICAgICAgIGVsc2U6CiAgICAgICAgICAgICAgICAgICAgbWlzc2luZy5hcHBlbmQobGFiZWwpCiAgICAgICAgZXhjZXB0IChPU0Vycm9yLCBWYWx1ZUVycm9yLCBJbmRleEVycm9yKToKICAgICAgICAgICAgY29uZmxpY3RzLmFwcGVuZCgiYWNjb3VudC9ncm91cCAiICsgdXNlcikKICAgIHJldHVybiBwbGFuLCBtaXNzaW5nLCBjb25mbGljdHMKCgpkZWYgcnVuKCphcmdzKToKICAgIHRyeToKICAgICAgICByZXR1cm4gc3VicHJvY2Vzcy5ydW4oYXJncywgdGltZW91dD0zMCwgc3RkaW49c3VicHJvY2Vzcy5ERVZOVUxMKS5yZXR1cm5jb2RlID09IDAKICAgIGV4Y2VwdCAoT1NFcnJvciwgc3VicHJvY2Vzcy5UaW1lb3V0RXhwaXJlZCk6CiAgICAgICAgcmV0dXJuIEZhbHNlCgoKZGVmIHJlcG9ydChsYWJlbCwgaXRlbXMpOgogICAgcHJpbnQobGFiZWwsICIsICIuam9pbihyZXByKHgpIGZvciB4IGluIGl0ZW1zKSBvciAibm9uZSIsIGZsdXNoPVRydWUpCgoKZGVmIGNsZWFudXAoY29uZmlybSk6CiAgICAjIE5ldmVyIHBhcnRpYWxseSByZW1vdmUgYSB2MiBvciBwcmV2aW91c2x5IG1pZ3JhdGVkIHJlY2VpdmVyLiBJdHMKICAgICMgcGVybWFuZW50IHJlcXVlc3QgaWRlbnRpdGllcyBhbmQgdHJhbnNhY3Rpb24gZXZpZGVuY2UgbXVzdCBzdXJ2aXZlLgogICAgdjJfcGF0aHMgPSAoInZhci9saWIvcHZldXBzLWhvc3QtdjIiLCAidmFyL2xpYi9wdmV1cHMtaG9zdC1taWdyYXRpb24iLAogICAgICAgICAgICAgICAgInVzci9sb2NhbC9saWJleGVjL3B2ZXVwcy1yZWNlaXZlci12Mi1yb290IikKICAgIGlmIGFueShvcy5wYXRoLmxleGlzdHMoUk9PVCAvIG5hbWUpIGZvciBuYW1lIGluIHYyX3BhdGhzKToKICAgICAgICBwcmludCgiUmVjZWl2ZXIgdjIgb3IgbWlncmF0aW9uIGV2aWRlbmNlIGRldGVjdGVkLiBObyBmaWxlcyByZW1vdmVkLiAiCiAgICAgICAgICAgICAgIlVzZSB0aGUgcmV2aWV3ZWQgcmVjZWl2ZXIgcmV0aXJlbWVudCBwcm9jZWR1cmUuIiwgZmx1c2g9VHJ1ZSkKICAgICAgICByZXR1cm4gMQogICAgcGxhbiwgbWlzc2luZywgY29uZmxpY3RzID0gaW52ZW50b3J5KCkKICAgIHJlcG9ydCgiRGV0ZWN0ZWQiLCBwbGFuKQogICAgcmVwb3J0KCJNaXNzaW5nIiwgbWlzc2luZykKICAgIHJlcG9ydCgiQ29uZmxpY3RzIiwgY29uZmxpY3RzKQogICAgaWYgcGxhbiBhbmQgbm90IGNvbmZpcm0oKToKICAgICAgICByZXBvcnQoIlByZXNlcnZlZCIsIGxpc3QocGxhbikgKyBjb25mbGljdHMpCiAgICAgICAgcmV0dXJuIDEKICAgIGlmIGludmVudG9yeSgpICE9IChwbGFuLCBtaXNzaW5nLCBjb25mbGljdHMpOgogICAgICAgIHByaW50KCJJbnZlbnRvcnkgY2hhbmdlZC4gTm90aGluZyByZW1vdmVkLiBJbnNwZWN0IGFuZCByZXRyeS4iKQogICAgICAgIHJldHVybiAxCiAgICByZW1vdmVkID0gW10KCiAgICBkZWYgcHJpb3JpdHkocGF0aCk6CiAgICAgICAgaWYgcGF0aC5zdGFydHN3aXRoKCgiL2V0Yy9zdWRvZXJzLmQvIiwgIi9ydW4vIikpOgogICAgICAgICAgICByZXR1cm4gMAogICAgICAgIGlmIHBhdGguc3RhcnRzd2l0aCgoInVzZXIgIiwgImdyb3VwICIpKToKICAgICAgICAgICAgcmV0dXJuIDIKICAgICAgICBpZiBwbGFuW3BhdGhdIGlzIE5vbmU6CiAgICAgICAgICAgIHJldHVybiAzCiAgICAgICAgcmV0dXJuIDEKCiAgICBmb3IgcGF0aCBpbiBzb3J0ZWQocGxhbiwga2V5PXByaW9yaXR5KToKICAgICAgICB0cnk6CiAgICAgICAgICAgIGlmIHBhdGguc3RhcnRzd2l0aCgoInVzZXIgIiwgImdyb3VwICIpKToKICAgICAgICAgICAgICAgIGtpbmQsIHVzZXIgPSBwYXRoLnNwbGl0KCkKICAgICAgICAgICAgICAgIHUsIGcgPSBhY2NvdW50cyh1c2VyLCAqcGxhbltwYXRoXSkKICAgICAgICAgICAgICAgIGlmIGtpbmQgPT0gInVzZXIiOgogICAgICAgICAgICAgICAgICAgIGlmIG5vdCB1IG9yIG5vdCBydW4oIi91c3Ivc2Jpbi91c2VyZGVsIiwgdXNlcik6CiAgICAgICAgICAgICAgICAgICAgICAgIHJhaXNlIFZhbHVlRXJyb3IKICAgICAgICAgICAgICAgIGVsaWYgdSBvciAoZyBhbmQgbm90IHJ1bigiL3Vzci9zYmluL2dyb3VwZGVsIiwgdXNlcikpOgogICAgICAgICAgICAgICAgICAgIHJhaXNlIFZhbHVlRXJyb3IKICAgICAgICAgICAgZWxzZToKICAgICAgICAgICAgICAgIGlmIGluc3BlY3QocGF0aCwgcGxhbltwYXRoXSBpcyBOb25lKSAhPSBwbGFuW3BhdGhdOgogICAgICAgICAgICAgICAgICAgIHJhaXNlIFZhbHVlRXJyb3IKICAgICAgICAgICAgICAgIHAgPSBST09UIC8gcGF0aFsxOl0KICAgICAgICAgICAgICAgIGlmIHBsYW5bcGF0aF0gaXMgTm9uZToKICAgICAgICAgICAgICAgICAgICBwLnJtZGlyKCkKICAgICAgICAgICAgICAgIGVsc2U6CiAgICAgICAgICAgICAgICAgICAgcC51bmxpbmsoKQogICAgICAgICAgICByZW1vdmVkLmFwcGVuZChwYXRoKQogICAgICAgIGV4Y2VwdCAoVmFsdWVFcnJvciwgT1NFcnJvciwgSW5kZXhFcnJvcik6CiAgICAgICAgICAgIGNvbmZsaWN0cy5hcHBlbmQocGF0aCkKICAgIGlmIG5vdCBydW4oIi91c3Ivc2Jpbi92aXN1ZG8iLCAiLWMiKToKICAgICAgICBjb25mbGljdHMuYXBwZW5kKCJzdWRvZXJzIHZhbGlkYXRpb24iKQogICAgaWYgbm90IHJ1bigiL3Vzci9zYmluL3NzaGQiLCAiLXQiKToKICAgICAgICBjb25mbGljdHMuYXBwZW5kKCJTU0ggdmFsaWRhdGlvbiIpCiAgICBlbGlmIGFueSh4LnN0YXJ0c3dpdGgoIi9ldGMvc3NoLyIpIGZvciB4IGluIHJlbW92ZWQpOgogICAgICAgIGlmIG5vdCBydW4oIi91c3IvYmluL3N5c3RlbWN0bCIsICJyZWxvYWQiLCAic3NoLnNlcnZpY2UiKToKICAgICAgICAgICAgY29uZmxpY3RzLmFwcGVuZCgiU1NIIHJlbG9hZCIpCiAgICByZXBvcnQoIlJlbW92ZWQiLCByZW1vdmVkKQogICAgcmVwb3J0KCJNaXNzaW5nIiwgbWlzc2luZykKICAgIHJlcG9ydCgiUHJlc2VydmVkIiwgY29uZmxpY3RzKQogICAgcmVwb3J0KCJDb25mbGljdHMgcmVxdWlyaW5nIG1hbnVhbCByZXZpZXciLCBjb25mbGljdHMpCiAgICByZXR1cm4gaW50KGJvb2woY29uZmxpY3RzKSkKCgpkZWYgY29uZmlybSgpOgogICAgcHJpbnQoIlRoaXMgcmV2b2tlcyBQVkVVUFMgc2h1dGRvd24gYWNjZXNzIG9uIFRISVMgaG9zdC4gVHlwZSBSRU1PVkUgdG8gcHJvY2VlZC4iLCBmbHVzaD1UcnVlKQogICAgd2l0aCBvcGVuKCIvZGV2L3R0eSIpIGFzIHR0eToKICAgICAgICByZXR1cm4gdHR5LnJlYWRsaW5lKCkuc3RyaXAoKSA9PSAiUkVNT1ZFIgoKCmlmIF9fbmFtZV9fID09ICJfX21haW5fXyI6CiAgICBpZiBvcy5nZXRldWlkKCkgIT0gMCBvciBub3Qgb3MuYWNjZXNzKCIvdXNyL2Jpbi9wdmV2ZXJzaW9uIiwgb3MuWF9PSyk6CiAgICAgICAgcmFpc2UgU3lzdGVtRXhpdCgiUnVuIGFzIHJvb3Qgb24gUHJveG1veC4iKQogICAgcmFpc2UgU3lzdGVtRXhpdChjbGVhbnVwKGNvbmZpcm0pKQpQWV9DTEVBTlVQCujEji0=')).decode()  # generated cleanup payload
 # fmt: on
 
 
 def cleanup_panel(csrf):
     command = "bash <<'PVEUPS_OFFLINE'\n" + CLEANUP + "PVEUPS_OFFLINE"
     return (
-        "<section><h2>Host cleanup</h2><p>Run as root on the intended Proxmox console. Review detected files before confirming. Works offline, independently of controller removal.</p>"
+        "<section><h2>Host cleanup</h2><p>Run as root on the intended Proxmox console. Review detected files before confirming. Works offline, independently of controller removal. V2 and previously migrated receivers require the reviewed console retirement procedure; the legacy cleanup refuses their evidence.</p>"
         + '<button type="button" id="copy-cleanup">Copy cleanup command</button>'
         + form(csrf, "download_cleanup", "", "Download cleanup script", "secondary", True)
         + '<pre id="cleanup-code" class="enrollment-code" hidden>'
@@ -2311,7 +2968,8 @@ def cluster_form(csrf, name="", spec=None):
     fields = (hidden("name", name) if name else hidden("create", "yes")
               + field("name", "Cluster ID / Name", placeholder="HomeLab"))
     fields += select("mode", "Shutdown policy", [("coordinated", "Coordinated (guests first, then hosts)"), ("independent", "Independent nodes; native manual cluster shutdown")], spec["mode"])
-    fields += field("deadline", "Guest verification deadline (seconds; 30–240)", spec.get("deadline", 180), "number")
+    fields += field("stage", "Coordinated cluster stage (1–8)", spec.get("stage", 1), "number")
+    fields += field("deadline", "Guest verification deadline (seconds; coordinated 100–240, independent 30–240)", spec.get("deadline", 180), "number")
     fields += field("reserve", "UPS remaining runtime reserve (seconds; 30–300)", spec.get("reserve", 60), "number")
     fields += select("fallback", "When deadline expires", [("hold", "Hold host poweroff; inspect guests"), ("native", "Native graceful poweroff; Proxmox may force remaining guests")], spec.get("fallback", "hold"))
     fields += check("outside", "Active controller runs outside this protected cluster; all members enrolled; no HA", spec.get("outside", False))
@@ -2336,6 +2994,42 @@ def cluster_panel(csrf, s):
     return out + ui_button("Add cluster ID", "add-cluster") + "</section>"
 
 
+# BEGIN MODULE topology.py
+def topology_groups(s):
+    """Derive group membership and feeds from the same sanitized configuration."""
+    groups = {}
+    for node in s.get("nodes", []):
+        groups.setdefault(node.get("cluster") or "", []).append(node)
+    def key(name):
+        return (1, 0, "") if not name else (0, int(name), name) if name.isascii() and name.isdigit() else (0, 0, name)
+    result = []
+    for name in sorted(groups, key=key):
+        spec = s.get("clusters", {}).get(name, {})
+        result.append(dict(name=name, mode=spec.get("mode", "independent") if isinstance(spec, dict) else "independent",
+                           nodes=groups[name]))
+    return result
+
+
+def topology_feeds(s, n):
+    selected = n.get("ups_ips", [])
+    known = {u["ip"]: u for u in s.get("ups", [])}
+    return [known[a] for a in selected if a in known] if selected else list(known.values())
+
+
+def shutdown_preview(s):
+    """Describe existing order; does not change the dispatch engine."""
+    groups = topology_groups(s)
+    coordinated = [g for g in groups if g["mode"] == "coordinated" and g["name"]]
+    independent = [n for g in groups if g not in coordinated for n in g["nodes"] if not n.get("local")]
+    controller = [n for g in groups for n in g["nodes"] if n.get("local")]
+    return dict(coordinated=coordinated, independent=independent, controller=controller)
+# END MODULE topology.py
+
+
+def dashboard_shutdown_button(target, label, enabled):
+    return shutdown_button(target, label, enabled).replace("data-shutdown-target", "data-dashboard-shutdown", 1)
+
+
 def dashboard_nodes(s):
     out = (
         '<section class="tile" id="dashboard-nodes"><div class="panelhead"><h2>Proxmox nodes · '
@@ -2344,22 +3038,202 @@ def dashboard_nodes(s):
     )
     if not s["nodes"]:
         return out + '<p class="muted">No Proxmox nodes configured.</p>' + ui_button("Add Proxmox", "add-node") + "</section>"
-    out += '<div class="node-list">'
-    for n in s["nodes"]:
-        status = (
-            {"live": "Verified for shutdown", "legacy": "Legacy · re-enroll"}.get(
-                n.get("receiver"), "Pinned · verify SSH"
-            ) if n["pinned"] else "Awaiting key"
-        )
-        out += (
-            '<div class="node-mini"><div><strong>' + esc(n["name"])
-            + '</strong><small>' + esc(n["ip"])
-            + ' · ' + esc(n.get("cluster") or "Standalone") + ' · ' + ("VM host · last" if n["local"] else "Parallel")
-            + '</small><small class="' + ("good" if n["pinned"] and n.get("receiver") == "live" else "muted")
-            + '">' + esc(status) + '</small></div>'
-            + ui_button("Manage", "node-" + n["ip"]) + "</div>"
-        )
-    return out + '</div><small class="muted">Enrollment status, not live host power or reachability.</small></section>'
+    def ready(n):
+        return n.get("pinned") and n.get("receiver") == "live"
+    for group in topology_groups(s):
+        name, nodes = group["name"], group["nodes"]
+        out += '<div class="dashboard-group"><div class="panelhead"><h3>' + esc(name or "Standalone") + '</h3>'
+        if name:
+            out += '<small>' + esc(group["mode"].title()) + ' · ' + str(len(nodes)) + ' nodes</small>'
+            out += dashboard_shutdown_button("cluster:" + name, "Shut down cluster", bool(s.get("firewall") and all(map(ready, nodes))))
+        out += '</div><div class="node-list">'
+        for n in nodes:
+            status = ({"live": "Verified for shutdown", "legacy": "Legacy · re-enroll"}.get(
+                n.get("receiver"), "Pinned · verify SSH") if n.get("pinned") else "Awaiting key")
+            out += ('<div class="node-mini"><div><strong>' + esc(n["name"])
+                    + '</strong><small>' + esc(n["ip"])
+                    + ' · ' + ("VM host · last" if n.get("local") else "Remote")
+                    + ' · Receiver v' + str(n.get("receiver_protocol",1))
+                    + ' · ' + ("Last stage" if n.get("local") else "Stage " + str(effective_stage(s, n)))
+                    + '</small><small class="' + ("good" if ready(n) else "muted") + '">' + esc(status)
+                    + '</small></div><div class="node-mini-actions">' + ui_button("Manage", "node-" + n["ip"])
+                    + dashboard_shutdown_button(n["ip"], "Shutdown", bool(s.get("firewall") and ready(n))) + "</div></div>")
+        out += '</div></div>'
+    return out + '<small class="muted">Enrollment status, not live host power or reachability.</small></section>'
+
+
+def power_topology(s):
+    if not s.get("ups") or not s.get("nodes"):
+        return ""
+    out = '<section id="power-topology"><h2>Power dependencies</h2><p class="muted">Configured UPS feeds and live power state; unknown readings are not evidence of utility.</p>'
+    out += '<div class="grid topology-grid">'
+    for u in s["ups"]:
+        out += '<div class="tile"><strong>' + esc(u["name"]) + '</strong><small>' + esc(u["ip"]) + '</small><div class="state muted" id="topology-ups-' + esc(u["ip"]) + '">Unknown</div></div>'
+    out += '</div>'
+    for group in topology_groups(s):
+        out += '<div class="dashboard-group"><h3>' + esc(group["name"] or "Standalone") + '</h3><div class="grid topology-grid">'
+        for n in group["nodes"]:
+            feeds = ", ".join(u["name"] for u in topology_feeds(s, n)) or "None configured"
+            mode = "AND · all feeds" if n.get("ups_policy", "any") == "all" else "OR · any feed"
+            out += '<div class="tile"><small>' + esc(feeds) + ' ↓</small><strong>' + esc(n["name"]) + '</strong><small>' + esc(mode) + '</small></div>'
+        out += '</div></div>'
+    return out + '</section>'
+
+
+# BEGIN MODULE stages.py
+def effective_stage(config, node):
+    """Stages order dispatch batches, not proof of physical shutdown."""
+    if node.get("local"):
+        return 9
+    cluster = config.get("clusters", {}).get(node.get("cluster", ""), {})
+    if isinstance(cluster, dict) and cluster.get("mode") == "coordinated":
+        value = cluster.get("stage", 1)
+    else:
+        value = node.get("stage", 1)
+    if type(value) is not int or not 1 <= value <= 8:
+        raise RuntimeError("Invalid shutdown stage.")
+    return value
+
+
+def stage_batches(config, nodes):
+    buckets = {}
+    for node in nodes:
+        stage = effective_stage(config, node)
+        buckets.setdefault(stage, []).append(node)
+    return [(stage, buckets[stage]) for stage in sorted(buckets)]
+# END MODULE stages.py
+
+
+def render_shutdown_preview(s):
+    plan = shutdown_preview(s)
+    out = '<section><h2>Shutdown order preview</h2><p class="muted">Stages run in order within a single triggered batch. Each stage waits for delivery results, not physical poweroff. Independently triggered scopes can start at different times. Failed delivery does not prevent later targets from receiving shutdown; coordinated guest barriers remain enforced. Native emergency cluster shutdown bypasses stages.</p>'
+    for stage, nodes in stage_batches(s, s.get("nodes", [])):
+        out += '<div class="settingsrow"><strong>' + ("Controller host · last" if stage == 9 else "Stage " + str(stage)) + '</strong><span>' + esc(", ".join(n["name"] for n in nodes)) + '</span></div>'
+    for g in plan["coordinated"]:
+        normal = [n["name"] for n in g["nodes"] if not n.get("late_guests")]
+        late = [n["name"] for n in g["nodes"] if n.get("late_guests")]
+        out += '<div class="settingsrow"><strong>' + esc(g["name"]) + '</strong><span>Ordinary guests: ' + esc(", ".join(normal) or "None") + ' → late guests: ' + esc(", ".join(late) or "None") + ' → verified barrier → parallel poweroff</span></div>'
+    if plan["independent"]:
+        out += '<div class="settingsrow"><strong>Independent nodes</strong><span>' + esc(", ".join(n["name"] for n in plan["independent"])) + ' · parallel</span></div>'
+    if plan["controller"]:
+        out += '<div class="settingsrow"><strong>Controller host · last</strong><span>' + esc(", ".join(n["name"] for n in plan["controller"])) + '</span></div>'
+    return out + '</section>'
+
+
+
+def notification_panel(csrf, s):
+    data = s.get("notifications", {})
+    out = '<div data-settings-tile="notifications"><section><h2>Notifications</h2>'
+    status = {"ready": "Local ingress enabled", "unavailable": "Sender unavailable", "disabled": "Disabled"}.get(data.get("state"), "Unavailable")
+    out += '<div class="settingsrow"><span>Status</span><strong>' + esc(status) + '</strong></div>'
+    out += '<div class="settingsrow"><span>Approved TLS endpoints</span><strong>' + esc(str(data.get("endpoints", 0))) + '</strong></div>'
+    for key, label in (("queued", "Pending delivery"), ("accepted", "Accepted"), ("failed", "Failed"), ("uncertain", "Uncertain"), ("dropped", "Dropped")):
+        if key in data.get("queue", {}):
+            out += '<div class="settingsrow"><span>' + label + '</span><strong>' + esc(str(data["queue"][key])) + '</strong></div>'
+    out += '<p class="muted">Configure email or HTTPS webhook endpoints through trusted console provisioning. No credentials are displayed. Counts reflect the retained queue/history, not physical shutdown.</p>'
+    if data.get("state") == "ready":
+        out += form(csrf, "notification_test", hidden("revision", s.get("revision", ""))
+                    + field("current", "Current administrator password", "", "password")
+                    + check("confirm", "Send a test to enabled notification destinations"), "Send notification test")
+    return out + "</section></div>"
+
+
+def browser_update_panel(csrf, s):
+    update = s.get("browser_update", {})
+    state = update.get("state")
+    out = '<h3>Software update</h3><p class="muted">Only independently signed, console-staged releases are accepted. The browser cannot supply code, URLs or signing keys.</p>'
+    if state == "ready":
+        out += '<div class="settingsrow"><span>Staged version</span><strong>' + esc(update["version"]) + '</strong></div>'
+        out += '<p class="muted">Commit: ' + esc(update["commit"][:12]) + ' · Sequence: ' + esc(str(update["sequence"])) + '</p>'
+        if s.get("protection"):
+            return out + '<p class="warn">Disable automatic protection before updating.</p>'
+        return out + form(csrf, "browser_update", hidden("revision", s.get("revision", "")) + hidden("candidate", update["candidate"])
+                          + field("current", "Current administrator password", "", "password")
+                          + check("confirm", "Install the staged signed release; protection stays off"), "Update UPS Control", "primary")
+    if state == "queued":
+        return out + '<p>Update authorized; reconnect after maintenance.</p>'
+    if state == "inspect_console":
+        return out + '<p class="warn">Prior maintenance requires trusted console inspection. No new update can be started.</p>'
+    return out + '<p class="muted">Signed update not available. The trusted console must provision the maintenance service, owner public key and staged release.</p><button disabled type="button">Update UPS Control</button>'
+
+
+def history_page(data, hours):
+    import datetime
+    def utc(at):
+        return datetime.datetime.fromtimestamp(at, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    query = urllib.parse.urlencode(dict(ip=data["address"],hours=hours))
+    out = '<div class="toolbar"><h1>UPS history · '+esc(data["address"])+'</h1><div class="actions"><a href="/#history">Back to history</a> <a href="/pveups-history?'+esc(query)+'">Export CSV</a> <a href="/pveups-history-events?'+esc(query)+'">Recorded timeline</a></div></div>'
+    out += '<section><p>'+esc(utc(data["start"]))+' — '+esc(utc(data["end"]))+'</p><p class="muted">Observed samples only. Amber markers = on battery; grey = unknown. Blank sections are missing data, not utility power. Longer windows are downsampled.</p>'
+    diag=data.get("diagnostics")
+    if diag:
+        oldest=utc(diag["address_oldest"]) if diag["address_oldest"] is not None else "None"
+        shared_oldest=utc(diag["oldest"]) if diag["oldest"] is not None else "None"
+        estimate=("{:.2f} days".format(diag["estimated_days"]) if diag["estimated_days"] is not None else "Insufficient recent samples")
+        dropped=str(diag["dropped_session"]) if diag["dropped_session"] is not None else "Unavailable"
+        out += '<p>Configured retention: '+esc(str(diag["configured_days"]))+' days · Shared sample utilization: '+esc(str(diag["total_rows"]))+' / '+esc(format(diag['max_rows'], ','))+'</p>'
+        out += '<p>Oldest retained sample for this UPS: '+esc(oldest)+' · Oldest across all UPS devices: '+esc(shared_oldest)+'</p>'
+        out += '<p>Estimated retention at recent observed rate: '+esc(estimate)+' · Dropped samples (current monitor session): '+esc(dropped)+'</p>'
+    if not data["rows"]:
+        return wrap(out+'<p>No samples in this window.</p></section>',"UPS history")
+    out += '</section>'
+    for index,title,maximum in ((2,"Battery charge (%)",100),(3,"Runtime (minutes)",max(10,max((r[3] or 0 for r in data["rows"]),default=0))),(4,"Load (%)",max(100,max((r[4] or 0 for r in data["rows"]),default=0))),(5,"Input voltage (V)",max(250,max((r[5] or 0 for r in data["rows"]),default=0)))):
+        out += '<section><h2>'+title+'</h2>'+history_svg(data,index,maximum,title)+'</section>'
+    return wrap(out,"UPS history")
+
+
+def history_events_page(data,hours):
+    import datetime
+    def utc(at):
+        return datetime.datetime.fromtimestamp(at,datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    query=urllib.parse.urlencode(dict(ip=data["address"],hours=hours))
+    out='<div class="toolbar"><h1>Recorded power timeline · '+esc(data["address"])+'</h1><a href="/pveups-history-view?'+esc(query)+'">Back to graphs</a></div><section>'
+    out+='<p>'+esc(utc(data["start"]))+' — '+esc(utc(data["end"]))+'</p><p class="muted">Retained observations, not exact outage start/end times or a replay of shutdown decisions. Data gaps and unavailable readings do not prove recovery.</p>'
+    if data["truncated"]:
+        out+='<p class="warn">First 512 recorded changes shown. Use a shorter history range for more detail.</p>'
+    if not data["events"]:
+        return wrap(out+'<p>No observations in this range.</p></section>',"Recorded power timeline")
+    out+='<div class="table-scroll"><table><thead><tr><th>Observed at</th><th>Observation</th><th>Power</th><th>Charge</th><th>Runtime</th></tr></thead><tbody>'
+    for row in data["events"]:
+        at,source,charge,runtime,previous,previous_source=row
+        out+='<tr><td>'+esc(utc(at))+'</td><td>'+esc(history_event_label(row))+'</td><td>'+esc(source)+'</td><td>'+esc("—" if charge is None else str(charge)+"%")+'</td><td>'+esc("—" if runtime is None else str(runtime)+" min")+'</td></tr>'
+    return wrap(out+'</tbody></table></div></section>',"Recorded power timeline")
+
+
+def incident_detail_links(s):
+    try:
+        recent = json.loads(s.get("incident", ""))["history"][-20:]
+    except (ValueError, TypeError, KeyError):
+        return ""
+    links = []
+    for record in reversed(recent):
+        identity = record.get("incident_id") if isinstance(record, dict) else None
+        if isinstance(identity, str) and re.fullmatch(r"[0-9a-f]{32}", identity):
+            links.append('<li><a href="/pveups-incident-view?id='+identity+'">Decision '+identity[:12]+'</a></li>')
+    return '<p class="muted">Recent recorded decisions · read-only evidence</p><ul>'+''.join(links)+'</ul>' if links else ""
+
+
+def incident_detail_page(data):
+    detail = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False)
+    notice = ('No decision-time observation was captured for this incident.' if data.get("observation") is None else
+              'Decision-time observations and admitted delivery states. Planned targets may differ from admitted targets. '
+              'Offsets are relative to decision time, not a live countdown. Missing readings are unknown.')
+    return wrap('<div class="toolbar"><h1>Recorded shutdown decision</h1><a href="/#events">Back to events</a></div><section>'
+                +'<p class="muted">Read-only evidence, not a re-execution or complete reconstruction of the outage. '+esc(notice)
+                +'</p><pre>'+esc(detail)+'</pre></section>', "Recorded shutdown decision")
+
+
+def history_panel(s):
+    out = '<div data-page="history" id="history"><div class="toolbar"><h1>UPS history</h1></div><section>'
+    if not s.get("policy", {}).get("history_days"):
+        return out + '<p>History recording is disabled. Enable retention in Settings → Monitoring preferences.</p></section></div>'
+    out += '<p class="muted">Samples are collected once per minute and on power-source changes. Retention is capped at 6,000,000 samples across all UPS devices (14-day baseline for 20 UPS units). Exports contain bounded, downsampled readings, not interpolated data.</p>'
+    for u in s.get("ups", []):
+        out += '<h3>' + esc(u["name"]) + '</h3><div class="actions">'
+        for hours,label in ((1,"1 hour"),(6,"6 hours"),(24,"24 hours"),(168,"7 days"),(336,"14 days"),(720,"30 days"),(2160,"90 days")):
+            query = urllib.parse.urlencode({"ip":u["ip"],"hours":hours})
+            out += '<a href="/pveups-history-view?' + esc(query) + '">' + label + ' graph</a> '
+        out += '</div>'
+    return out + "</section></div>"
 
 
 def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
@@ -2424,6 +3298,10 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         '<div class="grid ups-grid" id="local-live-telemetry" aria-live="polite"></div><p class="muted small" id="local-telemetry-note">Loading live readings…</p>'
     )
     out += dashboard_nodes(s)
+    out += power_topology(s)
+    out += '<section><h2>Shutdown operation status</h2><div id="operation-progress" aria-live="polite">No recent operation loaded.</div><small class="muted">Accepted is not proof of physical poweroff. A running record may survive interruption; check timestamps and host console.</small></section>'
+    out += '<section><h2>Shutdown timing diagnostics</h2><div id="deadline-diagnostics" aria-live="polite">Waiting for retained timing evidence.</div><small class="muted">Estimates from the last valid decision, not authorization or guaranteed battery life. Readiness, cluster checks and new samples may shorten dispatch time.</small><p id="startup-reconciliation" class="muted small"></p></section>'
+    out += '<section><h2>Operational health</h2><p id="receiver-health">Waiting for scheduled receiver checks.</p><p id="incident-storage-health" role="status">Checking incident storage capacity.</p><small class="muted">UPS data is checked continuously. Receiver checks are read-only and scheduled when utility is stable. Authorization alone does not prove readiness.</small></section>'
     out += (
         '<section><div class="panelhead"><h2>Shutdown protection</h2><span id="dashboard-protection" class="badge">'
         + ("Enabled" if enabled else "Off")
@@ -2647,7 +3525,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + ui_details("add-node", "Add Proxmox node", node_form(csrf, s=s))
         + cluster_panel(csrf, s)
         + cleanup_panel(csrf)
-        + "<section><h2>Shutdown order</h2><p>All nodes receive requests concurrently unless an optional VM host is marked last. If this controller stops early, remaining delivery cannot be guaranteed.</p></section></div>"
+        + render_shutdown_preview(s) + "</div>"
     )
     out += (
         '<div data-subpage="policy" id="policy"><section><h2>Shutdown policy</h2><p>ANY UPS on battery can trigger nodes using global defaults. Individual assignments and thresholds are configured in Nodes. Charge or runtime at or below threshold requires consecutive samples. Low or depleted battery alarms act immediately on battery. A nonzero loss timeout applies after two battery samples.</p><p>Saving inventory, UPS assignments or shutdown policy resets automatic protection to off. Monitoring reloads the saved configuration. Review and enable protection again.</p>'
@@ -2677,13 +3555,14 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + form(csrf, "logs", "", "Refresh logs", "secondary", True)
         + '</div><div class="event-controls"><label>Category<select id="event-category"><option value="monitor">UPS monitoring</option><option value="shutdown">Shutdown &amp; protection</option><option value="web">Website &amp; management</option><option value="firewall">Firewall</option><option value="all">All application logs</option></select></label><label>Level<select id="event-level"><option value="all">All levels</option><option value="warning">Warnings</option><option value="error">Errors / critical</option><option value="info">Information</option></select></label><label>Search<input id="event-search" placeholder="Filter log lines" autocomplete="off"></label></div><p id="event-log-status" class="event-log-status" role="status">Load recent monitoring logs.</p><pre id="event-log" class="event-log" tabindex="0">No logs loaded.</pre></section><section><h2>Shutdown delivery and incident history</h2> <pre>'
         + esc("No incident recorded" if s.get("incident") in (None, "null", "") else s.get("incident"))
-        + "</pre></section></div>"
+        + "</pre>" + incident_detail_links(s) + "</section></div>"
     )
     out = out.replace(
         "<h2>Shutdown delivery and incident history</h2>",
         "<h2>Shutdown delivery and incident history</h2>"
         + form(csrf, "testing_history", "", "Manual test history", "secondary", True),
     )
+    out += history_panel(s)
     out += '<div data-page="settings" id="settings"><div class="toolbar"><h1>Settings</h1></div><div class="settings-grid">'
     out += '<div data-settings-tile="network">'
     st = s["settings"]
@@ -2764,8 +3643,11 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + ui_policy(csrf, s, True)
         + '<p class="muted">Dashboard refresh: 5 seconds. Optional voltage and load readings: every 30 seconds. Saving settings preserves monitoring and disables automatic protection.</p></section></div>'
     )
+    out += notification_panel(csrf, s)
     out += (
-        '<div data-settings-tile="backups" id="backups"><section><h2>Backup &amp; updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.2</strong></div><div class="settingsrow"><span>Update source</span><strong>GitHub main · verified console updates</strong></div><p class="muted">Updates and backup restoration require trusted VM console maintenance. Browser updates are not implemented.</p><h3>Private local backups</h3>'
+        '<div data-settings-tile="backups" id="backups"><section><h2>Backup &amp; updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.3</strong></div><div class="settingsrow"><span>Update source</span><strong>Verified signed staging / console</strong></div>'
+        + browser_update_panel(csrf, s)
+        + '<h3>Private local backups</h3>'
         + form(csrf, "backup", "", "Create backup", "", True)
         + form(csrf, "backups", "", "List backups", "secondary", True)
         + "</section></div></div></div>"
@@ -2797,6 +3679,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
 class Sessions:
     def __init__(self):
         self.data = {}
+        self.manual_results = {}
         self.failures = {}
         self.lock = threading.Lock()
 
@@ -2823,10 +3706,35 @@ class Sessions:
     def remove(self, token):
         with self.lock:
             self.data.pop(token, None)
+            self.manual_results={k:v for k,v in self.manual_results.items() if v[0]!=token}
 
     def clear(self):
         with self.lock:
             self.data.clear()
+            self.manual_results.clear()
+
+    def remember_manual_result(self, token, page, message, error):
+        # Only display data is stored. A GET can never invoke manual_shutdown.
+        # Bound memory independently of broker result size or number of tabs.
+        with self.lock:
+            now=time.monotonic()
+            self.manual_results={k:v for k,v in self.manual_results.items()
+                                 if now<v[1] and v[0] in self.data}
+            if len(self.manual_results)>=64:
+                self.manual_results.pop(next(iter(self.manual_results)))
+            key=secrets.token_urlsafe(24)
+            self.manual_results[key]=(token,now+120,page,str(message)[:16384],bool(error))
+            return key
+
+    def take_manual_result(self, token, key):
+        with self.lock:
+            item=self.manual_results.get(key)
+            if item is None or item[0]!=token:
+                return None
+            self.manual_results.pop(key,None)
+            if time.monotonic()>=item[1] or token not in self.data:
+                return None
+            return item[2:]
 
     def attempt(self, ip):
         # Bound both per-address and global authentication attempts.
@@ -2915,6 +3823,7 @@ function render(d){
  live.replaceChildren();
  for(const u of d.ups){
   const known=Object.prototype.hasOwnProperty.call(readings,u.ip),r=fresh?readings[u.ip]:null,m=r?(metrics[u.ip]||{}):{},st=status(r,fresh,d.monitor,known);
+  const topo=document.getElementById("topology-ups-"+u.ip);if(topo){topo.textContent=st[0];topo.className="state "+st[1];}
   if(r)online++;
   const box=document.createElement('article');box.className='tile ups-card '+st[1];live.appendChild(box);
   const head=document.createElement('div');head.className='panelhead';box.appendChild(head);
@@ -2935,8 +3844,37 @@ function render(d){
  if(typeof d.firewall==='boolean'){
   set('dashboard-firewall',d.firewall?'Active':'Inactive');
   document.getElementById('dashboard-firewall').className='metric '+(d.firewall?'good':'critical');
-  set('dashboard-protection',d.protection?(d.monitor&&d.firewall?'Enabled':'Unavailable'):'Off');
+  set('dashboard-protection',d.protection?(d.monitor&&d.firewall?(t.incident_storage?.status==='critical'||t.incident_storage?.status==='unknown'?'Storage blocked':!t.incident_storage?'Status unknown':'Enabled'):'Unavailable'):'Off');
  }
+ const storage=t.incident_storage,storageEl=document.getElementById('incident-storage-health');
+ if(storageEl){
+  const kind=storage?.status;
+  const label=kind==='critical'?'Insufficient incident storage — shutdown admission may be refused. Preserve evidence and free space now.':kind==='low'?'Low incident storage headroom — optional history may pause. Free space before an outage.':kind==='ready'?'Incident storage headroom available.':'Incident storage capacity unknown.';
+  storageEl.textContent=label+(Number.isFinite(storage?.free_bytes)?' Available: '+(storage.free_bytes/1048576).toFixed(1)+' MiB'+(Number.isFinite(storage.free_inodes)?' · '+storage.free_inodes+' free inodes':''):'');
+  storageEl.className=kind==='critical'?'critical':kind==='low'?'warn':kind==='ready'?'good':'muted';
+ }
+ const health=t.health, healthAge=health?d.server_time-health.at:Infinity;
+ set('receiver-health',!d.monitor?'Monitoring stopped':!health||!Number.isFinite(healthAge)||healthAge<0?'Receiver health unknown / not yet tested':(health.ok?'Scheduled receiver checks passed':'Receiver or cluster check failed')+' · '+Object.entries(health.nodes||{}).map(([a,v])=>a+': '+v).join(', ')+' · '+timeText(health.at));
+ const timing=document.getElementById('deadline-diagnostics');
+ if(timing){
+  timing.replaceChildren();const info=t.deadline_diagnostics;
+  if(!d.monitor||!fresh||!info||info.status!=='retained_estimates'||!Object.keys(info.nodes||{}).length){
+   add(timing,'p',!d.protection?'Automatic protection off':!fresh?'No fresh timing evidence':'No retained cutoff available','muted');
+  }else{
+   const secs=v=>{if(!Number.isFinite(v)||v<0)return '—';const s=Math.floor(v);return s>=3600?Math.floor(s/3600)+' h '+Math.floor(s%3600/60)+' min':s+' s';};
+   for(const [a,n] of Object.entries(info.nodes)){
+    const row=add(timing,'div','','settingsrow');
+    const detail=add(row,'div','');add(detail,'strong',a+' · '+(n.policy==='all'?'ALL feeds':'ANY feed'));
+    add(detail,'small','Battery estimate: '+secs(n.battery_seconds)+' · Positive limit: '+secs(n.positive_seconds)+' · Stage limit: '+secs(n.stage_seconds)+(n.retry_stage_seconds==null?'':' · Retry limit: '+secs(n.retry_stage_seconds)));
+    if(n.emergency_estimate)add(detail,'small','Zero-runtime estimate; bounded emergency handling may apply.','muted');
+    if(Object.keys(n.feeds||{}).length)add(detail,'small',Object.entries(n.feeds).map(([feed,v])=>feed+': '+secs(v)).join(' · '),'muted');
+   }
+  }
+ }
+ const startup=t.startup_reconciliation;
+ set('startup-reconciliation',d.monitor&&startup&&Number.isFinite(startup.elapsed_ms)?'Last startup evidence reconciliation: '+(startup.elapsed_ms/1000).toFixed(3)+' s · '+timeText(startup.at):'Startup reconciliation timing unavailable.');
+ const ops=document.getElementById('operation-progress');
+ if(ops){ops.replaceChildren();const j=d.manual_job;if(j&&!['idle','disabled'].includes(j.state)){add(ops,'h3','Manual worker · '+String(j.state).replaceAll('_',' '));add(ops,'p',(j.target||'')+' · '+timeText(j.at)+' · completion is not physical verification','muted');}for(const [label,op] of [['Manual',t.manual_operation],['Automatic',t.automatic_operation]]){if(!op)continue;add(ops,'h3',label+' · '+(op.status==='running'?'Last reported running':op.status||'Latest incident')+' · '+timeText(op.updated||op.at));for(const [a,n] of Object.entries(op.nodes||{})){const row=add(ops,'div','','settingsrow');add(row,'span',(n.name||a)+' · '+a);add(row,'strong',String(n.state||'unknown').replaceAll('_',' '));const raw=typeof n.result==='string'?n.result:'';const labels=[['receiver request lock busy','Receiver request lock busy'],['receiver recorded an uncertain outcome','Receiver recorded an uncertain outcome'],['receiver rejected request','Receiver rejected request; inspect clock, ledger and policy'],['SSH transport failed or timed out','SSH transport failed or timed out'],['capability or SSH unavailable','Readiness check failed'],['shutdown request deadline expired','Request deadline expired'],['coordinated preflight failed','Coordinated preflight failed'],['guest shutdown incomplete','Guest verification incomplete'],['physical poweroff unverified','Accepted; physical poweroff unverified']];const diagnostic=labels.find(([key])=>raw.includes(key));if(diagnostic||n.state==='uncertain'){const details=add(ops,'p',diagnostic?diagnostic[1]:'Delivery outcome uncertain','muted small');if(n.state==='uncertain')add(details,'span',' — verify independently; no automatic retry.');}}}if(!ops.children.length)add(ops,'p','No recent operation loaded.','muted');}
  set('online-count',online+' / '+d.ups.length);set('monitor-mode',d.monitor?'Active':'Stopped');
  note.textContent=d.monitor?'Poll interval '+d.poll+' s · Dashboard refresh 5 s · Last poll '+(fresh?timeText(t.at):Number.isFinite(age)?'stale / clock anomaly ('+age.toFixed(1)+' s)':'waiting for valid telemetry'):'Monitoring stopped. Start UPS monitoring to see live data.';
 }
@@ -3037,11 +3975,18 @@ if(!document.getElementById('events').hidden)load();
 UI_LAYOUT_JS = r"""(function(){
 'use strict';
 document.documentElement.classList.add('js-ready');
-const pages=['dashboard','ups','protection','testing','events','settings'];
+const pages=['dashboard','ups','protection','testing','events','history','settings'];
 const sub={nodes:'protection',policy:'protection',network:'settings',security:'settings',monitoring:'settings',backups:'settings'};
 const defaults={protection:'nodes'};
 let selection='dashboard',initial=true;
+const stickyHeader=document.querySelector('header');
+function headerOffset(){
+ if(stickyHeader)document.documentElement.style.setProperty('--sticky-offset',Math.ceil(stickyHeader.getBoundingClientRect().height+12)+'px');
+}
+headerOffset();
+if(stickyHeader&&typeof ResizeObserver!=='undefined')new ResizeObserver(headerOffset).observe(stickyHeader);
 function route(){
+ headerOffset();
  let target=location.hash.slice(1);
  const result=document.querySelector('[data-result-route]');
  if(initial&&result){target=result.dataset.resultRoute;history.replaceState(null,'',location.pathname+location.search+'#'+target);}
@@ -3076,14 +4021,14 @@ document.addEventListener('click',e=>{
 const shutdownDialog=document.getElementById('shutdown-dialog');
 if(shutdownDialog){
  const opener=document.getElementById('shutdown-open'), target=document.querySelector('[name=shutdown_target]'), cancel=document.getElementById('shutdown-cancel'), form=shutdownDialog.querySelector('form'), submit=form.querySelector('button[type=submit]'), next=document.getElementById('shutdown-next'), step=document.getElementById('shutdown-step');
- let sending=false,trigger=null;
+ let sending=false,trigger=null,reviewedTarget=null;
  function reset(){
-  sending=false;form.reset();form.elements.review.value='';form.elements.confirm.value='';
+  sending=false;reviewedTarget=null;form.reset();form.elements.ip.value='';form.elements.review.value='';form.elements.confirm.value='';
   submit.hidden=true;submit.disabled=true;next.hidden=false;
   step.textContent='Step 1 of 2 — Review the target.';
  }
  function open(value,button){
-  if(shutdownDialog.open||!value||opener.disabled)return;
+  if(shutdownDialog.open||sending||!value||opener.disabled)return;
   const option=Array.from(target.options).find(o=>o.value===value);
   if(!option)return;
   reset();trigger=button;form.elements.ip.value=value;
@@ -3095,20 +4040,35 @@ if(shutdownDialog){
  reset();
  opener.addEventListener('click',()=>open(target.value,opener));
  document.addEventListener('click',e=>{
-  const button=e.target.closest('[data-shutdown-target]');
-  if(button&&!button.disabled)open(button.dataset.shutdownTarget,button);
+  const button=e.target.closest('[data-shutdown-target],[data-dashboard-shutdown]');
+  if(button&&!button.disabled)open(button.dataset.shutdownTarget||button.dataset.dashboardShutdown,button);
  });
- next.addEventListener('click',()=>{
+ next.addEventListener('click',e=>{
+  e.preventDefault();
+  if(!shutdownDialog.open||sending||!form.elements.ip.value)return;
+  reviewedTarget=form.elements.ip.value;
   form.elements.review.value='yes';next.hidden=true;
   submit.hidden=false;submit.disabled=false;
   step.textContent='Step 2 of 2 — Final confirmation: send actual shutdown requests now?';
   cancel.focus();
  });
- cancel.addEventListener('click',()=>shutdownDialog.close());
- shutdownDialog.addEventListener('close',()=>{if(!sending){reset();if(trigger?.isConnected)trigger.focus();}trigger=null;});
+ function cancelShutdown(e){
+  e.preventDefault();
+  if(sending)return;
+  const previous=trigger;
+  trigger=null;reset();shutdownDialog.close();
+  if(previous?.isConnected)previous.focus();
+ }
+ cancel.addEventListener('click',cancelShutdown);
+ shutdownDialog.addEventListener('cancel',cancelShutdown);
+ shutdownDialog.addEventListener('close',()=>{
+  if(shutdownDialog.open||sending)return;
+  const previous=trigger;trigger=null;reset();
+  if(previous?.isConnected)previous.focus();
+ });
  form.addEventListener('submit',e=>{
-  if(!shutdownDialog.open||sending||e.submitter!==submit||form.elements.review.value!=='yes'){e.preventDefault();return;}
-  sending=true;form.elements.confirm.value='yes';submit.disabled=true;
+  if(!shutdownDialog.open||sending||e.submitter!==submit||submit.disabled||submit.hidden||form.elements.review.value!=='yes'||!reviewedTarget||form.elements.ip.value!==reviewedTarget){e.preventDefault();return;}
+  sending=true;form.elements.confirm.value='yes';submit.disabled=true;next.disabled=true;cancel.disabled=true;opener.disabled=true;
  });
 }
 function refreshUpsPicker(picker){
@@ -3449,6 +4409,39 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path in ("/", "/action"):
                 return self.send(initial_password_page(csrf))
             return self.send("Password change required", 403)
+        if path in ("/pveups-history", "/pveups-history-view", "/pveups-history-events"):
+            try:
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=2, strict_parsing=True)
+                if set(query) != {"ip", "hours"} or any(len(v) != 1 for v in query.values()):
+                    return self.send("Invalid history request", 400)
+                fields = {k: v[0] for k,v in query.items()}
+                if path == "/pveups-history-events":
+                    data = checked_history_events(ui_rpc("history_events", fields), addr(fields["ip"]))
+                    return self.send(history_events_page(data,int(fields["hours"])))
+                data = checked_history(ui_rpc("history", fields), addr(fields["ip"]))
+                if path == "/pveups-history-view":
+                    return self.send(history_page(data, int(fields["hours"])))
+                return self.send(history_csv(data), attachment="ups-history.csv", plain=True)
+            except (ValueError, OSError, KeyError, TypeError):
+                return self.send("History unavailable or request invalid", 503)
+        if path == "/pveups-incident-view":
+            try:
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=1, strict_parsing=True)
+                if set(query) != {"id"} or len(query["id"]) != 1 or not re.fullmatch(r"[0-9a-f]{32}", query["id"][0]):
+                    return self.send("Invalid incident request", 400)
+                return self.send(incident_detail_page(ui_rpc("incident_detail", {"id": query["id"][0]})))
+            except (ValueError, OSError, KeyError, TypeError):
+                return self.send("Incident detail unavailable", 503)
+        if path == "/manual-result":
+            query=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query,max_num_fields=1)
+            keys=query.get("id",[])
+            if set(query)!={"id"} or len(keys)!=1 or not re.fullmatch(r"[A-Za-z0-9_-]{32}",keys[0]):
+                return self.send("Invalid shutdown result reference",400)
+            outcome=self.server.sessions.take_manual_result(self.token(),keys[0])
+            if outcome is None:
+                return self.send("",303,location="/")
+            self.ui_result_page,message,error=outcome
+            return self.render_dashboard(csrf,message,error,result=message)
         if path == "/action":
             return self.send("", 303, location="/")
         if path != "/":
@@ -3565,6 +4558,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if action == "password":
                 self.server.sessions.clear()
                 return self.send(login_page("Password updated. Sign in again."), cookie=self.cookie(""))
+            if action == "manual_shutdown":
+                key=self.server.sessions.remember_manual_result(token,self.ui_result_page,result,False)
+                return self.send("",303,location="/manual-result?id="+key)
             return self.render_dashboard(csrf, result if isinstance(result, str) else "", result=result)
         except (ValueError, OSError, KeyError) as e:
             message = (
@@ -3574,6 +4570,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send(initial_password_page(csrf, message), 422)
             if action == "manual_shutdown":
                 message += " Check the host independently before sending another request."
+                key=self.server.sessions.remember_manual_result(token,self.ui_result_page,message,True)
+                return self.send("",303,location="/manual-result?id="+key)
             return self.render_dashboard(csrf, message, True)
 
 
@@ -3983,6 +4981,8 @@ if __name__ == "__main__":
             serve()
         elif mode == "broker":
             broker()
+        elif mode == "manual-worker":
+            run_manual_worker()
         elif mode == "install":
             install(__file__)
         elif mode == "reset-password":

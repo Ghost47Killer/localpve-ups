@@ -2,6 +2,8 @@
 
 import contextlib
 import fcntl
+import hashlib
+import re
 import importlib.util
 import json
 import os
@@ -17,6 +19,19 @@ import time
 BASE = Path(__file__).resolve().parents[1] / "src"
 SYSTEM = Path("/etc/systemd/system")
 PREVIOUS = "0.5.4-local-lab-web"
+BACKUPS = Path("/var/backups")
+MSTATE = Path("/var/lib/pveups-maintenance")
+RECOVERY_PROTOCOL = 1
+RECOVERY = ".update-recovery.json"
+WRITE_FENCE = ".update-write-in-progress"
+GATED_UNITS = ("pveups.service", "pveups-web.service", "pveups-web-broker.socket",
+               "pveups-web-broker@.service", "pveups-manual-worker.service")
+SERVICES = ["pveups-web-broker.socket", "pveups-web.service"]
+MAX_FILE = 4 * 1024 * 1024
+FIREWALL_GUARD_NAME = "pveups-update-firewall-guard.py"
+FIREWALL_GATE = "[Service]\nExecStartPre=/usr/bin/python3 -I /usr/local/libexec/" + FIREWALL_GUARD_NAME + "\n"
+FIREWALL_GUARD_SOURCE = "\"\"\"Fixed boot safety guard for interrupted signed UPS Control updates.\"\"\"\nimport os\nfrom pathlib import Path\nimport subprocess\nimport sys\n\nFENCE = Path(\"/etc/pveups/.update-write-in-progress\")\nNFT = \"/usr/sbin/nft\"\nRULES = \"\"\"table inet pveups_guard {\n chain input { type filter hook input priority 0; policy drop; iifname \"lo\" accept; }\n chain output { type filter hook output priority 0; policy drop; oifname \"lo\" accept; }\n chain forward { type filter hook forward priority 0; policy drop; }\n}\n\"\"\"\n\n\ndef guard(fence=FENCE, runner=subprocess.run):\n    try:\n        fence.lstat()\n    except FileNotFoundError:\n        return 0\n    except OSError:\n        # Cannot establish absence. Treat the write as incomplete.\n        pass\n    common = dict(text=True, timeout=15, env={\"PATH\":\"/usr/sbin:/usr/bin:/sbin:/bin\",\"LC_ALL\":\"C\"})\n    prior = runner([NFT,\"list\",\"table\",\"inet\",\"pveups_guard\"],capture_output=True,**common)\n    batch = (\"delete table inet pveups_guard\\n\" if prior.returncode==0 else \"\") + RULES\n    # The independent guard installs only its own table. The normal\n    # firewall executable is not allowed to run against mixed source/config.\n    runner([NFT,\"-c\",\"-f\",\"-\"],input=batch,check=True,**common)\n    runner([NFT,\"-f\",\"-\"],input=batch,check=True,**common)\n    print(\"Interrupted UPS Control update: network restricted; use hypervisor console.\",file=sys.stderr)\n    return 1\n\n\nif __name__==\"__main__\":\n    sys.exit(guard())\n"
+PHASES = ("prepared", "writing", "activating", "rolling_back", "committed", "rolled_back")
 
 
 def module(name):
@@ -32,12 +47,15 @@ def migrate(data, enabled):
     d.pop("monitor_mode", None)
     d.pop("external_host", None)
     d.pop("authorization", None)
+    d.pop("manual_override", None)
     d.update(
         protection=False,
         monitor_enabled=d.get("monitor_enabled", enabled or not d["ups"]),
         revision=secrets.token_hex(16),
         generation=secrets.token_hex(16),
     )
+    # Existing explicit settings, including disabled history, are preserved.
+    d.setdefault("history_days", 14)
     for u in d["ups"]:
         u.setdefault("port", 161)
         if u["version"] == "3":
@@ -81,15 +99,338 @@ def transaction(c, changes, backup, activate, recover, repair=None):
         raise
 
 
-def upgrade(previous, target):
+def digest(value):
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def remove_durable(path):
+    path.unlink(missing_ok=True)
+    sync_dir(path.parent)
+
+
+def read_private(path, *, private=True):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        st = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_nlink != 1
+                or st.st_mode & (0o077 if private else 0o022)):
+            raise MaintenanceBlocked("Unsafe recovery file.")
+        raw = stream.read(MAX_FILE + 1)
+    if len(raw) > MAX_FILE:
+        raise MaintenanceBlocked("Oversized recovery file.")
+    return raw.decode("utf-8")
+
+
+def private_backup(path):
+    if path.parent != BACKUPS or not re.fullmatch(r"pveups-pre-[0-9.]+-[a-z0-9_]{8}", path.name):
+        raise MaintenanceBlocked("Invalid recovery backup path.")
+    st = path.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or stat.S_IMODE(st.st_mode) != 0o700:
+        raise MaintenanceBlocked("Unsafe recovery backup directory.")
+    return path
+
+
+def managed_paths(c, w):
+    return {c.APP, w.LIB / "pveups-web.py", c.UNIT, c.FWUNIT,
+            SYSTEM / "pveups-web.service", SYSTEM / "pveups-web-broker.socket",
+            SYSTEM / "pveups-web-broker@.service", c.CFG / "config.json",
+            c.CFG / ".managed", c.CFG / ".revision", c.CFG / ".signed-release.json"}
+
+
+def marker(c, record, phase):
+    if phase not in PHASES:
+        raise MaintenanceBlocked("Invalid recovery phase.")
+    record = dict(record, phase=phase)
+    c.put(c.CFG / RECOVERY, canonical(record), 0o600)
+    return record
+
+
+def install_boot_gates(c, w):
+    # Persistent, inert when no write is pending. Protect even old unit
+    # definitions after abrupt power loss while their files are inconsistent.
+    helper = w.LIB / FIREWALL_GUARD_NAME
+    if os.path.lexists(helper):
+        if read_private(helper, private=False) != FIREWALL_GUARD_SOURCE:
+            raise MaintenanceBlocked("Existing firewall recovery guard differs.")
+    else:
+        c.put(helper, FIREWALL_GUARD_SOURCE, 0o644)
+    content = "[Unit]\nConditionPathExists=!" + str(c.CFG / WRITE_FENCE) + "\n"
+    for unit, gate in [(name, content) for name in GATED_UNITS] + [("pveups-firewall.service", FIREWALL_GATE)]:
+        directory = SYSTEM / (unit + ".d")
+        if not directory.exists():
+            directory.mkdir(mode=0o755)
+            sync_dir(SYSTEM)
+        st = directory.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid or st.st_mode & 0o022:
+            raise MaintenanceBlocked("Unsafe update gate directory.")
+        path = directory / "90-pveups-update-recovery.conf"
+        if os.path.lexists(path):
+            if read_private(path, private=False) != gate:
+                raise MaintenanceBlocked("Existing update gate differs.")
+        else:
+            c.put(path, gate, 0o644)
+    w.cmd(["systemctl", "daemon-reload"])
+
+
+def prepare_recovery(c, w, changes, repair, backup, prior, enabled, running, signed):
+    """Persist and sync a complete rollback plan before stopping services."""
+    if os.path.lexists(c.CFG / RECOVERY) or os.path.lexists(c.CFG / WRITE_FENCE):
+        raise MaintenanceBlocked("Existing update recovery requires console inspection.")
+    private_backup(backup)
+    if set(changes) != managed_paths(c, w) or len({p.name for p in changes}) != len(changes):
+        raise MaintenanceBlocked("Unexpected signed update inventory.")
+    entries = {}
+    for path, new in changes.items():
+        try:
+            st = checked(path)
+        except FileNotFoundError:
+            if path not in repair:
+                raise
+            old = None
+            mode, gid = repair[path]
+        else:
+            raw = read_private(path, private=False)
+            old = digest(raw)
+            mode, gid = stat.S_IMODE(st.st_mode), st.st_gid
+            c.put(backup / path.name, raw, 0o600)
+        entries[str(path)] = dict(old=old, new=digest(new), mode=mode, gid=gid)
+    c.put(backup / "firewall.nft", prior + "\n", 0o600)
+    plan = dict(schema=1, files=entries, firewall=digest(prior + "\n"),
+                enabled=bool(enabled), running=bool(running),
+                signed={k: signed[k] for k in ("version", "commit", "sequence",
+                                                "previous", "previous_commit", "previous_sequence", "channel")})
+    raw = canonical(plan)
+    c.put(backup / "plan.json", raw, 0o600)
+    sync_dir(backup)
+    sync_dir(BACKUPS)
+    install_boot_gates(c, w)
+    return marker(c, dict(schema=1, backup=str(backup), plan=digest(raw)), "prepared")
+
+
+def load_recovery(c, w):
+    record = json.loads(read_private(c.CFG / RECOVERY))
+    if (not isinstance(record, dict) or set(record) != {"schema", "backup", "plan", "phase"}
+            or record["schema"] != 1 or record["phase"] not in PHASES):
+        raise MaintenanceBlocked("Invalid recovery marker.")
+    backup = private_backup(Path(record["backup"]))
+    raw = read_private(backup / "plan.json")
+    if digest(raw) != record["plan"]:
+        raise MaintenanceBlocked("Recovery plan digest differs.")
+    plan = json.loads(raw)
+    if (not isinstance(plan, dict) or set(plan) != {"schema", "files", "firewall", "enabled", "running", "signed"}
+            or plan["schema"] != 1 or set(plan["files"]) != {str(p) for p in managed_paths(c, w)}
+            or type(plan["enabled"]) is not bool or type(plan["running"]) is not bool):
+        raise MaintenanceBlocked("Invalid recovery plan.")
+    if digest(read_private(backup / "firewall.nft")) != plan["firewall"]:
+        raise MaintenanceBlocked("Recovery firewall digest differs.")
+    signed = plan["signed"]
+    if (set(signed) != {"version", "commit", "sequence", "previous", "previous_commit", "previous_sequence", "channel"}
+            or not all(re.fullmatch(r"[0-9a-f]{40}", signed[k]) for k in ("commit", "previous_commit"))
+            or signed["channel"] not in ("development", "production")
+            or type(signed["sequence"]) is not int or type(signed["previous_sequence"]) is not int
+            or not 0 <= signed["previous_sequence"] < signed["sequence"]):
+        raise MaintenanceBlocked("Invalid recovery release identity.")
+    for name, entry in plan["files"].items():
+        if (not isinstance(entry, dict) or set(entry) != {"old", "new", "mode", "gid"}
+                or not isinstance(entry["new"], str) or not re.fullmatch(r"[0-9a-f]{64}", entry["new"])
+                or type(entry["mode"]) is not int or entry["mode"] & ~0o777 or entry["mode"] & 0o022
+                or type(entry["gid"]) is not int or not 0 <= entry["gid"] < 2**32):
+            raise MaintenanceBlocked("Invalid recovery file entry.")
+        if entry["old"] is not None and digest(read_private(backup / Path(name).name)) != entry["old"]:
+            raise MaintenanceBlocked("Recovery preimage differs.")
+    return record, backup, plan
+
+
+def current_file(path, entry):
+    try:
+        st = checked(path)
+    except FileNotFoundError:
+        return None
+    if stat.S_IMODE(st.st_mode) != entry["mode"] or st.st_gid != entry["gid"]:
+        raise MaintenanceBlocked("Managed file metadata drift; recovery refused.")
+    return digest(read_private(path, private=False))
+
+
+def check_inventory(plan, version=None):
+    for name, entry in plan["files"].items():
+        actual = current_file(Path(name), entry)
+        allowed = (entry[version],) if version else (entry["old"], entry["new"])
+        if actual not in allowed:
+            raise MaintenanceBlocked("Managed file drift; recovery refused.")
+
+
+def invalidate_pending_indexes(c):
+    """Stopped services and admission locks required; retain pending evidence."""
+    for mode in ("automatic", "manual"):
+        directory = c.STATE / (mode + "-pending")
+        try:
+            st = directory.lstat()
+        except FileNotFoundError:
+            continue
+        owner = pwd.getpwnam(c.MON).pw_uid
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != owner or stat.S_IMODE(st.st_mode) != 0o700:
+            raise MaintenanceBlocked("Unsafe pending operation index.")
+        ready = directory / "ready.json"
+        try:
+            st = ready.lstat()
+        except FileNotFoundError:
+            continue
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != owner
+                or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) != 0o600):
+            raise MaintenanceBlocked("Unsafe pending operation index stamp.")
+        remove_durable(ready)
+
+
+def signed_idle(w, data=None):
+    if data is not None and data.get("manual_override"):
+        raise MaintenanceBlocked("Clear the manual readiness override before maintenance.")
+    job = w.read_manual_job()
+    if job is not None and job["state"] not in ("completed", "expired"):
+        raise MaintenanceBlocked("Manual authorization or operation unresolved.")
+
+
+def write_fence(c, w, record, phase):
+    install_boot_gates(c, w)
+    c.put(c.CFG / WRITE_FENCE, record["plan"] + "\n", 0o600)
+    record = marker(c, record, phase)
+    w.cmd(["systemctl", "stop", "pveups.service", *SERVICES])
+    invalidate_pending_indexes(c)
+    return record
+
+
+def restore_firewall(w, backup):
+    # Reboot may have removed the table. Never flush unrelated tables.
+    raw = read_private(backup / "firewall.nft")
+    if sp.run(["nft", "list", "table", "inet", "pveups_guard"],
+              stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0:
+        raw = "delete table inet pveups_guard\n" + raw
+    w.cmd(["nft", "-c", "-f", "-"], input=raw)
+    w.cmd(["nft", "-f", "-"], input=raw)
+
+
+def recover_services(c, w, backup, plan):
+    w.cmd(["systemctl", "daemon-reload"])
+    w.cmd(["systemctl", "start", "pveups-firewall.service"])
+    restore_firewall(w, backup)
+    w.cmd(["systemctl", "enable" if plan["enabled"] else "disable", "pveups.service"])
+    w.cmd(["systemctl", "start", *SERVICES])
+    if plan["running"]:
+        w.cmd(["systemctl", "start", "pveups.service"])
+    expected = SERVICES + (["pveups.service"] if plan["running"] else [])
+    if not all(map(w.active, expected)) or not w.firewall_ok():
+        raise MaintenanceBlocked("Recovered service health check failed.")
+
+
+def finish_recovery(c, w, record, backup, plan, phase):
+    # A terminal receipt precedes clearing the controller fence. If killed
+    # during finalization, the same recovery command can safely repeat.
+    check_inventory(plan, "new" if phase == "committed" else "old")
+    if os.path.lexists(c.CFG / WRITE_FENCE):
+        raise MaintenanceBlocked("Write fence still present.")
+    signed = plan["signed"]
+    operation = MSTATE / "operation.json"
+    if os.path.lexists(operation):
+        prior = json.loads(read_private(operation))
+        if prior.get("commit") != signed["commit"] or prior.get("version") != signed["version"]:
+            raise MaintenanceBlocked("Browser operation identity differs.")
+        c.put(operation, canonical(dict(state="completed" if phase == "committed" else "rolled_back",
+                                        version=signed["version"], commit=signed["commit"], at=time.time())), 0o600)
+    c.put(backup / "receipt.json", canonical(dict(phase=phase, plan=record["plan"], signed=signed)), 0o600)
+    remove_durable(c.CFG / RECOVERY)
+
+
+def recover_signed(c, w):
+    """Explicit trusted-console recovery. Never replay an interrupted update."""
+    record, backup, plan = load_recovery(c, w)
+    if record["phase"] == "committed":
+        check_inventory(plan, "new")
+        if not w.firewall_ok() or not all(map(w.active, SERVICES)):
+            raise MaintenanceBlocked("Committed installation requires service inspection.")
+        finish_recovery(c, w, record, backup, plan, "committed")
+        return "committed"
+    check_inventory(plan)
+    record = write_fence(c, w, record, "rolling_back")
+    for name, entry in plan["files"].items():
+        path = Path(name)
+        if entry["old"] is None:
+            remove_durable(path)
+        else:
+            c.put(path, read_private(backup / path.name), entry["mode"], entry["gid"])
+    check_inventory(plan, "old")
+    remove_durable(c.CFG / WRITE_FENCE)
+    recover_services(c, w, backup, plan)
+    record = marker(c, record, "rolled_back")
+    finish_recovery(c, w, record, backup, plan, "rolled_back")
+    return "rolled_back"
+
+
+class MaintenanceBlocked(RuntimeError):
+    """An explicit, safe-to-display maintenance refusal."""
+
+
+def maintenance_preflight(c, w, data, running):
+    if any(os.path.lexists(c.CFG / name) for name in (RECOVERY, WRITE_FENCE, ".signed-provision.json")):
+        raise MaintenanceBlocked("Interrupted signed update requires trusted-console recovery.")
+    # Independent of candidate core version: a dangling or corrupt fence is still active.
+    try:
+        (c.CFG / ".receiver-maintenance.json").lstat()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise MaintenanceBlocked("Cannot inspect receiver maintenance fence.") from exc
+    else:
+        raise MaintenanceBlocked("Receiver maintenance active; updates blocked.")
+    if data.get("protection") is True or data.get("authorization") or data.get("monitor_mode") == "cluster":
+        raise MaintenanceBlocked("Disable automatic shutdown protection before installing updates.")
+    # Existing automatic/manual workers hold this controller lease throughout
+    # dispatch. Do not create a root-owned lock in monitor-owned storage.
+    path = c.STATE / "shutdown-controller-host.lock"
+    if path.exists():
+        try:
+            with path.open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, OSError):
+            raise MaintenanceBlocked("A shutdown operation is active or its lease cannot be checked.") from None
+    if not data.get("ups"):
+        return
+    if not running:
+        raise MaintenanceBlocked("Start UPS monitoring and establish utility power before installing updates.")
+    try:
+        telemetry = json.loads(w.monitor_command("web-telemetry", timeout=10))
+        age = time.time() - telemetry["at"]
+        valid = (telemetry.get("generation") == data.get("generation")
+                 and 0 <= age < max(25, int(data["poll"]) * 3 + 10)
+                 and all(c.utility_reading(telemetry["readings"].get(u["ip"])) for u in data["ups"]))
+    except (ValueError, RuntimeError, OSError, KeyError, TypeError, AttributeError, sp.SubprocessError):
+        valid = False
+    if not valid:
+        raise MaintenanceBlocked("Updates require fresh utility-power readings from every configured UPS. No outage or unknown power state is permitted.")
+
+
+def upgrade(previous, target, *, signed_release=None):
     c = module("pveups")
     w = module("pveups-web")
     w.CORE = c
     c.root()
     c.vm_only()
-    c.administrator()
+    if signed_release is None:
+        c.administrator()
+        if os.path.lexists(c.CFG / ".signed-release.json"):
+            raise MaintenanceBlocked("Signed installation must use the verified signed update path.")
     if (
-        previous not in (PREVIOUS, "1.0.0", "1.0.1", "1.0.2")
+        previous not in (PREVIOUS, "1.0.0", "1.0.1", "1.0.2", "1.0.3")
         or target != c.VERSION
         or c.RUN.exists()
         or (c.CFG / ".removal").exists()
@@ -114,7 +455,15 @@ def upgrade(previous, target):
         raise RuntimeError("Version changed during download.")
     enabled = sp.run(["systemctl", "is-enabled", "--quiet", "pveups.service"]).returncode == 0
     running = w.active("pveups.service")
-    d = migrate(json.loads(config.read_text()), enabled or running)
+    original = json.loads(config.read_text())
+    maintenance_preflight(c, w, original, running)
+    d = migrate(original, enabled or running)
+    for name in d.get("clusters", {}):
+        spec = c.cluster_settings(d, name)
+        if spec["mode"] == "coordinated" and spec.get("deadline", 180) < c.COORDINATED_MIN_DEADLINE:
+            raise MaintenanceBlocked("Existing coordinated deadline below candidate minimum. "
+                                     "Review and save at least %d seconds before upgrading." %
+                                     c.COORDINATED_MIN_DEADLINE)
     w.validate_draft(d)
     settings = w.settings()
     pins = ""
@@ -133,7 +482,7 @@ def upgrade(previous, target):
             pins += n["ip"] + " " + c.keyline(n["hostkey"]) + "\n"
     if set(pins.splitlines()) != set(known.read_text().splitlines()):
         raise RuntimeError("Check configured SSH pins.")
-    rules = "delete table inet pveups_guard\n" + c.firewall_text(d, settings)
+    rules = "delete table inet pveups_guard\n" + c.firewall_text(d, settings, c.read_notification_policy())
     prior = c.capture(["nft", "list", "table", "inet", "pveups_guard"])
     restore = "delete table inet pveups_guard\n" + prior + "\n"
     for batch in (rules, restore):
@@ -149,14 +498,35 @@ def upgrade(previous, target):
         config: json.dumps(d, indent=2) + "\n",
         mark: target + "\n",
     }
-    repair = {p: (0o755 if p.suffix == '.py' else 0o644, 0) for p in changes if p not in (config, mark)}
+    if signed_release is not None:
+        # Only the trusted, independently signature-verifying maintenance
+        # bootstrap calls this keyword-only path; the console CLI never does.
+        previous_state = c.CFG / ".signed-release.json"
+        revision = c.CFG / ".revision"
+        checked(previous_state)
+        checked(revision)
+        prior_signed = json.loads(previous_state.read_text())
+        data = signed_release
+        if (data["version"] != target or data["previous"] != previous
+                or data["previous_commit"] != revision.read_text().strip()
+                or data["previous_commit"] != prior_signed["commit"]
+                or prior_signed["version"] != previous
+                or data["previous_sequence"] != prior_signed["sequence"]
+                or not data["sequence"] > prior_signed["sequence"]):
+            raise MaintenanceBlocked("Signed release no longer matches installed state.")
+        changes[revision] = data["commit"] + "\n"
+        changes[previous_state] = json.dumps(
+            {k: data[k] for k in ("schema", "channel", "version", "commit", "sequence")},
+            sort_keys=True) + "\n"
+    repair = {p: (0o755 if p.suffix == '.py' else 0o644, 0)
+              for p in changes if p not in (config, mark, c.CFG / ".revision", c.CFG / ".signed-release.json")}
     for p in changes:
         try:
             checked(p)
         except FileNotFoundError:
             if p not in repair:
                 raise
-    backup = Path(tempfile.mkdtemp(prefix="pveups-pre-" + target + "-", dir="/var/backups"))
+    backup = Path(tempfile.mkdtemp(prefix="pveups-pre-" + target + "-", dir=BACKUPS))
     print("Private rollback backup", backup, flush=True)
     services = ["pveups-web-broker.socket", "pveups-web.service"]
 
@@ -179,18 +549,46 @@ def upgrade(previous, target):
 
     def recover():
         w.cmd(["systemctl", "stop", "pveups.service", *services])
+        invalidate_pending_indexes(c)
         start(restore)
         w.cmd(["systemctl", "enable" if enabled else "disable", "pveups.service"])
         if running:
             w.cmd(["systemctl", "start", "pveups.service"])
 
     try:
-        w.cmd(["systemctl", "stop", "pveups.service", *services])
-        transaction(c, changes, backup, activate, recover, repair)
-    except BaseException:
-        if not w.active("pveups-web.service") or running and not w.active("pveups.service"):
-            recover()
+        # Recheck immediately before the first service stop; downloads and backup
+        # preparation must not authorize installation on stale utility evidence.
+        maintenance_preflight(c, w, original, running)
+    except MaintenanceBlocked:
         raise
+    if signed_release is not None:
+        signed_idle(w, original)
+        record = prepare_recovery(c, w, changes, repair, backup, prior, enabled, running, signed_release)
+        # No automatic rollback after an abrupt or ambiguous failure; the
+        # persisted plan and gate remain available for the console operator.
+        signed_idle(w, original)
+        record = write_fence(c, w, record, "writing")
+        _, _, plan = load_recovery(c, w)
+        check_inventory(plan, "old")
+        for path, content in changes.items():
+            entry = plan["files"][str(path)]
+            c.put(path, content, entry["mode"], entry["gid"])
+        check_inventory(plan, "new")
+        record = marker(c, record, "activating")
+        remove_durable(c.CFG / WRITE_FENCE)
+        activate()
+        check_inventory(plan, "new")
+        record = marker(c, record, "committed")
+        finish_recovery(c, w, record, backup, plan, "committed")
+    else:
+        try:
+            w.cmd(["systemctl", "stop", "pveups.service", *services])
+            invalidate_pending_indexes(c)
+            transaction(c, changes, backup, activate, recover, repair)
+        except BaseException:
+            if not w.active("pveups-web.service") or running and not w.active("pveups.service"):
+                recover()
+            raise
     print("Upgrade complete. Protection is off. Verify receivers before enabling it.")
 
 
@@ -203,7 +601,29 @@ if __name__ == "__main__":
                 if os.fstat(fd).st_uid != 0:
                     raise RuntimeError("Unsafe broker lock.")
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            upgrade(*sys.argv[1:])
+            if sys.argv[1:] == ["--recover"]:
+                for path in (Path("/usr/local/libexec"), Path("/run/pveups-install.lock")):
+                    flags = os.O_RDONLY | os.O_DIRECTORY if path.is_dir() else os.O_CREAT | os.O_RDWR
+                    fd = os.open(path, flags | os.O_NOFOLLOW, 0o600)
+                    stack.callback(os.close, fd)
+                    if os.fstat(fd).st_uid != 0:
+                        raise RuntimeError("Unsafe recovery lock.")
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                c = module("pveups")
+                w = module("pveups-web")
+                w.CORE = c
+                c.root()
+                c.vm_only()
+                c.administrator()
+                signed_idle(w)
+                print("Signed update recovery:", recover_signed(c, w))
+            elif len(sys.argv) == 3:
+                upgrade(*sys.argv[1:])
+            else:
+                raise RuntimeError("Expected previous and target version or --recover.")
+    except MaintenanceBlocked as exc:
+        print("Update blocked:", str(exc), file=sys.stderr)
+        sys.exit(1)
     except Exception as exc:
         print(
             "Upgrade failed. Check service state from the console.", type(exc).__name__, file=sys.stderr

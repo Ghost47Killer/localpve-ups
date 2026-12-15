@@ -46,7 +46,7 @@ class Release(unittest.TestCase):
         self.addCleanup(stack.close)
         self.tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         self.d = w.default_config()
-        self.d.update(ups=[ups.copy()], nodes=[node.copy()])
+        self.d.update(ups=[ups.copy()], nodes=[node.copy()], recovery_seconds=0)
         self.stub = lambda obj, name, **kwargs: stack.enter_context(patch.object(obj, name, **kwargs))
         self.stub(c, "STATE", new=self.tmp)
         self.stub(c, "CFG", new=self.tmp)
@@ -64,6 +64,36 @@ class Release(unittest.TestCase):
         self.stub(c, "ssh", side_effect=AssertionError("No SSH"))
         self.stub(c.sp, "run", side_effect=AssertionError("No subprocess"))
 
+    def test_legacy_evidence_generation_reuses_only_negative_scans(self):
+        # Linux inotify is an optimization; a lost watch must force a scan.
+        gen = c.LegacyEvidenceGeneration()
+        self.addCleanup(gen.close)
+        self.stub(c, "_LEGACY_EVIDENCE_GENERATION", new=gen)
+        if not gen.ensure(self.tmp):
+            self.skipTest("inotify unavailable; uncached fallback remains supported")
+        addresses = {node["ip"], "192.0.2.31"}
+        original = c.scan_legacy_manual_candidates
+        with patch.object(c, "scan_legacy_manual_candidates", wraps=original) as scan:
+            for i in range(3):
+                self.assertEqual(c.legacy_manual_candidates(addresses),
+                                 {a: [] for a in addresses})
+            self.assertEqual(scan.call_count, 1)
+            # Unrelated telemetry writes must not invalidate negative evidence.
+            c.save_state({"at": 123}, "telemetry.json")
+            c.legacy_manual_candidates(addresses)
+            self.assertEqual(scan.call_count, 1)
+            identity = "1" * 32
+            c.save_state({"id": identity, "nodes": {node["ip"]: {"state": "accepted"}}},
+                         "manual-operation-" + identity + ".json")
+            found = c.legacy_manual_candidates(addresses)
+            self.assertEqual(found[node["ip"]][0][0], identity)
+            self.assertEqual(scan.call_count, 2)
+            self.assertEqual(c.legacy_manual_candidates(addresses)[node["ip"]][0][0], identity)
+            self.assertEqual(scan.call_count, 3)  # positive results not cached
+            gen.close()
+            c.legacy_manual_candidates(addresses)
+            self.assertEqual(scan.call_count, 4)
+
     def test_initial_password_broker_gate(self):
         w.auth_record.return_value = {"must_change_password": True}
         for action in ("status", "telemetry", "manual_shutdown", "save_ups", "save_node", "backup", "enable_protection"):
@@ -73,6 +103,34 @@ class Release(unittest.TestCase):
         self.stub(w, "set_password")
         w.perform("password", {"current":"password","new":"new secure password","repeat":"new secure password"})
         w.set_password.assert_called_once_with("new secure password")
+
+    def test_browser_update_requires_password_revision_fresh_utility_and_fixed_service(self):
+        import time
+        candidate = dict(state="ready", commit="a"*40, sequence=4, version="1.0.3", candidate="a"*40+":4")
+        self.stub(w, "browser_update_info", return_value=candidate)
+        self.d["generation"] = "current"
+        w.monitor_command.return_value = json.dumps(dict(generation="current", at=time.time(), readings={ups["ip"]: utility}))
+        fields = dict(revision=self.d["revision"], confirm="yes", current="password", candidate=candidate["candidate"])
+        for changed in (dict(revision="stale"), dict(confirm="no"), dict(candidate="other")):
+            with self.assertRaises(ValueError):
+                w.perform("browser_update", dict(fields, **changed))
+        w.check_password.return_value = False
+        with self.assertRaises(ValueError):
+            w.perform("browser_update", fields)
+        w.check_password.return_value = True
+        self.d["protection"] = True
+        with self.assertRaises(ValueError):
+            w.perform("browser_update", fields)
+        self.d["protection"] = False
+        w.monitor_command.return_value = json.dumps(dict(generation="current", at=time.time(), readings={ups["ip"]: battery}))
+        with self.assertRaises(ValueError):
+            w.perform("browser_update", fields)
+        w.monitor_command.return_value = json.dumps(dict(generation="current", at=time.time(), readings={ups["ip"]: utility}))
+        result = w.perform("browser_update", fields)
+        self.assertIn("Verified update requested", result)
+        self.assertEqual(w.cmd.call_args_list[-1].args[0], ["systemctl", "start", "--no-block", "pveups-browser-update.service"])
+        self.assertEqual(w.cmd.call_args_list[-2].args[0][3], "authorize")
+        self.assertNotEqual(self.d["revision"], fields["revision"])
 
     def test_prompts(self):
         w.cmd.return_value = json.dumps(
@@ -195,8 +253,147 @@ class Release(unittest.TestCase):
         self.assertIn("UNCONFIRMED", str(w.perform("manual_shutdown", f)))
         with self.assertRaises(ValueError):
             w.perform("manual_shutdown", f)
-        w.monitor_command.assert_called_once_with("manual-internal", node["ip"], timeout=25)
+        w.monitor_command.assert_called_once_with("manual-internal", node["ip"], timeout=45)
         w.check_password.assert_not_called()
+
+    def test_manual_override_single_use_and_only_definite_failure(self):
+        self.d["nodes"][0]["enrollment_id"] = "fixture"
+        fields = dict(ip=node["ip"], revision=self.d["revision"], review="yes", confirm="yes")
+        w.monitor_command.return_value = "NOT SENT — capability or SSH unavailable"
+        w.perform("manual_shutdown", fields)
+        self.assertEqual(w.override_offer(self.d)["ip"], node["ip"])
+        followup = dict(fields, revision=self.d["revision"], override="yes")
+        w.monitor_command.return_value = "SENT — ACCEPTED — physical poweroff unverified"
+        w.perform("manual_shutdown", followup)
+        w.monitor_command.assert_called_with("manual-override-internal", node["ip"], timeout=45)
+        self.assertIsNone(w.override_offer(self.d))
+        with self.assertRaises(ValueError):
+            w.perform("manual_shutdown", followup)
+        with self.assertRaises(ValueError):
+            w.perform("manual_shutdown", dict(followup, revision=self.d["revision"]))
+
+    def test_manual_override_never_offered_after_ambiguous_delivery(self):
+        self.d["nodes"][0]["enrollment_id"] = "fixture"
+        w.monitor_command.return_value = "SEND ATTEMPTED — DELIVERY UNCONFIRMED"
+        w.perform("manual_shutdown", dict(ip=node["ip"], revision=self.d["revision"], review="yes", confirm="yes"))
+        self.assertIsNone(w.override_offer(self.d))
+
+    def test_operation_journal_durable_before_power_and_no_credential_leak(self):
+        import copy
+        writes = []
+        journal = c.OperationJournal([node], "manual_node", lambda r: writes.append(copy.deepcopy(r)), clock=lambda: 100)
+        self.stub(c, "receiver_ready", return_value=True)
+        def power(n, auth):
+            self.assertEqual(writes[-1]["nodes"][n["ip"]]["state"], "dispatching")
+            return 0, "PVEUPS_ACCEPTED_V1"
+        self.stub(c, "guarded_power", side_effect=power)
+        result = c.journal_delivery(node, None, journal)
+        journal.finish([(node["ip"], result)], c.delivery_status)
+        self.assertEqual(writes[-1]["nodes"][node["ip"]]["state"], "accepted")
+        self.assertNotIn("enrollment_id", str(c.operation_summary(writes[-1])))
+
+    def test_automatic_operation_journal_immediate_result(self):
+        n = dict(node, enrollment_id="enrolled")
+        self.d.update(protection=True, authorization="test", nodes=[n])
+        self.stub(c, "receiver_ready", return_value=True)
+        def power(target, authorization, **kw):
+            incident = c.read_state()["sent"]
+            path = self.tmp / c.automatic_journal_name(incident["incident_id"])
+            self.assertEqual(json.loads(path.read_text())["nodes"][n["ip"]]["state"], "dispatching")
+            return 0, "PVEUPS_ACCEPTED_V1"
+        self.stub(c, "guarded_power", side_effect=power)
+        epoch = 1000000.0
+        with patch.object(c.time, "monotonic", return_value=epoch):
+            c.automatic_step(self.d, c.read_state(), [(ups["ip"], dict(battery, battery_status=3))], 1, clock=epoch)
+        incident = c.read_state()["sent"]
+        report = json.loads((self.tmp / c.automatic_journal_name(incident["incident_id"])).read_text())
+        self.assertEqual(report["nodes"][n["ip"]]["state"], "accepted")
+        self.assertEqual(report["status"], "finished")
+        detail = c.recent_incident_detail(c.read_state(), incident["incident_id"])
+        self.assertEqual(detail["observation"]["readings"][ups["ip"]]["battery_status"], 3)
+        observed = c.incident_observation(dict(self.d, ups=[dict(ups, thresholds={"charge": 35})]),
+                                          [(ups["ip"], battery)], [n], epoch, None, {}, {})
+        self.assertEqual(observed["ups_thresholds"][ups["ip"]], {"charge": 35})
+        self.assertEqual(detail["delivery"][n["ip"]]["state"], "accepted")
+        self.assertNotIn("enrollment_id", json.dumps(detail))
+        self.assertNotIn("authorization", json.dumps(detail))
+        self.assertIn("Read-only evidence", w.incident_detail_page(detail))
+        self.assertEqual(c.operation_summary(dict(report, status="running"), False)["status"], "interrupted_or_unknown")
+        with self.assertRaises(RuntimeError):
+            c.automatic_journal_name("../unsafe")
+
+    def test_runtime_sample_requires_fresh_monotonic_interval(self):
+        self.d["generation"] = "fixture"
+        self.stub(c, "coordinator_boot", return_value="boot")
+        for epoch in (1000.0, 1000000.0):
+            for started, completed, valid in (
+                (epoch-5, epoch-1, True),
+                (epoch-600, epoch-1, False),
+                (epoch+1, epoch+2, False),
+                (epoch-5, epoch-6, False),
+                (epoch-5, epoch+1, False),
+            ):
+                with self.subTest(epoch=epoch, started=started, completed=completed):
+                    (self.tmp / "telemetry.json").write_text(json.dumps(dict(
+                        generation="fixture", at=100.0, boot_id="boot",
+                        sample_started=started, sample_completed=completed,
+                        readings={ups["ip"]: battery})))
+                    with patch.object(c.time, "monotonic", return_value=epoch), patch.object(c.time, "time", return_value=100.0):
+                        self.assertEqual(c.latest_runtime_sample(self.d)[1], started if valid else None)
+
+    def test_all_policy_first_feed_expires_before_second_feed_fails(self):
+        n = dict(node, enrollment_id="enrolled", ups_policy="all",
+                 ups_ips=[ups["ip"], "192.0.2.11"])
+        self.d.update(protection=True, authorization="test", poll=5,
+                      nodes=[n], ups=[ups, dict(ups, ip="192.0.2.11")])
+        self.stub(c, "receiver_ready", return_value=True)
+        self.stub(c, "guarded_power", return_value=(0, "PVEUPS_ACCEPTED_V1"))
+        self.stub(c, "latest_runtime_sample", return_value=([], None))
+        state = c.read_state()
+        state["clock_boot_id"] = c.coordinator_boot()
+        for clock in range(100, 171, 5):
+            readings = [(ups["ip"], dict(battery, battery_status=3, runtime=1)),
+                        ("192.0.2.11", utility if clock < 170 else
+                         dict(battery, battery_status=3, runtime=10))]
+            with patch.object(c.time, "monotonic", return_value=clock):
+                c.automatic_step(self.d, state, readings, clock, clock=clock, sample_started=clock)
+            if clock < 170:
+                c.guarded_power.assert_not_called()
+        c.guarded_power.assert_called_once()
+        self.assertEqual(c.guarded_power.call_args.kwargs["deadline"], 206)
+
+    def test_zero_runtime_depleted_native_emergency_policy(self):
+        n = dict(node, enrollment_id="enrolled")
+        self.d.update(protection=True, authorization="test", nodes=[n])
+        self.stub(c, "receiver_ready", return_value=True)
+        self.stub(c, "guarded_power", return_value=(0, "PVEUPS_ACCEPTED_V1"))
+        self.stub(c, "latest_runtime_sample", return_value=([], None))
+        state = c.read_state()
+        state["clock_boot_id"] = c.coordinator_boot()
+        readings = [(ups["ip"], dict(battery, battery_status=4, runtime=0))]
+        for clock in (100, 105):
+            with patch.object(c.time, "monotonic", return_value=clock):
+                c.automatic_step(self.d, state, readings, clock, clock=clock, sample_started=clock)
+        c.guarded_power.assert_called_once()
+        self.assertEqual(c.guarded_power.call_args.kwargs["deadline"], 136)
+
+    def test_native_deadline_tightens_during_readiness(self):
+        now = [150]
+        initial = [(ups["ip"], dict(battery, runtime=10))]
+        # Later-stage dispatch while a newer, bounded collection completes.
+        samples = [initial, 100]
+        def ready(*args, **kwargs):
+            now[0] = 155
+            samples[:] = [[(ups["ip"], dict(battery, runtime=1))], 110]
+            return True
+        self.stub(c, "receiver_ready", side_effect=ready)
+        self.stub(c, "guarded_power", return_value=(0, "PVEUPS_ACCEPTED_V1"))
+        self.stub(c, "latest_runtime_sample", side_effect=lambda cfg: tuple(samples))
+        cfg = dict(self.d, authorization="test", _native_battery_limit=True,
+                   poll=15, _poweroff_deadline=186, _sample_started=100, _initial_readings=initial)
+        with patch.object(c.time, "monotonic", side_effect=lambda: now[0]):
+            c.live_dispatch(cfg)
+        self.assertEqual(c.guarded_power.call_args.kwargs["deadline"], 170)
 
     def test_manual_numbered_cluster_authorization(self):
         self.d["clusters"] = {"7": dict(mode="independent")}
@@ -275,6 +472,28 @@ class Release(unittest.TestCase):
         w.perform("save_node", dict(node, ups_assignment="all"))
         self.assertEqual(self.d["nodes"][0]["ups_ips"], [])
 
+    def test_storage_health_and_arming_fail_closed(self):
+        def disk(free, inodes, files=10000):
+            return Mock(f_bavail=free, f_frsize=1, f_files=files, f_favail=inodes)
+        minimum=4*1024*1024+256*1024
+        for fake, status, allowed in (
+                (disk(minimum-1,1000),"critical",False),
+                (disk(minimum,71),"critical",False),
+                (disk(minimum,72),"low",True),
+                (disk(c.HISTORY_MIN_FREE_BYTES,512),"ready",True),
+                (disk(c.HISTORY_MIN_FREE_BYTES,0,0),"ready",True)):
+            with patch.object(c.os,"statvfs",return_value=fake):
+                self.assertEqual(c.incident_storage_health([node])["status"],status)
+                self.assertEqual(c.incident_capacity_available([node]),allowed)
+        with patch.object(c.os,"statvfs",side_effect=OSError("unavailable")):
+            self.assertEqual(c.incident_storage_health([node])["status"],"unknown")
+            self.assertFalse(c.incident_capacity_available([node]))
+            with self.assertRaisesRegex(ValueError,"Incident storage"):
+                w.perform("enable_protection",dict(revision=self.d["revision"],confirm="yes"))
+        self.assertFalse(self.d["protection"])
+        w.monitor_command.assert_not_called()
+        c.ssh.assert_not_called()
+
     def test_protection(self):
         self.assertFalse(self.d["protection"])
         f = dict(revision=self.d["revision"], confirm="yes")
@@ -333,22 +552,196 @@ class Release(unittest.TestCase):
         c.manual_cluster(self.d, "lab")
         self.assertEqual(send.call_count, 1)
 
+    def test_coordinated_minimum_deadline_configuration(self):
+        nodes=[dict(node,cluster="lab"),dict(node,ip="192.0.2.31",cluster="lab",late_guests=True)]
+        self.assertEqual(c.SSH_WINDOW,c.COORDINATED_SSH_WINDOW)
+        spec=dict(mode="coordinated",deadline=c.COORDINATED_MIN_DEADLINE-1,
+                  reserve=60,fallback="hold",outside=True)
+        cfg=dict(self.d,nodes=nodes,clusters={"lab":spec})
+        with self.assertRaises(RuntimeError):
+            c.validate_scopes(cfg)
+        spec["deadline"]=c.COORDINATED_MIN_DEADLINE
+        c.validate_scopes(cfg)
+        clock=[100.0]
+        def preflight(*args,**kwargs):
+            clock[0]+=10
+            return True
+        def request(*args,**kwargs):
+            clock[0]+=3
+            return (0,"PVEUPS_GUEST_STOP_ACCEPTED_V1")
+        def verify(*args,**kwargs):
+            clock[0]+=3
+            return True
+        with patch.object(c,"runtime_monotonic",side_effect=lambda:clock[0]), \
+             patch.object(c,"cluster_preflight",side_effect=preflight), \
+             patch.object(c,"guarded_request",side_effect=request) as send, \
+             patch.object(c,"guests_stopped",side_effect=verify), \
+             patch.object(c,"parallel",side_effect=lambda items,fn:[fn(x) for x in items]), \
+             patch.object(c,"latest_battery_cutoff",return_value=None), \
+             patch.object(c,"live_dispatch",return_value=[]) as final:
+            c.coordinated_dispatch(cfg,"lab",nodes)
+        self.assertEqual(send.call_count,2)
+        final.assert_called_once()
+
     def test_coordinated_barrier(self):
         n2 = dict(node, ip="192.0.2.31", late_guests=True, cluster="lab")
         n1 = dict(node, cluster="lab")
         self.d.update(nodes=[n1,n2], clusters={"lab": dict(mode="coordinated", deadline=180, reserve=60, fallback="hold", outside=True)})
         self.stub(c, "cluster_preflight", return_value=True)
         events = []
-        self.stub(c, "guarded_request", side_effect=lambda n,a,command: (events.append(("request",n["ip"],command)) or (0,"PVEUPS_GUEST_STOP_ACCEPTED_V1")))
+        self.stub(c, "guarded_request", side_effect=lambda n,a,command,**kw: (events.append(("request",n["ip"],command)) or (0,"PVEUPS_GUEST_STOP_ACCEPTED_V1")))
         self.stub(c, "guests_stopped", side_effect=lambda n: (events.append(("verify",n["ip"])) or True))
         self.stub(c, "live_dispatch", side_effect=lambda cfg: (events.append(("power",)) or []))
         c.coordinated_dispatch(self.d, "lab", self.d["nodes"])
         self.assertLess(events.index(("verify",n1["ip"])),events.index(("request",n2["ip"],"guest-stop-v1")))
         self.assertEqual(events[-1],("power",))
         self.assertEqual(sum(e[0]=="request" for e in events),2)
+        self.assertEqual(events.count(("verify",n1["ip"])),2)
+        self.assertEqual(events.count(("verify",n2["ip"])),2)
+        self.assertCountEqual(events[-3:-1],[("verify",n1["ip"]),("verify",n2["ip"])])
         c.cluster_preflight.return_value=False
         self.assertIn("NOT SENT",str(c.coordinated_dispatch(self.d,"lab",self.d["nodes"])))
         self.assertEqual(c.live_dispatch.call_count,1)
+
+    def test_final_barrier_negative_responses_and_policy(self):
+        # Exercise the actual coordinated dispatch path, including the
+        # second all-node verification, without SSH or physical power.
+        nodes = [dict(node, cluster="lab"),
+                 dict(node, ip="192.0.2.31", cluster="lab", late_guests=True)]
+        for case in ("restarted", "exception", "missing", "late", "tightened", "non_boolean"):
+            for fallback in ("hold", "native"):
+                with self.subTest(case=case, fallback=fallback):
+                    cfg = dict(self.d, nodes=nodes, clusters={"lab": dict(
+                        mode="coordinated", deadline=180, reserve=60,
+                        fallback=fallback, outside=True)})
+                    now = [100.0]
+                    events = []
+                    final = [False]
+                    journal = Mock()
+                    cfg["_journal"] = journal
+                    def request(n, auth, command, **kw):
+                        events.append(("request", n["ip"]))
+                        return (0, "PVEUPS_GUEST_STOP_ACCEPTED_V1")
+                    def status(n):
+                        events.append(("verify", n["ip"]))
+                        return True
+                    def parallel(items, fn):
+                        if fn is status and len(items) == len(nodes):
+                            final[0] = True
+                            events.append(("final",))
+                            if case == "exception":
+                                raise OSError("simulated transport failure")
+                            if case == "missing":
+                                return [True]
+                            if case == "late":
+                                now[0] = 281.0
+                            if case == "restarted":
+                                return [False, True]
+                            if case == "non_boolean":
+                                return [1, True]
+                        return [fn(n) for n in items]
+                    def cutoff(*args):
+                        return 130.0 if case == "tightened" and final[0] else None
+                    def power(config):
+                        events.append(("power",))
+                        return [(n["ip"], "SENT — ACCEPTED") for n in config["nodes"]]
+                    with patch.object(c, "cluster_preflight", return_value=True), \
+                         patch.object(c, "guarded_request", side_effect=request), \
+                         patch.object(c, "guests_stopped", new=status), \
+                         patch.object(c, "parallel", side_effect=parallel), \
+                         patch.object(c, "latest_battery_cutoff", side_effect=cutoff), \
+                         patch.object(c.time, "monotonic", side_effect=lambda: now[0]), \
+                         patch.object(c, "live_dispatch", side_effect=power) as send:
+                        result = c.coordinated_dispatch(cfg, "lab", nodes)
+                    self.assertEqual(events[:4], [
+                        ("request", nodes[0]["ip"]), ("verify", nodes[0]["ip"]),
+                        ("request", nodes[1]["ip"]), ("verify", nodes[1]["ip"])])
+                    self.assertEqual(events.count(("final",)), 1)
+                    for n in nodes:
+                        journal.update.assert_any_call(n["ip"], "final_barrier_check")
+                        journal.update.assert_any_call(n["ip"], "final_barrier_failed")
+                        self.assertNotIn(unittest.mock.call(n["ip"], "final_barrier_verified"),
+                                         journal.update.call_args_list)
+                    if fallback == "hold":
+                        send.assert_not_called()
+                        self.assertTrue(all("NOT SENT" in value for _, value in result))
+                    else:
+                        send.assert_called_once()
+                        self.assertEqual(events[-1], ("power",))
+                        self.assertTrue(all(value.startswith("NATIVE DEADLINE FALLBACK")
+                                            for _, value in result))
+
+    def test_cluster_membership_change_after_preflight(self):
+        nodes = [dict(node, cluster="lab"), dict(node, ip="192.0.2.31", cluster="lab")]
+        initial = ("cluster", ("pve1","pve2"), ((node["ip"],"pve1"),("192.0.2.31","pve2")))
+        changed = ("other", ("pve1","pve2"), initial[2])
+        for fallback in ("hold","native"):
+            with self.subTest(fallback=fallback), patch.object(c.time,"monotonic",return_value=100), \
+                 patch.object(c,"cluster_preflight",side_effect=[initial,changed]), \
+                 patch.object(c,"guests_stopped",return_value=True), \
+                 patch.object(c,"guarded_request",return_value=(0,"PVEUPS_GUEST_STOP_ACCEPTED_V1")), \
+                 patch.object(c,"live_dispatch",return_value=[(node["ip"],"SENT — ACCEPTED")]) as send:
+                cfg = dict(self.d, nodes=nodes, clusters={"lab":dict(mode="coordinated",deadline=180,
+                                    reserve=60,fallback=fallback,outside=True)})
+                result = c.coordinated_dispatch(cfg,"lab",nodes)
+                if fallback == "hold":
+                    send.assert_not_called()
+                    self.assertIn("NOT SENT", str(result))
+                else:
+                    send.assert_called_once()
+                    self.assertIn("NATIVE DEADLINE FALLBACK", str(result))
+
+    def test_guarded_guest_request_expired_or_busy_key_never_sends(self):
+        import fcntl
+        target = self.d["nodes"][0]
+        key = self.tmp / "key"
+        key.write_text("test")
+        self.stub(c, "keypath", return_value=key)
+        (self.tmp / "config.json").write_text(json.dumps(self.d))
+        with key.open("rb") as busy:
+            fcntl.flock(busy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertIsNone(c.guarded_request(target, None, "guest-stop-v1"))
+        self.assertIsNone(c.guarded_request(target, None, "guest-stop-v1",
+                                            deadline=c.time.monotonic() - 1))
+        c.ssh.assert_not_called()
+        c.ssh.side_effect = None
+        c.ssh.return_value = (0, "PVEUPS_GUEST_STOP_ACCEPTED_V1")
+        self.assertEqual(c.guarded_request(target, None, "guest-stop-v1",
+                                           deadline=c.time.monotonic() + 30),
+                         (0, "PVEUPS_GUEST_STOP_ACCEPTED_V1"))
+        c.ssh.assert_called_once_with(target, "guest-stop-v1")
+
+    def test_final_poweroff_window_is_bounded_and_expired_is_not_retryable(self):
+        self.assertEqual(c.final_dispatch_deadline(100,130,120),156)
+        self.assertEqual(c.final_dispatch_deadline(100,130,140),166)
+        self.assertEqual(c.final_dispatch_deadline(100,80,105,emergency=True),136)
+        self.assertEqual(c.final_dispatch_deadline(100,80,140,emergency=True),136)
+        self.assertEqual(c.delivery_status("NOT SENT — shutdown request deadline expired"),"expired")
+        self.stub(c,"receiver_ready",return_value=True)
+        self.stub(c,"guarded_power",return_value=(0,"PVEUPS_ACCEPTED_V1"))
+        self.assertIn("deadline expired",c.deliver(node,deadline=c.time.monotonic()-1))
+        c.receiver_ready.assert_not_called()
+        c.guarded_power.assert_not_called()
+        deadline=c.time.monotonic()+36
+        self.assertIn("SENT — ACCEPTED",c.deliver(node,deadline=deadline))
+        c.receiver_ready.assert_called_once_with(node,deadline=deadline)
+        c.guarded_power.assert_called_once_with(node,None,deadline=deadline)
+
+    def test_deadline_checked_before_each_readiness_attempt(self):
+        allow=Mock(side_effect=[True,True,False])
+        transport=Mock(return_value=(255,""))
+        pause=Mock()
+        self.assertFalse(c.check_receiver(node,transport,c.CAPABILITY,pause,can_probe=allow))
+        transport.assert_called_once_with(node,"capabilities-v1")
+        pause.assert_called_once_with(2)
+
+    def test_guest_deadline_reserves_poweroff_window_and_never_extends(self):
+        self.assertEqual(c.guest_deadline(100, 180, 80, 70), 114)
+        self.assertEqual(c.guest_deadline(100, 180, None), 280)
+        self.assertEqual(c.tighten_guest_deadline(114, 105, 40), 109)
+        self.assertEqual(c.tighten_guest_deadline(114, 105, 300), 114)
+        self.assertTrue(c.time_for_request(114, 106))
+        self.assertFalse(c.time_for_request(114, 107))
 
     def test_coordinated_deadline_hold_and_fallback(self):
         self.d.update(clusters={"lab": dict(mode="coordinated", deadline=30, reserve=60, fallback="hold", outside=True)})
@@ -478,7 +871,7 @@ class Release(unittest.TestCase):
             c.validate_scopes(self.d)
 
     def test_incident_restart(self):
-        self.stub(c, "guarded_power", side_effect=lambda n, a: c.ssh(n, c.POWER))
+        self.stub(c, "guarded_power", side_effect=lambda n, a, **kw: c.ssh(n, c.POWER))
         self.d.update(protection=True, authorization="test", ups=[ups, dict(ups, ip="192.0.2.11")])
 
         def answer(n, command):
@@ -489,12 +882,14 @@ class Release(unittest.TestCase):
 
         c.ssh.side_effect = answer
         for index, r in enumerate([battery] * 5 + [utility, battery, utility, utility] + [battery] * 3):
-            c.automatic_step(self.d, c.read_state(), [(ups["ip"], utility), ("192.0.2.11", r)], index)
+            clock = 1000000.0 + index
+            with patch.object(c.time, "monotonic", return_value=clock):
+                c.automatic_step(self.d, c.read_state(), [(ups["ip"], utility), ("192.0.2.11", r)], index, clock=clock)
         self.assertEqual(len(c.read_state()["incidents"]), 2)
         self.assertEqual(sum(x.args[1] == c.POWER for x in c.ssh.call_args_list), 2)
 
     def test_parallel_partial(self):
-        self.stub(c, "guarded_power", side_effect=lambda n, a: c.ssh(n, c.POWER))
+        self.stub(c, "guarded_power", side_effect=lambda n, a, **kw: c.ssh(n, c.POWER))
         self.d["nodes"] = [dict(node, ip="192.0.2." + str(i), local=i == 3) for i in (3, 4, 5)]
         barrier = threading.Barrier(2)
         done = []
@@ -561,6 +956,7 @@ class Release(unittest.TestCase):
         c.sp.run.return_value.returncode = 0
         w.cmd.return_value = "192.0.2.1:8443"
         old = dict(w.POLICY, ups=[ups], nodes=[], monitor_mode="ups")
+        w.monitor_command.side_effect = lambda *args, **kwargs: json.dumps(dict(at=c.time.time(), readings={ups["ip"]: utility}))
         files = [
             "auth.json",
             "tls.crt",
@@ -575,8 +971,8 @@ class Release(unittest.TestCase):
         ]
         for name in files:
             (self.tmp / name).write_text("original")
-        for lineage in ("local-patched", "fresh", "earlier-v1", "previous-v1", "same-version"):
-            previous = {"earlier-v1": "1.0.0", "previous-v1": "1.0.1", "same-version": c.VERSION}.get(lineage, m.PREVIOUS)
+        for lineage in ("local-patched", "fresh", "earlier-v1", "previous-v1", "v1.0.2", "same-version"):
+            previous = {"earlier-v1": "1.0.0", "previous-v1": "1.0.1", "v1.0.2": "1.0.2", "same-version": c.VERSION}.get(lineage, m.PREVIOUS)
             (self.tmp / ".managed").write_text(previous)
             (self.tmp / "config.json").write_text(json.dumps(old))
             (self.tmp / "known_hosts").write_text("")
@@ -654,8 +1050,376 @@ class Release(unittest.TestCase):
         c.live_dispatch.assert_called_once()
         self.assertIn("unconfirmed", c.read_state()["sent"]["results"])
 
+    def test_notification_summary_redacts_queue(self):
+        data = dict(schema=1, jobs=[{"secret":"never expose"}], dropped=3,
+                    history=[dict(status="accepted", token="secret"), dict(status="uncertain")])
+        self.assertEqual(w.summarize_notification_queue(data),
+                         dict(queued=1, dropped=3, accepted=1, failed=0, uncertain=1))
+        with self.assertRaises(ValueError):
+            w.summarize_notification_queue(dict(data, dropped="secret"))
+
+    def test_notification_test_requires_password_and_revision(self):
+        self.stub(w, "notification_info", return_value=dict(state="ready"))
+        self.stub(w, "WCFG", new=self.tmp)
+        self.stub(c, "put")
+        fields = dict(revision=self.d["revision"], confirm="yes", current="password")
+        sock = Mock()
+        ctx = Mock()
+        ctx.__enter__ = Mock(return_value=sock)
+        ctx.__exit__ = Mock(return_value=False)
+        factory = Mock(return_value=ctx)
+        for change in (dict(revision="old"), dict(confirm="no")):
+            with self.assertRaises(ValueError):
+                w.request_notification_test(self.d, dict(fields, **change), factory)
+        w.check_password.return_value = False
+        with self.assertRaises(ValueError):
+            w.request_notification_test(self.d, fields, factory)
+        factory.assert_not_called()
+        w.check_password.return_value = True
+        self.assertIn("not confirmed", w.request_notification_test(self.d, fields, factory))
+        event = json.loads(sock.sendto.call_args.args[0])
+        self.assertEqual(event["kind"], "test_notification")
+        self.assertEqual(sock.sendto.call_args.args[1], c.NOTIFICATION_SOCKET)
+
+    def test_notification_egress_is_narrow_and_excludes_inventory(self):
+        entries = [dict(address="192.0.2.50", port=443),
+                   dict(address=node["ip"], port=443), dict(address=ups["ip"], port=587),
+                   dict(address=settings["bind"], port=465)]
+        rules = c.firewall_text(self.d, settings, entries)
+        self.assertIn('meta skuid "pveups-notify" ip daddr 192.0.2.50 tcp dport 443 accept', rules)
+        for address in (node["ip"], ups["ip"], settings["bind"]):
+            self.assertNotIn('meta skuid "pveups-notify" ip daddr ' + address, rules)
+        self.assertNotIn("pveups-notify", c.firewall_text(self.d, settings))
+        path = self.tmp / "egress.json"
+        path.write_text(json.dumps(entries))
+        path.chmod(0o600)
+        self.assertEqual(c.read_notification_policy(path, owner=os.getuid()), entries)
+        path.chmod(0o666)
+        self.assertEqual(c.read_notification_policy(path, owner=os.getuid()), [])
+        path.chmod(0o600)
+        path.write_text('[{"address":"192.0.2.50","port":22}]')
+        self.assertEqual(c.read_notification_policy(path, owner=os.getuid()), [])
+        path.unlink()
+        self.assertEqual(c.read_notification_policy(path, owner=os.getuid()), [])
+
+    def test_notification_socket_is_nonblocking_and_optional(self):
+        sock = Mock()
+        context = Mock()
+        context.__enter__ = Mock(return_value=sock)
+        context.__exit__ = Mock(return_value=False)
+        factory = Mock(return_value=context)
+        event = c.make_event("utility_lost", ups["ip"], "fixture", 100)
+        c.emit_notifications([event], factory)
+        sock.sendto.assert_called_once()
+        self.assertEqual(sock.sendto.call_args.args[1], "/run/pveups-notify.sock")
+        self.assertEqual(json.loads(sock.sendto.call_args.args[0]), event)
+        sock.sendto.side_effect = BlockingIOError()
+        c.emit_notifications([event], factory)
+        self.assertEqual(c.notification_power_states([(ups["ip"], None)], c.validate_reading),
+                         {ups["ip"]: "unknown"})
+
+    def test_incident_detail_read_only(self):
+        identity = "a" * 32
+        reply = dict(incident_id=identity, at=1, reasons=[], observation=None, delivery={})
+        w.monitor_command.return_value = json.dumps(reply)
+        self.assertEqual(w.perform("incident_detail", dict(id=identity)), reply)
+        w.monitor_command.assert_called_once_with("web-incident-detail", identity, timeout=5)
+        with self.assertRaises(ValueError):
+            w.perform("incident_detail", dict(id="../bad"))
+        self.assertIn("No decision-time observation", w.incident_detail_page(reply))
+        self.assertIn(identity, w.incident_detail_links({"incident": json.dumps({"history": [reply]})}))
+
+    def test_history_broker_read_only_and_sanitized(self):
+        self.d["history_days"] = 30
+        reply = dict(address=ups["ip"], start=1, end=100, bucket_seconds=1, rows=[[10,"battery",20,5,11,119]])
+        w.monitor_command.return_value = json.dumps(reply)
+        self.assertEqual(w.perform("history", dict(ip=ups["ip"], hours="24")), reply)
+        w.monitor_command.assert_called_once_with("web-history", ups["ip"], "24", timeout=5)
+        with self.assertRaises(ValueError):
+            w.perform("history", dict(ip=node["ip"], hours="24"))
+        with self.assertRaises(ValueError):
+            w.checked_history(dict(reply, rows=[[10,"=formula",20,5,11,119]]), ups["ip"])
+        self.assertIn("battery,20,5,11,119", w.history_csv(reply))
+
+    def test_history_graph_does_not_bridge_unknown_or_missing_readings(self):
+        data = dict(address=ups["ip"],start=0,end=600,bucket_seconds=60,rows=[
+            [1,"utility",100,60,10,119],[60,"battery",80,40,10,119],
+            [120,"unknown",None,None,None,None],[180,"battery",50,20,10,119],
+            [500,"utility",100,60,10,119]])
+        self.assertEqual(w.history_segments(data,2),[[(1,100),(60,80)],[(180,50)],[(500,100)]])
+        self.assertEqual(w.history_svg(data,2,100,"Charge").count("<polyline"),1)
+        self.assertIn("Export CSV",w.history_page(data,24))
+        self.assertIn("No samples",w.history_page(dict(data,rows=[]),24))
+
+    def test_topology_simulator_respects_redundant_feeds_and_rearm(self):
+        second=dict(ups,ip="192.0.2.11")
+        a=dict(node,ups_policy="all",ups_ips=[ups["ip"],second["ip"]])
+        self.d.update(ups=[ups,second],nodes=[a],recovery_seconds=0)
+        def phase(left,right,duration=20):
+            return dict(duration=duration,charge=10,runtime=5,feeds={ups["ip"]:left,second["ip"]:right})
+        out=c.simulate_topology(self.d,[phase("battery","utility")])
+        self.assertIn("Total simulated shutdown batches: 0",out["events"][-1])
+        out=c.simulate_topology(self.d,[phase("battery","battery"),phase("utility","utility"),phase("battery","battery")])
+        self.assertIn("Total simulated shutdown batches: 2",out["events"][-1])
+        self.assertTrue(any("rearmed:" in e for e in out["events"]))
+        self.assertFalse((self.tmp/"incident.json").exists())
+        c.ssh.assert_not_called()
+        c.sp.run.assert_not_called()
+
+    def test_topology_simulation_cluster_members_share_stage(self):
+        b=dict(node,ip="192.0.2.31",cluster="lab",policy_mode="disabled")
+        a=dict(node,cluster="lab")
+        self.d.update(nodes=[a,b],clusters={"lab":dict(mode="coordinated",stage=3)})
+        report=c.simulate_topology(self.d,[dict(duration=20,charge=10,runtime=5,feeds={ups["ip"]:"battery"})])
+        self.assertTrue(any(e.startswith("Stage 3:") and a["ip"] in e and b["ip"] in e for e in report["events"]))
+        c.ssh.assert_not_called()
+
+    def test_per_ups_thresholds_and_node_precedence(self):
+        a = dict(ups, thresholds=dict(charge=50,runtime=20,max_battery_seconds=0))
+        b = dict(ups, ip="192.0.2.11")
+        self.d.update(ups=[a,b],charge=30,runtime=10,confirm=2,max_battery_seconds=60)
+        reading = dict(battery,charge=40,runtime=40)
+        state = dict(history={},sent=None)
+        self.assertEqual(c.incident_step(self.d,state,[(a["ip"],reading),(b["ip"],reading)],0,"cluster"),[])
+        reasons = c.incident_step(self.d,state,[(a["ip"],reading),(b["ip"],reading)],5,"cluster")
+        self.assertEqual(len(reasons),1)
+        self.assertTrue(reasons[0].startswith(a["ip"]))
+        policy,_ = c.node_policy(self.d,dict(node,policy_mode="custom",charge=20,runtime=5))
+        state = dict(history={},sent=None)
+        for now in (0,5,10):
+            self.assertEqual(c.incident_step(policy,state,[(a["ip"],reading)],now,"cluster"),[])
+        c.validate_scopes(self.d)
+        for bad in (dict(charge=True),dict(runtime=0),dict(max_battery_seconds=-1),dict(unknown=1)):
+            with self.assertRaises(RuntimeError):
+                c.validate_ups_thresholds(dict(a,thresholds=bad))
+
+    def test_per_ups_form_inherits_clears_and_preserves_thresholds(self):
+        self.d["ups"][0]["thresholds"] = dict(charge=50,runtime=20)
+        form = dict(ups,authpass="test-password",privpass="test-private",ups_threshold_charge="",ups_threshold_max_battery_seconds="0")
+        saved = w.ups_from_form(self.d,form)
+        self.assertEqual(saved["thresholds"],dict(runtime=20,max_battery_seconds=0))
+        self.d["ups"]=[saved]
+        self.assertEqual(w.sanitized(self.d)["ups"][0]["thresholds"],saved["thresholds"])
+        self.assertIn('ups_threshold_charge',w.ups_form("csrf",saved))
+        self.assertNotIn("test-private",w.ups_form("csrf",saved))
+
+    def test_recorded_timeline_validates_unknown_and_missing_evidence(self):
+        data=dict(address=ups["ip"],start=0,end=600,truncated=False,events=[
+            [1,"utility",100,60,None,None],[60,"unknown",None,None,1,"utility"],
+            [90,"utility",100,60,60,"unknown"],[500,"utility",100,60,90,"utility"]])
+        self.assertEqual(w.checked_history_events(data,ups["ip"]),data)
+        self.assertIn("intervening power state unknown",w.history_event_label(data["events"][2]))
+        self.assertIn("data gap",w.history_event_label(data["events"][3]))
+        self.assertIn("Recorded power timeline",w.history_events_page(data,24))
+        with self.assertRaises(ValueError):
+            w.checked_history_events(dict(data,events=[[60,"unknown",100,60,1,"utility"]]),ups["ip"])
+
+    def test_async_manual_job_single_use_and_revision_bound(self):
+        self.stub(w,"firewall_ok",return_value=True)
+        state={}
+        def persist(job):
+            state.clear()
+            state.update(copy.deepcopy(job))
+        self.stub(w,"read_manual_job",side_effect=lambda:copy.deepcopy(state) if state else None)
+        self.stub(w,"persist_manual_job",side_effect=persist)
+        execute=self.stub(w,"manual_shutdown")
+        fields=dict(ip=node["ip"],revision=self.d["revision"],review="yes",confirm="yes")
+        self.assertIn("queued",w.queue_manual_job(self.d,fields))
+        self.assertEqual(state["state"],"queued")
+        execute.assert_not_called()
+        w.cmd.assert_called_once_with(["systemctl","start","--no-block",w.MANUAL_WORKER_SERVICE])
+        with self.assertRaises(ValueError):
+            w.queue_manual_job(self.d,fields)
+        execute.side_effect=lambda *args:self.assertEqual(state["state"],"running")
+        w.consume_manual_job(clock=lambda:state["at"]+1)
+        self.assertEqual(state["state"],"completed")
+        w.consume_manual_job(clock=lambda:state["at"]+2)
+        execute.assert_called_once()
+        w.queue_manual_job(self.d,fields)
+        self.d["revision"]="changed"
+        w.consume_manual_job(clock=lambda:state["at"]+1)
+        self.assertEqual(state["state"],"expired")
+        execute.assert_called_once()
+
+    def test_async_manual_job_crash_and_expiry(self):
+        self.stub(w,"firewall_ok",return_value=True)
+        fields=dict(ip=node["ip"],revision=self.d["revision"],review="yes",confirm="yes")
+        state=dict(schema=1,id="a"*32,state="queued",at=100,fields=fields,finished=None)
+        self.stub(w,"read_manual_job",side_effect=lambda:copy.deepcopy(state))
+        self.stub(w,"persist_manual_job",side_effect=lambda job:state.update(copy.deepcopy(job)))
+        execute=self.stub(w,"manual_shutdown",side_effect=KeyboardInterrupt())
+        with self.assertRaises(KeyboardInterrupt):
+            w.consume_manual_job(clock=lambda:101)
+        self.assertEqual(state["state"],"uncertain")
+        w.consume_manual_job(clock=lambda:102)
+        execute.assert_called_once()
+        with self.assertRaises(ValueError):
+            w.queue_manual_job(self.d,fields)
+        state.update(state="queued",finished=None)
+        w.consume_manual_job(clock=lambda:300)
+        self.assertEqual(state["state"],"expired")
+        execute.assert_called_once()
+
+    def test_v2_controller_request_never_falls_back_to_v1(self):
+        target=dict(node,receiver_protocol=2)
+        self.d["nodes"]=[target]
+        key=self.tmp/"key"
+        key.write_text("test")
+        self.stub(c,"keypath",return_value=key)
+        (self.tmp/"config.json").write_text(json.dumps(self.d))
+        c.ssh.side_effect=None
+        c.ssh.return_value=(0,"PVEUPS_V2_ACCEPTED")
+        self.assertEqual(c.guarded_power(target,None),(0,"PVEUPS_V2_ACCEPTED"))
+        wire=c.ssh.call_args.args[1]
+        self.assertRegex(wire,r"^pveups-v2 poweroff [0-9a-f]{32} [0-9]+ [0-9]+$")
+        c.ssh.reset_mock()
+        self.assertIsNone(c.guarded_request(target,None,"guest-stop-v1",deadline=c.time.monotonic()-1))
+        c.ssh.assert_not_called()
+        self.assertFalse(c.accepted_power(target,(0,"PVEUPS_ACCEPTED_V1")))
+        self.assertTrue(c.accepted_power(target,(0,"PVEUPS_V2_ACCEPTED")))
+        self.assertFalse(c.accepted_power(target,(0,"PVEUPS_V2_UNCERTAIN")))
+
+    def test_module_bundle_matches_authoring_sources(self):
+        import runpy
+        builder = runpy.run_path("tools/build-modules.py")
+        source = Path("src/pveups.py").read_text()
+        self.assertEqual(builder["bundled"](source), source)
+        web_source = Path("src/pveups-web.py").read_text()
+        self.assertEqual(builder["bundled"](web_source, builder["WEB_NAMES"]), web_source)
+        for name in ("configuration", "decision", "delivery", "health", "state", "cluster", "topology", "operations", "stages", "deadlines", "notifications", "notification_events", "notification_policy", "notification_admin", "history", "history_view", "scoped_planner", "simulator", "manual_jobs", "receiver_client"):
+            module("src/pveups_modules/" + name)
+
+    def test_configurable_stages_keep_cluster_together_and_controller_last(self):
+        a = dict(node, ip="192.0.2.31", stage=3, cluster="lab")
+        b = dict(node, ip="192.0.2.32", stage=1, cluster="lab")
+        first = dict(node, ip="192.0.2.33", stage=1)
+        last = dict(node, ip="192.0.2.34", stage=1, local=True)
+        self.d.update(nodes=[a, b, last, first], clusters={"lab": dict(mode="coordinated", stage=2)})
+        batches = c.stage_batches(self.d, self.d["nodes"])
+        self.assertEqual(batches, [(1, [first]), (2, [a, b]), (9, [last])])
+        self.assertEqual(w.stage_batches(self.d, self.d["nodes"]), batches)
+        execute = self.stub(c, "dispatch_stage", side_effect=lambda cfg, members, readings: [(n["ip"], "ACCEPTED") for n in members])
+        results = c.dispatch_scopes(self.d, self.d["nodes"], [])
+        self.assertEqual([a for a, _ in results], [first["ip"], a["ip"], b["ip"], last["ip"]])
+        self.assertEqual(execute.call_count, 3)
+        self.d["clusters"]["lab"]["stage"] = 9
+        with self.assertRaises(RuntimeError):
+            c.validate_scopes(self.d)
+
+    def test_topology_uses_configured_feeds_and_cluster_groups(self):
+        a = dict(node, cluster="lab", ups_ips=[ups["ip"]], ups_policy="all")
+        b = dict(node, ip="192.0.2.31", cluster="", local=True)
+        s = dict(ups=[ups, dict(ups, ip="192.0.2.11")], nodes=[a, b],
+                 clusters={"lab": dict(mode="coordinated")})
+        self.assertEqual([u["ip"] for u in w.topology_feeds(s, a)], [ups["ip"]])
+        plan = w.shutdown_preview(s)
+        self.assertEqual([g["name"] for g in plan["coordinated"]], ["lab"])
+        self.assertEqual(plan["controller"], [b])
+        self.assertIn("AND", w.power_topology(s))
+        self.assertIn("verified barrier", w.render_shutdown_preview(s))
+
+    def test_delivery_classification_is_conservative(self):
+        record = dict(delivery={"a": {}, "b": {}, "c": {}, "d": {}})
+        c.record_delivery_results(record, [("a", "NOT SENT — capability or SSH unavailable"),
+            ("b", "SENT — ACCEPTED — physical poweroff unverified"),
+            ("c", "SENT — ACCEPTED"), ("c", "NOT SENT — inventory changed")])
+        self.assertEqual([record["delivery"][a]["state"] for a in "abcd"],
+                         ["readiness_failed", "accepted", "uncertain", "uncertain"])
+
+    def test_scheduled_health_checks_no_power(self):
+        verify = Mock(return_value="live")
+        cluster = Mock(return_value=True)
+        report = c.health_snapshot(self.d, verify, cluster, self.d["nodes"], c.parallel, lambda: 1)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["nodes"], {node["ip"]: "live"})
+        self.assertNotIn("hostkey", str(report))
+        c.ssh.assert_not_called()
+        verify.return_value = "unverified"
+        self.assertFalse(c.health_snapshot(self.d, verify, cluster, self.d["nodes"], c.parallel, lambda: 2)["ok"])
+        self.assertFalse(c.health_snapshot(self.d, verify, cluster, [], c.parallel, lambda: 3)["ok"])
+
+    def test_same_outage_retry_only_definitely_unsent_native_node(self):
+        a = dict(node, enrollment_id="one")
+        b = dict(node, ip="192.0.2.31", enrollment_id="two")
+        self.d.update(protection=True, authorization="test", nodes=[a, b])
+        replies = [[(a["ip"], "NOT SENT — capability or SSH unavailable"),
+                    (b["ip"], "SEND ATTEMPTED — DELIVERY UNCONFIRMED")],
+                   [(a["ip"], "SENT — ACCEPTED — physical poweroff unverified")]]
+        send = self.stub(c, "live_dispatch", side_effect=replies)
+        low = [(ups["ip"], dict(battery, battery_status=3))]
+        for tick in (1, 20, 46, 100):
+            c.automatic_step(self.d, c.read_state(), low, tick)
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual([n["ip"] for n in send.call_args.args[0]["nodes"]], [a["ip"]])
+        self.assertEqual(c.read_state()["sent"]["delivery"][a["ip"]]["attempt"], 2)
+
+    def test_readiness_retry_identity_and_deadline(self):
+        n = dict(node, enrollment_id="one")
+        r = dict(clock_boot_id="boot", decision_at=10, delivery={
+            n["ip"]: dict(state="readiness_failed", enrollment_id="one", attempt=1)})
+        self.assertTrue(c.retryable_readiness(r, n, 55, "boot"))
+        self.assertFalse(c.retryable_readiness(r, n, 54, "boot"))
+        self.assertFalse(c.retryable_readiness(r, n, 191, "boot"))
+        self.assertFalse(c.retryable_readiness(r, n, 55, "other"))
+        self.assertFalse(c.retryable_readiness(r, dict(n, enrollment_id="new"), 55, "boot"))
+        r["delivery"][n["ip"]]["state"] = "uncertain"
+        self.assertFalse(c.retryable_readiness(r, n, 55, "boot"))
+
+    def test_dependency_all_requires_every_feed(self):
+        cfg = dict(self.d, ups_policy="all")
+        state = dict(history={}, sent=None)
+        low = dict(battery, battery_status=3)
+        self.assertFalse(c.incident_step(cfg, state, [("a", low), ("b", None)], 1, "cluster"))
+        self.assertFalse(c.incident_step(cfg, state, [("a", low), ("b", utility)], 2, "cluster"))
+        self.assertEqual(len(c.incident_step(cfg, state, [("a", low), ("b", low)], 3, "cluster")), 2)
+
+    def test_stable_recovery_resets_on_unknown_and_gap(self):
+        cfg = dict(self.d, recovery_seconds=10)
+        state = dict(history={}, sent={"at": 1})
+        for tick, reading in [(1, utility), (6, utility), (11, None), (16, utility), (21, utility)]:
+            c.incident_step(cfg, state, [("a", reading)], tick, "cluster")
+            self.assertIsNotNone(state["sent"])
+        c.incident_step(cfg, state, [("a", utility)], 26, "cluster")
+        self.assertIsNone(state["sent"])
+        state["sent"] = True
+        c.incident_step(cfg, state, [("a", utility)], 100, "cluster")
+        self.assertTrue(state["sent"])
+
+    def test_elapsed_battery_requires_fresh_continuous_samples(self):
+        cfg = dict(self.d, max_battery_seconds=10)
+        high = dict(battery, charge=90, runtime=60)
+        history = {}
+        for tick, reading in [(0, high), (5, high), (6, None), (10, high), (15, high)]:
+            self.assertFalse(c.evaluate(cfg, history, "a", reading, tick)[0])
+        self.assertTrue(c.evaluate(cfg, history, "a", high, 20)[0])
+        self.assertFalse(c.evaluate(cfg, history, "a", high, 100)[0])
+
+    def test_readiness_retries_then_only_one_power_request(self):
+        self.stub(c, "guarded_power", return_value=(0, "PVEUPS_ACCEPTED_V1"))
+        sleep = self.stub(c.time, "sleep")
+        c.ssh.side_effect = [(255, ""), (255, ""), (0, c.CAPABILITY)]
+        self.assertIn("ACCEPTED", c.deliver(node))
+        self.assertEqual(c.ssh.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+        c.guarded_power.assert_called_once()
+
+    def test_readiness_failure_sends_no_power(self):
+        power = self.stub(c, "guarded_power")
+        self.stub(c.time, "sleep")
+        c.ssh.side_effect = [(255, "")] * 3
+        self.assertIn("NOT SENT", c.deliver(node))
+        self.assertEqual(c.ssh.call_count, 3)
+        power.assert_not_called()
+
+    def test_clock_migration_keeps_delivery_latches(self):
+        state = dict(sent=True, history={"a": {"last_battery": 123}}, node_scopes={"n": dict(sent=True, history={})})
+        c.initialize_decision_clock(state, "boot")
+        self.assertTrue(state["sent"])
+        self.assertTrue(state["node_scopes"]["n"]["sent"])
+        self.assertEqual(state["history"], {})
+
     def test_no_ambiguous_replay(self):
-        self.stub(c, "guarded_power", side_effect=lambda n, a: c.ssh(n, c.POWER))
+        self.stub(c, "guarded_power", side_effect=lambda n, a, **kw: c.ssh(n, c.POWER))
         c.ssh.side_effect = [(0, c.CAPABILITY), TimeoutError()]
         self.assertIn("UNCONFIRMED", c.deliver(node))
         self.assertEqual([call.args[1] for call in c.ssh.call_args_list], ["capabilities-v1", c.POWER])
@@ -682,6 +1446,37 @@ class Release(unittest.TestCase):
             c.monitor()
         self.assertIsNone(json.loads((self.tmp / "telemetry.json").read_text())["readings"][ups["ip"]])
         c.ssh.assert_not_called()
+
+    def test_migration_history_default_and_explicit_preference(self):
+        base = dict(ups=[ups.copy()], nodes=[node.copy()])
+        self.assertEqual(m.migrate(base, True)["history_days"], 14)
+        for days in (0, 7, 14, 90):
+            self.assertEqual(m.migrate(dict(base, history_days=days), True)["history_days"], days)
+
+    def test_update_preflight_requires_disarmed_fresh_utility(self):
+        config = dict(self.d, generation="fixture", protection=False)
+        now = c.time.time()
+        def telemetry(reading=utility, at=now, generation="fixture"):
+            w.monitor_command.return_value = json.dumps(dict(at=at, generation=generation, readings={ups["ip"]: reading}))
+        telemetry()
+        m.maintenance_preflight(c, w, config, True)
+        for unsafe in (dict(config, protection=True), dict(config, authorization="old"), dict(config, monitor_mode="cluster")):
+            with self.assertRaises(m.MaintenanceBlocked):
+                m.maintenance_preflight(c, w, unsafe, True)
+        for reading, at, generation in ((battery, now, "fixture"), (None, now, "fixture"),
+                                         (utility, now - 1000, "fixture"), (utility, now, "old")):
+            telemetry(reading, at, generation)
+            with self.assertRaises(m.MaintenanceBlocked):
+                m.maintenance_preflight(c, w, config, True)
+        telemetry()
+        with self.assertRaises(m.MaintenanceBlocked):
+            m.maintenance_preflight(c, w, config, False)
+        locks = c.acquire_targets([node])
+        try:
+            with self.assertRaises(m.MaintenanceBlocked):
+                m.maintenance_preflight(c, w, config, True)
+        finally:
+            c.release_targets(locks)
 
     def test_update_rollback(self):
         file = self.tmp / "app"

@@ -1,0 +1,57 @@
+# UPS runtime compatibility — v1.0.3 development candidate
+
+This matrix describes the implemented RFC 1628 UPS-MIB-shaped telemetry contract and synthetic regression coverage. It does not certify a vendor, model, firmware, SNMP card or physical runtime. Do not arm protection on an unverified installation.
+
+## Required telemetry
+
+The controller reads these integer scalar values from the standard UPS-MIB subtree `1.3.6.1.2.1.33.1`. No inferred value replaces a required invalid field.
+
+| Field | Relative OID (scalar .0) | Accepted semantics |
+| --- | --- | --- |
+| Battery status | 2.1 | 2 normal, 3 low, 4 depleted. Other values invalid. |
+| Seconds on battery | 2.2 | Nonnegative seconds; utility source with a nonzero battery duration is inconsistent. |
+| Estimated minutes remaining | 2.3 | Integer 0–10080 minutes. Zero is a valid quantized estimate, not proof of zero physical power. |
+| Estimated charge remaining | 2.4 | Integer 0–100 percent. |
+| Output source | 4.1 | 3 utility, 5 battery; 2/4/6/7 accepted as other, 1 unknown rejected. |
+
+The source scalar is `1.3.6.1.2.1.33.1.4.1.0`. Status and runtime refer to reported UPS values, not independent power instrumentation.
+
+## Decision semantics
+
+| Observation | Expected controller behavior |
+| --- | --- |
+| Valid utility (source 3, seconds 0) | No battery threshold dispatch; fresh continuous measured utility may establish recovery. |
+| Utility with low/depleted status | Not a battery outage by itself. |
+| Battery, normal status, positive runtime | Configured confirmed charge/runtime/max-duration thresholds apply; positive estimate anchors to monotonic sample start. |
+| Battery, low/depleted status, positive runtime | Immediate per-feed threshold eligibility, still subject to configured dependency policy and hard deadlines. |
+| Battery, zero-minute runtime | Fresh eligible independent native decision may use bounded best effort only inside its existing stage allocation. No prior positive deadline can be renewed. |
+| Positive estimate changes to zero | Existing hard positive cutoff is retained. No automatic extra window. |
+| Stale, missing, invalid or mixed-generation sample | Not fresh authority for zero-runtime emergency dispatch or utility recovery. Retain prior limits; configured communication-loss policy may apply after a confirmed outage. |
+| Bypass, off, booster, reducer | Other source; not normal utility evidence or battery eligibility. |
+| ANY feed policy | Conservative earliest affected battery estimate. |
+| ALL feed policy | Valid surviving utility prevents a partial-outage battery deadline; among confirmed remaining battery paths use the longest remaining estimate for that target, then respect earliest limit across affected nodes. |
+| Restart/reboot or clock discontinuity | Retain evidence; conservatively translate existing timing limits across reboot, expire when timing authority cannot be established. No new outage authority from reboot alone. |
+
+Minute resolution can round, lag, or change abruptly. A positive reported minute is not a minimum duration guaranteed by the hardware. Use adequate reserve in configured thresholds. Coordinated guest barriers require independent verification; explicit Native fallback remains distinct from a guaranteed graceful cluster shutdown.
+
+## Hardware evidence matrix
+
+| Platform | Evidence presently available | Release status |
+| --- | --- | --- |
+| Generic standard UPS-MIB telemetry | Synthetic validation, deadline, policy and read-only transport fixtures | Code-level only |
+| Eaton 5PX family | No model/firmware-specific physical acceptance recorded for this candidate | Unverified |
+| APC / Schneider Electric | No model/firmware-specific physical acceptance recorded | Unverified |
+| CyberPower, Vertiv, other SNMP UPS | No model/firmware-specific physical acceptance recorded | Unverified |
+| Vendor-only MIB or missing required scalar | Not supported by current standard telemetry contract without a reviewed adapter | Not accepted |
+
+The model list is a test inventory, not a product-support claim. Do not infer approval from the vendor name.
+
+## Disposable equipment acceptance record
+
+Use independently reviewed, isolated, authorized equipment, not a protected production load. Record model, firmware, network card firmware, SNMP version, polling interval, battery condition, load, time synchronization, exact commit and observed source/charge/runtime/status/seconds values. Verify utility, battery transition, positive countdown, minute quantization, low/depleted/zero, invalid/missing values, restoration and two independent feeds where applicable. Record actual observed timeline and discrepancies. Do not deliberately deplete production batteries or bypass a safety cutoff. Synthetic fixtures cannot establish real battery behavior, shutdown completion or a guaranteed reserve.
+
+Keep any credentials and addresses out of public evidence. The independent auditor and deployment owner must approve supported hardware/firmware combinations and operational thresholds. See VALIDATION.md and NEXT-AUDIT-CHECKPOINT.md for release gates.
+
+### Runtime quantization and coordinated configuration
+
+A fresh zero-only feed estimate is distinguished from a real positive deadline. A later first positive observation replaces zero-only evidence, but cannot renew an allocated stage or a previously established positive limit. Legacy feed records without provenance remain conservative. Coordinated guest deadlines require 100–240 seconds (derived from worst-case phase windows plus scheduling allowance); the final native poweroff window is separate. An otherwise valid configuration may still be infeasible under a contracted battery budget; Hold and explicitly selected Native fallback remain distinct. Existing coordinated configurations below 100 seconds must be corrected before upgrading or enabling this candidate; pre-upgrade validation and installed migration acceptance remain outstanding.

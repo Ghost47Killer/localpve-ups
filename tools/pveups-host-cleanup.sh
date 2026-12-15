@@ -167,6 +167,14 @@ def report(label, items):
 
 
 def cleanup(confirm):
+    # Never partially remove a v2 or previously migrated receiver. Its
+    # permanent request identities and transaction evidence must survive.
+    v2_paths = ("var/lib/pveups-host-v2", "var/lib/pveups-host-migration",
+                "usr/local/libexec/pveups-receiver-v2-root")
+    if any(os.path.lexists(ROOT / name) for name in v2_paths):
+        print("Receiver v2 or migration evidence detected. No files removed. "
+              "Use the reviewed receiver retirement procedure.", flush=True)
+        return 1
     plan, missing, conflicts = inventory()
     report("Detected", plan)
     report("Missing", missing)

@@ -1,0 +1,121 @@
+# Receiver v2 migration — development gate
+
+The candidate protocol, client and generated forced-shell/helper/sudo artifacts are implemented. **No v2 installation, automatic migration or live host rollback is approved yet.** Existing v1 installations remain unchanged.
+
+## Read-only preflight
+
+From the reviewed checkout on the intended Proxmox host, with the controller disarmed and no shutdown operations active:
+
+~~~sh
+sudo python3 -I tools/preflight-receiver-v2.py \
+  --source CONTROLLER_IPV4 --target HOST_IPV4 \
+  --host-fingerprint PINNED_ED25519_SHA256
+~~~
+
+Use the actual controller source, target and independently pinned host fingerprint. Preflight checks target IP ownership, exact v1 enrollment contents, restricted key policy, effective SSH/sudo rules, absence of v2/legacy artifacts, host clock synchronization and no active receiver-account processes. It validates candidate shell syntax and sudoers syntax in a private temporary directory and prints hashes. It does not install anything. Controller-side disarm, idle state and clock checks must be independently verified. An old but otherwise valid v1 enrollment which differs from the exact reviewed source is intentionally refused.
+
+## Required future transaction
+
+1. Disarm controller protection; block new manual and automatic operations. Verify no ongoing host/guest shutdown. Retain physical console access.
+2. Pin controller revision and current host identity; preflight both clocks and compare their offsets. Verify generated artifact digests against the reviewed release.
+3. Acquire a host migration lock, persist a root-only recovery record and exact old bytes/modes. Revoke old receiver access before changing any executable or sudo permission. Recheck active sessions after access is revoked.
+4. Stage private v2 ledger and root helper; validate the new rule without activating it. Commit the exact restricted rule and forced shell while enrollment remains unavailable. No direct old power verbs or broad sudo grants may coexist with v2.
+5. Verify effective sudo includes only the no-argument helper and existing read-only queries; verify negative commands, root ownership, locked account, key restriction, and syntax. Restore restricted key access only after verification.
+6. On the controller explicitly select v2 for this enrollment identity, disarmed; verify read-only v2 capability and clock plus old-command rejection. No silent protocol fallback.
+7. Run positive/negative tests in a disposable VM with a stubbed power backend before physical acceptance. Verify expiry, duplicate request ID, collision, clock mismatch, crash after intent, full ledger and interrupted migration.
+8. Failure must leave receiver disabled or restore the exact verified prior enrollment while controller remains disarmed. Preserve the v2 ledger for inspection. A journal with uncertain execution must never be deleted to force replay.
+
+The migration installer, transaction recovery, explicit controller selection UI, ledger retention/rotation and removal are still pending. The read-only checks are not sufficient to prove race-free migration. No quorum, HA, cluster membership, SSH daemon or package changes are required for this design.
+
+## Transaction sequencing foundation (not deployable)
+
+P0 receiver migration sequencing tranche: added a standalone, non-deployed migration coordinator with private fsynced phase journal, nonblocking exclusive lock, explicit identity-bound rollback, and ordered backup/revoke/drain/stage/verify/enable callbacks. Five local tests use an inert host adapter and real temporary files; interruption scenarios do not replay migration. The actual host filesystem/SSH adapter, controller maintenance lease, safe re-enrollment/removal, ledger reconciliation and disposable VM tests remain mandatory. No runtime bundles, installer pins, live hosts or production channel changed.
+
+## Disposable host-tree integration (not deployable)
+
+P0 migration filesystem tranche: concrete private disposable host-tree adapter uses the actual managed relative paths and generated receiver artifacts. Binds exact original bytes/modes and candidate hashes to an enrollment digest; persists backup, revokes the key before changes, atomically replaces the existing sudo rule (never two rules), checks ownership/link/mode, requires guard/drain/verification callbacks, restores original files without deleting the v2 ledger. Eight regression cases cover real temporary-file transitions, partial stage rollback, denied checks, tampering, unsafe links and live-root refusal. Full CI required. Live host adapter, controller interlock, real SSH/sudo and removal still pending; the fixture deliberately refuses / and has no CLI. No runtime or production changes.
+
+## Local v2 policy inspection (read-only; no migration authorization)
+
+P0 v2 local policy verifier: read-only console tool for a staged (key revoked) or restricted-key-present candidate. Checks host pin, controller-key pin when enabled, exact generated bytes/modes, existing SSH effective policy with local address, locked account, exact sudo inventory and positive/negative list-only permission probes, ledger shape/count and host NTP. No power command is executed or sent; no changes to SSH/sudo or ledger. Eight mocked-policy tests, full CI pending. Not migration authorization, controller interlock, root-operation drain proof or real SSH acceptance. Do not use legacy power commands as a remote probe on an unverified receiver. Baseline exact-head commit 3f364bca push 49608951585 and PR 49608965464 completed successfully.
+
+From an independently reviewed checkout on a disposable Proxmox console, after staging reviewed artifacts, the inspector can be invoked with `sudo python3 -I tools/verify-receiver-v2.py --source CONTROLLER_IPV4 --target HOST_IPV4 --host-fingerprint HOST_PIN --controller-key-fingerprint CONTROLLER_KEY_PIN --access revoked`. Use `--access enabled` only to inspect an already restored key; the tool never changes access. In revoked mode the controller key is absent, so its identity must still be checked by the transaction adapter before enabling. An unresolved ledger count requires operator review. This is not approval to manually install the candidate.
+
+## Persistent controller maintenance fence (candidate)
+
+P0 controller maintenance fence: persistent presence (including malformed/dangling marker) blocks shared/exclusive shutdown target acquisition and final guarded power sends, web configuration/power actions, async manual worker, and console enrollment. Read-only web status exposes the fence boolean. The standalone writer primitive acquires existing management then controller shutdown lock inodes exclusively, persists a revision/enrollment/artifact-bound record, and refuses automatic or mismatched release. Seven regression cases cover actual bundled dispatch gates, contention, crash persistence, failed guard, invalid record and unsafe lock. No live activation CLI yet: actual root console adapter must verify disarmed configuration, queued/uncertain operations, existing lock ownership, host recovery and updater/removal exclusion before invoking the writer; no live changes. Runtime bundles and installer pins updated; exact-head CI required.
+
+## Controller local maintenance review (read-only)
+
+P0 controller maintenance review and exclusion: candidate console read-only preflight checks disarmed exact revision/enrollment, existing exclusive broker/controller lease, no pending removal/fence/manual/update authorization or unresolved shutdown journals, fresh utility for every UPS, and safe bounded records. Accepted historical ACKs are not physical proof; separate host/remote-job reconciliation remains mandatory. Strictly refuses unresolved/legacy journal formats until a safe reconciliation workflow exists. Candidate console updater checks fence before opening egress and at upgrade preflight, signed browser stage/authorize/apply checks fence, and controller removal recovery refuses while fenced. Nine new fixture tests; full CI pending. No activation or clearing command, no live deployment. Existing older installed utilities are unchanged; never use them to bypass the candidate fence.
+
+From an independently reviewed checkout on the dedicated controller, a normal sudo administrator can run `sudo python3 -I tools/check-controller-maintenance.py --revision CONFIG_REVISION --enrollment ENROLLMENT_ID --identity REVIEWED_ARTIFACT_DIGEST`. Existing safe lock inodes are required; do not manually create or remove lock files to bypass refusal. The inspection releases locks on exit and never authorizes a migration. It does not prove a remote power operation has finished, nor verify the supplied digest against a live host.
+
+## Integrated migration rehearsal (fixture only)
+
+P0 integrated migration rehearsal: private disposable controller and host trees exercise the actual lease, local preflight, generated v1/v2 artifacts, filesystem adapter and host phase journal together. Exact reviewed configuration is durably snapshotted and bound to the fence. Explicit finish verifies matching terminal host phase and independent read-only callback, atomically selects the protocol with a distinct configuration revision, preserves disarm, and releases the fence only after a second verification. Interruption after configuration publication is resumable without replaying migration; explicit rollback under the fence preserves the v2 ledger. Seven new integration tests cover success, denied verification, partial stage, interrupted selection, rollback, drift/utility loss and wrong phase. No CLI, real host writes, network or actual privilege probes. Local proof only; actual cross-host attestation, remote operation drain, orphaned pre-journal recovery, ledger lifecycle and disposable VM remain pending. No runtime version or release-channel change.
+
+## Interrupted preparation and ledger capacity
+
+P0 pre-journal recovery and ledger diagnostics: fixture-only explicit abort acquires controller and host locks, requires no host journal, exact untouched v1 files and matching optional orphaned backup, verified drain/policy and independent v1 check, consumes the old controller revision and keeps disarm. No backup or ledger deletion. Five additional rehearsal tests. Candidate v2 ledger exposes capacity, remaining entries, 80% warning, full and unresolved counts via local verifier; stricter timestamp range and write count validation. Three protocol tests cover full-ledger refusal after expiry, duplicate ACK without execution, warning and corrupt timestamps. No automatic expiry eviction, no live console activation, and no rotation/reconciliation CLI yet. Full CI required; no deployment.
+
+## Production-intended console workflow (unvalidated candidate)
+
+Post-audit checkpoint: actual console-to-console maintenance and migration commands added, not a fixture-only tranche. Controller begins against matching installed candidate, existing locks/idle/disarmed/fresh utility, pins and route, stores digest-bound ticket and persistent fence; host console adapter uses actual managed paths, exact reviewed bytes, key revocation, drain checks, effective v1/v2 local policy, durable backup and phase journal, explicit rollback or untouched inspection; controller finalization requires trusted host receipt and two actual read-only pinned SSH verifications, updates protocol/revision atomically and leaves protection disarmed. Ticket/receipt are operator-mediated, not signed remote attestation; independent confirmation of active fence and resolved remote jobs is mandatory. No general remote root channel. Console tools are run from reviewed checkout, not yet bundled into installer/menu; no live execution or production promotion. Existing CI retained; no additional fixture-only tests per owner direction. Commit 44 full CI failed one existing stage default case (KeyError deadline); corrected to existing 180s default in authoring source and bundle. Codex pinned 5b19a65b; new code requires review and test-environment acceptance.
+
+After installing the matching candidate in the disposable test environment, disarm protection, confirm fresh utility and no unresolved operations. On the controller, run from the reviewed checkout as a normal sudo administrator:
+
+```sh
+sudo python3 -I tools/controller-receiver-maintenance.py begin HOST_IPV4 --confirm
+sudo python3 -I tools/controller-receiver-maintenance.py status
+```
+
+Transfer the JSON envelope privately through the trusted consoles. On the intended Proxmox host, independently confirm the matching controller fence remains active and no remote jobs are outstanding. Run the following as root on the host console, pasting the envelope to stdin and ending input:
+
+```sh
+python3 -I tools/host-receiver-migration.py migrate --confirm-controller-fence
+```
+
+If interrupted, leave the controller fenced. Inspect or explicitly rollback using the same ticket and console confirmation:
+
+```sh
+python3 -I tools/host-receiver-migration.py inspect --confirm-controller-fence
+python3 -I tools/host-receiver-migration.py rollback --confirm-controller-fence
+```
+
+A terminal host action prints a JSON receipt. Transfer the actual receipt from the trusted host console back to the controller; do not fabricate it or use a stale ticket. The controller checks the matching identity, phase and resolved ledger, configuration, and pinned receiver before and after publishing the selected protocol:
+
+```sh
+sudo python3 -I tools/controller-receiver-maintenance.py finish --confirm-host-console
+```
+
+Protection remains off. Do not attempt migration on real equipment before independent audit and acceptance. The digest binds the handoff but is not a remotely authenticated attestation. A trusted administrator must maintain exclusive custody of both consoles; never use the old host ticket once the controller fence has been released. Older installed updater utilities must not be used to bypass the fence. If a local check fails, stop and inspect both consoles, do not delete the fence or ledger.
+
+## Receiver request ledger capacity and offline archive (candidate)
+
+The compatible v2 helper retains the original 2048 active-record limit and adds 65,536 permanent retired request identities. No automatic deletion. Old helpers refuse the extended ledger schema; do not install an old helper over a compacted ledger. Existing v1 hosts are unaffected. The exact reviewed compatible helper is required before using archival. On the disposable receiver console, with protection disarmed and remote operations independently reconciled, run:
+
+    python3 -I tools/archive-receiver-ledger.py status
+    python3 -I tools/archive-receiver-ledger.py export --confirm-disarmed
+
+The root-private export includes only accepted records expired at least seven days; an accepted request is not physical power-off evidence. Copy the exact archive to a separate trusted backup location, verify its SHA-256 and preserve it. Then explicitly compact using the exported digest:
+
+    python3 -I tools/archive-receiver-ledger.py compact DIGEST --confirm-disarmed --confirm-verified-backup
+
+The tool holds the existing receiver request lock, refuses modified/foreign archive or changed record, and atomically retains all retired IDs with the remaining records. Retired IDs always refuse execution (uncertain response), even with a fresh timestamp or clock rollback. Repeated compaction is idempotent. Never delete the active ledger, retired identities, or archives. Status identifies unresolved IDs for private cross-reference with controller evidence, BMC and guest state; uncertain/intent records are intentionally not compacted or reclassified. If they accumulate or permanent capacity is exhausted, stop and independently reconcile; no reset or automatic re-enrollment is permitted. This is code-level capacity recovery for accepted records only, not physical acceptance or a completed unresolved-record disposition workflow.
+
+### Explicit unresolved-record disposition (candidate)
+
+An unresolved entry is never automatically changed into an accepted ACK. When it is at least seven days old, disarm the controller and independently reconcile the exact request ID with controller journals, BMC/guest state and the trusted host console. Inspect it with `python3 -I tools/archive-receiver-ledger.py inspect-unresolved REQUEST_ID`. After verifying no outstanding dispatch or remote/guest jobs, use `python3 -I tools/archive-receiver-ledger.py review-unresolved REQUEST_ID REVIEW_DIGEST --reason "PRIVATE_REVIEW_SUMMARY" --confirm-disarmed --confirm-controller-and-host-review`. The console checks local drain twice under the receiver lock, then writes a separate digest-bound archive containing the unchanged original uncertain/intent record and the explicit operator disposition. Transfer it to independent private backup storage and verify the digest. Use `python3 -I tools/archive-receiver-ledger.py compact-reviewed ARCHIVE_DIGEST --confirm-disarmed --confirm-controller-and-host-review --confirm-verified-backup` after repeating the checks. This releases active ledger capacity, not any controller incident latch, and permanently blocks reexecution of the ID. It never asserts physical shutdown or an accepted transport result. The controller's separate incident evidence reconciliation remains mandatory. Do not apply until independent audit and disposable installed receiver acceptance pass.
+
+## V2 receiver retirement — candidate
+
+The legacy cleanup command refuses all changes when a v2 helper, ledger directory or migration history exists. Before removing a v2 endpoint in the controller, record its trusted source/target IPv4 and host/controller Ed25519 fingerprints privately. Disarm, reconcile all outstanding operations, remove the controller endpoint, independently verify no outstanding remote jobs, and retain console access. From the matching independently reviewed Proxmox checkout (never from the controller):
+
+```sh
+python3 -I tools/retire-receiver-v2.py --source CONTROLLER_IPV4 --target HOST_IPV4 --host-fingerprint HOST_PIN --controller-key-fingerprint CONTROLLER_KEY_PIN --confirm-controller-removed --confirm-remote-idle
+```
+
+The command verifies exact restricted v2 artifacts and the enrolled key, holds the receiver request lock, saves a root-private retirement plan and original public key before revocation, removes only that authorized key, drains receiver sessions/jobs without killing them, and verifies revoked access. Interrupted retirement resumes with the identical arguments and unchanged plan. Retains all request identities, unresolved records, helper, account, rule and migration evidence; it is a permanent access-revocation workflow, not full host artifact deletion or re-enrollment. Never restore the key or reuse an old migration ticket after retirement. A failed check requires console investigation. No automatic reactivation. Actual installed acceptance and independent review required.
+
+The candidate migration console also refuses old-ticket actions whenever a retirement marker exists (including an interrupted retirement). Do not run obsolete checkout scripts or concurrent console migration commands. Offline regression exercises interruption after key revocation, exact-identity resume, unresolved evidence preservation and unexpected key restoration refusal.
