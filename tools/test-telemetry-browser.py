@@ -93,6 +93,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                     if production:
                         assert page.request.get(origin+'/pveups-history?ip='+address+'&hours=24',max_redirects=0).status==303
                         assert 'history' not in calls
+                        assert page.request.get(origin+'/history.js').status==401
                     page.locator('input[name=username]').fill('admin')
                     page.locator('input[name=password]').fill('test password 12345')
                     page.locator('form[action="/login"] button').click()
@@ -121,9 +122,28 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(page.locator('#event-log')).to_contain_text('Fixture firewall log')
                         page.locator('nav a[data-nav=history]').click()
                         expect(page.locator('#history')).to_be_visible()
-                        page.locator('#history').get_by_role('link',name='24 hours graph').click()
+                        page.locator('#history').get_by_role('link',name='24 hours',exact=True).click()
                         expect(page.get_by_role('heading',name='Battery charge (%)')).to_be_visible()
                         expect(page.locator('svg[aria-label="Battery charge (%)"] polyline')).to_have_count(1)
+                        expect(page.locator('#history-scale')).to_be_visible()
+                        expect(page.locator('#history-pan')).to_be_disabled()
+                        assert page.locator('.history-plot').count()==4
+                        before_zoom=calls.count('history')
+                        page.locator('#history-scale').select_option('4')
+                        expect(page.locator('#history-pan')).to_be_enabled()
+                        expect(page.locator('#history-viewport')).to_contain_text('Visible range:')
+                        assert page.locator('[data-history-plot]').evaluate_all("xs=>xs.every(x=>x.getAttribute('transform').includes('scale(4 1)'))")
+                        page.locator('#history-pan').fill('0')
+                        expect(page.locator('#history-pan')).to_have_value('0')
+                        assert page.locator('[data-history-plot]').evaluate_all("xs=>xs.every(x=>x.getAttribute('transform')==='translate(-168 0) scale(4 1)')")
+                        page.locator('#history-reset').click()
+                        expect(page.locator('#history-scale')).to_have_value('1')
+                        expect(page.locator('#history-pan')).to_be_disabled()
+                        assert calls.count('history')==before_zoom
+                        for width in (390,1360):
+                            page.set_viewport_size({'width':width,'height':844})
+                            assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+                        page.set_viewport_size({'width':1280,'height':720})
                         export=page.request.get(origin+'/pveups-history?ip='+address+'&hours=24')
                         assert export.status==200 and 'attachment' in export.headers['content-disposition']
                         assert 'unknown,,,,' in export.text()
@@ -139,6 +159,12 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(node_tile).to_contain_text('192.0.2.20')
                         expect(node_tile).to_contain_text('Verified for shutdown')
                         expect(page.locator('#power-topology')).to_contain_text('OR · any feed')
+                        feed=page.locator('[data-topology-feed="'+address+'"]')
+                        expect(feed).to_have_attribute('title','Utility power',timeout=15000)
+                        page.locator('nav a[data-nav=settings]').click()
+                        page.locator('[data-settings-jump=backups]').click()
+                        expect(page.locator('[data-settings-tile=backups] section')).to_be_focused()
+                        page.locator('nav a[data-nav=dashboard]').click()
                         expect(node_tile).to_contain_text('Standalone')
                         node_tile.get_by_role('button',name='Manage').click()
                         expect(page.locator('#ui-dialog')).to_be_visible()

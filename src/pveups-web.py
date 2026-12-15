@@ -1243,22 +1243,25 @@ def history_svg(data, metric, maximum, label):
         return 56 + 648*(at-start)/max(1,end-start)
     def y(value):
         return 12 + 148*(1-value/maximum)
-    out = '<svg viewBox="0 0 720 183" width="100%" role="img" aria-label="' + label + '">'
+    clip = "history-clip-" + str(metric)
+    out = '<svg class="history-plot" viewBox="0 0 720 183" width="100%" role="img" aria-label="' + esc(label) + '">'
+    out += '<defs><clipPath id="' + clip + '"><rect x="56" y="12" width="648" height="148"/></clipPath></defs>'
     for ratio in (0, .25, .5, .75, 1):
         yy = y(ratio*maximum)
         out += f'<path d="M56 {yy:.2f} H704" stroke="currentColor" opacity=".16"/><text x="49" y="{yy+4:.2f}" text-anchor="end" font-size="10" fill="currentColor">{ratio*maximum:g}</text>'
+    out += '<g clip-path="url(#' + clip + ')"><g data-history-plot="">'
     for row in data["rows"]:
         if row[1] in ("battery","unknown"):
             color = "#d97706" if row[1]=="battery" else "#94a3b8"
-            out += f'<path d="M{x(row[0]):.2f} 12 V160" stroke="{color}" opacity=".22"/>'
+            out += f'<path d="M{x(row[0]):.2f} 12 V160" stroke="{color}" opacity=".22" vector-effect="non-scaling-stroke"/>'
     for segment in history_segments(data,metric):
         if len(segment)==1:
             at,val=segment[0]
-            out += f'<circle cx="{x(at):.2f}" cy="{y(val):.2f}" r="2.5" fill="#36c5ad"/>'
+            out += f'<ellipse cx="{x(at):.2f}" cy="{y(val):.2f}" rx="2.5" ry="2.5" fill="#36c5ad"/>'
         else:
             points = " ".join(f"{x(at):.2f},{y(val):.2f}" for at,val in segment)
-            out += '<polyline points="'+points+'" fill="none" stroke="#36c5ad" stroke-width="2" stroke-linejoin="round"/>'
-    out += '<text x="56" y="177" font-size="11" fill="currentColor">Start</text><text x="704" y="177" text-anchor="end" font-size="11" fill="currentColor">End</text></svg>'
+            out += '<polyline points="'+points+'" fill="none" stroke="#36c5ad" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>'
+    out += '</g></g><text data-history-edge="start" x="56" y="177" font-size="10" fill="currentColor">Start</text><text data-history-edge="end" x="704" y="177" text-anchor="end" font-size="10" fill="currentColor">End</text></svg>'
     return out
 
 
@@ -2233,6 +2236,49 @@ small,.small{font-size:11px}
 section.error{border-color:var(--danger)}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}
 .summary-grid{grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:10px}
+.dashboard-primary{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);gap:12px;align-items:start;margin-bottom:12px}
+.dashboard-primary>div{min-width:0}
+.dashboard-primary .ups-grid{grid-template-columns:repeat(auto-fit,minmax(min(270px,100%),1fr))}
+.dashboard-primary #dashboard-nodes{margin:0}
+.dashboard-primary .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+.dashboard-secondary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start}
+.dashboard-secondary>section{min-width:0}
+.dashboard-secondary #power-topology{grid-column:1/-1}
+.operation-card{border:1px solid var(--line);border-radius:7px;padding:10px;margin:8px 0}
+.operation-counts{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0;font-size:12px}
+.operation-counts span{padding:4px 8px;background:var(--field);border:1px solid var(--line);border-radius:5px}
+.operation-card .settingsrow{align-items:flex-start;overflow-wrap:anywhere}
+.operation-card .settingsrow>div{min-width:0;flex:1}
+.operation-card .settingsrow strong{flex-shrink:0;max-width:45%;text-align:right}
+.dependency-node-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:8px}
+.dependency-node{padding:10px;border:1px solid var(--line);border-radius:6px;min-width:0;overflow-wrap:anywhere}
+.dependency-feeds{display:flex;flex-wrap:wrap;gap:5px;margin:6px 0}
+.dependency-feed{padding:3px 6px;border-radius:4px;border:1px solid var(--line);font-size:11px;background:var(--field);overflow-wrap:anywhere}
+.dependency-feed.good{border-color:var(--accent)}
+.dependency-feed.warn{border-color:var(--warning)}
+.dependency-feed.critical{border-color:var(--danger)}
+.dependency-flow{font-size:11px;color:var(--mut);margin:6px 0}
+.stage-preview{list-style:none;padding:0;margin:10px 0}
+.stage-preview li{display:flex;gap:12px;padding:9px 0;border-bottom:1px solid var(--line);align-items:flex-start}
+.stage-number{display:grid;place-items:center;flex:0 0 30px;height:30px;background:var(--soft);color:var(--accent);border:1px solid var(--line);border-radius:6px;font-weight:650}
+.stage-nodes{display:flex;flex-wrap:wrap;gap:5px;margin-top:5px}
+.stage-nodes span{padding:3px 6px;border:1px solid var(--line);border-radius:5px;overflow-wrap:anywhere}
+
+.history-card-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(310px,100%),1fr));gap:12px}
+.history-ranges{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}
+.history-ranges a{display:inline-flex;align-items:center;padding:6px 10px;border:1px solid var(--line);border-radius:6px;background:var(--field);font-size:12px}
+.history-ranges a[aria-current=page]{color:var(--accent);border-color:var(--accent);background:var(--soft);font-weight:650}
+.history-chart-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.history-chart-grid section{min-width:0;margin:0}
+.history-zoom-controls{display:flex;gap:12px;align-items:end;flex-wrap:wrap;margin:12px 0}
+.history-zoom-controls[hidden]{display:none}
+.history-zoom-controls label{margin:0}
+.history-zoom-controls .history-pan{flex:1;min-width:150px}
+.history-zoom-controls input[type=range]{width:100%;margin:0;accent-color:var(--accent)}
+.history-zoom-controls select,.history-zoom-controls button{margin:0}
+.history-viewport{font-variant-numeric:tabular-nums}
+@media(max-width:1050px){.dashboard-primary{grid-template-columns:minmax(0,1fr)}.dashboard-primary .stats{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media(max-width:720px){.dashboard-secondary,.history-chart-grid{grid-template-columns:minmax(0,1fr)}.dashboard-primary .stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .tile{padding:10px 13px;background:var(--panel);border:1px solid var(--line);border-radius:7px;min-width:0}
 .metric{font-size:21px;font-weight:660;margin:3px 0}
 .row,.actions,.toolbar,.panelhead{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
@@ -2367,6 +2413,11 @@ main{padding:12px}
 .settings-grid .settingsrow span{min-width:0}
 
 .settings-grid .settings-caption{margin-bottom:8px}
+.settings-jump{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 12px}
+.settings-jump button{font-size:12px}
+.settings-grid>div>section:focus{outline:2px solid var(--accent);outline-offset:2px}
+.settings-grid .settings-note{font-size:12px;color:var(--mut);margin:8px 0}
+.settings-grid .maintenance-block{border-top:1px solid var(--line);padding-top:10px;margin-top:10px}
 
 @media(max-width:760px){.settings-grid{grid-template-columns:minmax(0,1fr)}
 }
@@ -3076,19 +3127,28 @@ def dashboard_nodes(s):
 def power_topology(s):
     if not s.get("ups") or not s.get("nodes"):
         return ""
-    out = '<section id="power-topology"><h2>Power dependencies</h2><p class="muted">Configured UPS feeds and live power state; unknown readings are not evidence of utility.</p>'
-    out += '<div class="grid topology-grid">'
+    out = '<section id="power-topology"><div class="panelhead"><h2>Power dependencies</h2><a href="#nodes">Manage assignments</a></div>'
+    out += '<p class="muted">Configured trigger feeds, not a physical cabling diagram. Unknown readings are not evidence of utility.</p><div class="grid topology-grid">'
     for u in s["ups"]:
         out += '<div class="tile"><strong>' + esc(u["name"]) + '</strong><small>' + esc(u["ip"]) + '</small><div class="state muted" id="topology-ups-' + esc(u["ip"]) + '">Unknown</div></div>'
     out += '</div>'
     for group in topology_groups(s):
-        out += '<div class="dashboard-group"><h3>' + esc(group["name"] or "Standalone") + '</h3><div class="grid topology-grid">'
-        for n in group["nodes"]:
-            feeds = ", ".join(u["name"] for u in topology_feeds(s, n)) or "None configured"
-            mode = "AND · all feeds" if n.get("ups_policy", "any") == "all" else "OR · any feed"
-            out += '<div class="tile"><small>' + esc(feeds) + ' ↓</small><strong>' + esc(n["name"]) + '</strong><small>' + esc(mode) + '</small></div>'
+        out += '<div class="dashboard-group"><div class="panelhead"><h3>' + esc(group["name"] or "Standalone") + '</h3><small>' + esc(group["mode"].title()) + ' · ' + str(len(group["nodes"])) + ' nodes</small></div><div class="dependency-node-grid">'
+        for node in group["nodes"]:
+            feeds = topology_feeds(s, node)
+            mode = "AND · all feeds" if node.get("ups_policy", "any") == "all" else "OR · any feed"
+            policy = {"disabled":"Monitor-only", "custom":"Custom thresholds", "global":"Default thresholds"}.get(node.get("policy_mode","global"),"Policy unknown")
+            stage = effective_stage(s,node)
+            out += '<article class="dependency-node"><strong>' + esc(node["name"]) + '</strong><small> · ' + esc(node["ip"]) + '</small><div class="dependency-feeds">'
+            for feed in feeds:
+                out += '<span class="dependency-feed muted" data-topology-feed="' + esc(feed["ip"]) + '" title="Unknown">' + esc(feed["name"]) + '</span>'
+            if not feeds:
+                out += '<span class="muted">None configured</span>'
+            out += '</div><div class="dependency-flow">↓ ' + esc(mode) + ' · ' + esc("Selected feeds" if node.get("ups_ips") else "All configured UPS devices") + '</div>'
+            out += '<small>' + esc(policy) + ' · ' + esc("Controller host · last" if stage == 9 else "Stage " + str(stage)) + '</small></article>'
         out += '</div></div>'
-    return out + '</section>'
+    return out + '<small>Monitor-only members of an active coordinated cluster may still be included in group shutdown. Feed colors report observations, not shutdown authorization.</small></section>'
+
 
 
 # BEGIN MODULE stages.py
@@ -3118,8 +3178,12 @@ def stage_batches(config, nodes):
 def render_shutdown_preview(s):
     plan = shutdown_preview(s)
     out = '<section><h2>Shutdown order preview</h2><p class="muted">Stages run in order within a single triggered batch. Each stage waits for delivery results, not physical poweroff. Independently triggered scopes can start at different times. Failed delivery does not prevent later targets from receiving shutdown; coordinated guest barriers remain enforced. Native emergency cluster shutdown bypasses stages.</p>'
+    out += '<ol class="stage-preview">'
     for stage, nodes in stage_batches(s, s.get("nodes", [])):
-        out += '<div class="settingsrow"><strong>' + ("Controller host · last" if stage == 9 else "Stage " + str(stage)) + '</strong><span>' + esc(", ".join(n["name"] for n in nodes)) + '</span></div>'
+        title = "Controller host · last" if stage == 9 else "Stage " + str(stage)
+        out += '<li><span class="stage-number" aria-hidden="true">' + str(stage) + '</span><div><strong>' + title + '</strong><div class="stage-nodes">'
+        out += ''.join('<span>' + esc(n["name"]) + '</span>' for n in nodes) + '</div></div></li>'
+    out += '</ol>'
     for g in plan["coordinated"]:
         normal = [n["name"] for n in g["nodes"] if not n.get("late_guests")]
         late = [n["name"] for n in g["nodes"] if n.get("late_guests")]
@@ -3168,12 +3232,27 @@ def browser_update_panel(csrf, s):
     return out + '<p class="muted">Signed update not available. The trusted console must provision the maintenance service, owner public key and staged release.</p><button disabled type="button">Update UPS Control</button>'
 
 
+HISTORY_RANGE_OPTIONS = ((1,"1 hour"),(6,"6 hours"),(24,"24 hours"),(168,"7 days"),
+                         (336,"14 days"),(720,"30 days"),(2160,"90 days"))
+
+
+def history_range_links(address, selected=None, timeline=False):
+    route = "/pveups-history-events" if timeline else "/pveups-history-view"
+    out = '<div class="history-ranges" role="navigation" aria-label="History range">'
+    for hours, label in HISTORY_RANGE_OPTIONS:
+        query = urllib.parse.urlencode(dict(ip=address, hours=hours))
+        current = ' aria-current="page"' if hours == selected else ''
+        out += '<a href="' + route + '?' + esc(query) + '"' + current + '>' + label + '</a>'
+    return out + '</div>'
+
+
 def history_page(data, hours):
     import datetime
     def utc(at):
         return datetime.datetime.fromtimestamp(at, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     query = urllib.parse.urlencode(dict(ip=data["address"],hours=hours))
     out = '<div class="toolbar"><h1>UPS history · '+esc(data["address"])+'</h1><div class="actions"><a href="/#history">Back to history</a> <a href="/pveups-history?'+esc(query)+'">Export CSV</a> <a href="/pveups-history-events?'+esc(query)+'">Recorded timeline</a></div></div>'
+    out += history_range_links(data["address"], hours)
     out += '<section><p>'+esc(utc(data["start"]))+' — '+esc(utc(data["end"]))+'</p><p class="muted">Observed samples only. Amber markers = on battery; grey = unknown. Blank sections are missing data, not utility power. Longer windows are downsampled.</p>'
     diag=data.get("diagnostics")
     if diag:
@@ -3186,10 +3265,14 @@ def history_page(data, hours):
         out += '<p>Estimated retention at recent observed rate: '+esc(estimate)+' · Dropped samples (current monitor session): '+esc(dropped)+'</p>'
     if not data["rows"]:
         return wrap(out+'<p>No samples in this window.</p></section>',"UPS history")
-    out += '</section>'
+    out += '<div id="history-zoom" class="history-zoom-controls" data-start="' + str(data["start"]) + '" data-end="' + str(data["end"]) + '" hidden>'
+    out += '<label>Zoom<select id="history-scale"><option value="1">Full range</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select></label>'
+    out += '<label class="history-pan">Position<input id="history-pan" type="range" min="0" max="1000" value="1000" disabled></label>'
+    out += '<button type="button" id="history-reset" class="secondary">Reset zoom</button></div><p class="history-viewport muted" id="history-viewport" role="status"></p>'
+    out += '<p class="muted">Zoom uses loaded, possibly downsampled observations. Select a shorter time range for higher detail.</p></section><div class="history-chart-grid">'
     for index,title,maximum in ((2,"Battery charge (%)",100),(3,"Runtime (minutes)",max(10,max((r[3] or 0 for r in data["rows"]),default=0))),(4,"Load (%)",max(100,max((r[4] or 0 for r in data["rows"]),default=0))),(5,"Input voltage (V)",max(250,max((r[5] or 0 for r in data["rows"]),default=0)))):
         out += '<section><h2>'+title+'</h2>'+history_svg(data,index,maximum,title)+'</section>'
-    return wrap(out,"UPS history")
+    return wrap(out+'</div>',"UPS history").replace('</head>','<script src="/history.js" defer></script></head>',1)
 
 
 def history_events_page(data,hours):
@@ -3198,6 +3281,7 @@ def history_events_page(data,hours):
         return datetime.datetime.fromtimestamp(at,datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     query=urllib.parse.urlencode(dict(ip=data["address"],hours=hours))
     out='<div class="toolbar"><h1>Recorded power timeline · '+esc(data["address"])+'</h1><a href="/pveups-history-view?'+esc(query)+'">Back to graphs</a></div><section>'
+    out+=history_range_links(data["address"],hours,timeline=True)
     out+='<p>'+esc(utc(data["start"]))+' — '+esc(utc(data["end"]))+'</p><p class="muted">Retained observations, not exact outage start/end times or a replay of shutdown decisions. Data gaps and unavailable readings do not prove recovery.</p>'
     if data["truncated"]:
         out+='<p class="warn">First 512 recorded changes shown. Use a shorter history range for more detail.</p>'
@@ -3238,13 +3322,17 @@ def history_panel(s):
     if not s.get("policy", {}).get("history_days"):
         return out + '<p>History recording is disabled. Enable retention in Settings → Monitoring preferences.</p></section></div>'
     out += '<p class="muted">Samples are collected once per minute and on power-source changes. Retention is capped at 6,000,000 samples across all UPS devices (14-day baseline for 20 UPS units). Exports contain bounded, downsampled readings, not interpolated data.</p>'
+    out += '<div class="history-card-grid">'
     for u in s.get("ups", []):
-        out += '<h3>' + esc(u["name"]) + '</h3><div class="actions">'
-        for hours,label in ((1,"1 hour"),(6,"6 hours"),(24,"24 hours"),(168,"7 days"),(336,"14 days"),(720,"30 days"),(2160,"90 days")):
-            query = urllib.parse.urlencode({"ip":u["ip"],"hours":hours})
-            out += '<a href="/pveups-history-view?' + esc(query) + '">' + label + ' graph</a> '
-        out += '</div>'
-    return out + "</section></div>"
+        out += '<article class="tile"><h3>' + esc(u["name"]) + '</h3><small>' + esc(u["ip"]) + '</small>'
+        out += history_range_links(u["ip"])
+        query = urllib.parse.urlencode(dict(ip=u["ip"],hours=336))
+        out += '<div class="actions"><a href="/pveups-history-events?' + esc(query) + '">14-day timeline</a>'
+        out += '<a href="/pveups-history?' + esc(query) + '">14-day CSV</a></div></article>'
+    if not s.get("ups"):
+        out += '<p class="muted">No UPS devices configured.</p>'
+    return out + "</div></section></div>"
+
 
 
 def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
@@ -3306,13 +3394,15 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + "</div></div></div>"
     )
     out += (
-        '<div class="grid ups-grid" id="local-live-telemetry" aria-live="polite"></div><p class="muted small" id="local-telemetry-note">Loading live readings…</p>'
+        '<div class="dashboard-primary"><div><div class="panelhead"><h2>UPS devices</h2><a href="#ups">Manage UPS</a></div>'
+        '<div class="grid ups-grid" id="local-live-telemetry" aria-live="polite"></div><p class="muted small" id="local-telemetry-note">Loading live readings…</p></div><div>'
     )
-    out += dashboard_nodes(s)
-    out += power_topology(s)
+    out += dashboard_nodes(s) + '</div></div>'
+    out += '<div class="dashboard-secondary">'
     out += '<section><h2>Shutdown operation status</h2><div id="operation-progress" aria-live="polite">No recent operation loaded.</div><small class="muted">Accepted is not proof of physical poweroff. A running record may survive interruption; check timestamps and host console.</small></section>'
     out += '<section><h2>Shutdown timing diagnostics</h2><div id="deadline-diagnostics" aria-live="polite">Waiting for retained timing evidence.</div><small class="muted">Estimates from the last valid decision, not authorization or guaranteed battery life. Readiness, cluster checks and new samples may shorten dispatch time.</small><p id="startup-reconciliation" class="muted small"></p></section>'
     out += '<section><h2>Operational health</h2><p id="receiver-health">Waiting for scheduled receiver checks.</p><p id="incident-storage-health" role="status">Checking incident storage capacity.</p><small class="muted">UPS data is checked continuously. Receiver checks are read-only and scheduled when utility is stable. Authorization alone does not prove readiness.</small></section>'
+    out += power_topology(s) + '</div>'
     out += (
         '<section><div class="panelhead"><h2>Shutdown protection</h2><span id="dashboard-protection" class="badge">'
         + ("Enabled" if enabled else "Off")
@@ -3574,7 +3664,11 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + form(csrf, "testing_history", "", "Manual test history", "secondary", True),
     )
     out += history_panel(s)
-    out += '<div data-page="settings" id="settings"><div class="toolbar"><h1>Settings</h1></div><div class="settings-grid">'
+    out += '<div data-page="settings" id="settings"><div class="toolbar"><h1>Settings</h1></div>'
+    out += '<p class="muted">Local appliance configuration. Changes to monitoring preferences and inventory may disarm protection; review status after saving.</p><div class="settings-jump" aria-label="Settings sections">'
+    for target,label in (("network","Network"),("security","Security"),("monitoring","Monitoring"),("notifications","Notifications"),("backups","Backup &amp; updates")):
+        out += '<button type="button" class="secondary" data-settings-jump="' + target + '">' + label + '</button>'
+    out += '</div><div class="settings-grid">'
     out += '<div data-settings-tile="network">'
     st = s["settings"]
     selected = st["interface"] + "|" + st["bind"]
@@ -3658,10 +3752,10 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out += (
         '<div data-settings-tile="backups" id="backups"><section><h2>Backup &amp; updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.3</strong></div><div class="settingsrow"><span>Update source</span><strong>Verified signed staging / console</strong></div>'
         + browser_update_panel(csrf, s)
-        + '<h3>Private local backups</h3>'
+        + '<div class="maintenance-block"><h3>Private local backups</h3><p class="settings-note">Root-only backups contain private configuration. Export and reviewed policy restore require the trusted VM console. Never restore power authorization from a backup.</p>'
         + form(csrf, "backup", "", "Create backup", "", True)
         + form(csrf, "backups", "", "List backups", "secondary", True)
-        + "</section></div></div></div>"
+        + "</div></section></div></div></div>"
     )
     out += '<dialog id="ui-dialog" aria-labelledby="ui-dialog-title"><div class="panelhead"><h2 id="ui-dialog-title">Settings</h2><button class="dialog-close" id="ui-dialog-close" type="button" aria-label="Close dialog">Close</button></div><div id="ui-dialog-slot"></div></dialog>'
     out += (
@@ -3837,6 +3931,10 @@ function render(d){
  for(const u of d.ups){
   const known=Object.prototype.hasOwnProperty.call(readings,u.ip),r=fresh?readings[u.ip]:null,m=r?(metrics[u.ip]||{}):{},st=status(r,fresh,d.monitor,known);
   const topo=document.getElementById("topology-ups-"+u.ip);if(topo){topo.textContent=st[0];topo.className="state "+st[1];}
+  for(const chip of document.querySelectorAll('[data-topology-feed]')){
+   if(chip.dataset.topologyFeed!==u.ip)continue;
+   chip.className='dependency-feed '+st[1];chip.title=st[0];chip.setAttribute('aria-label',chip.textContent+' · '+st[0]);
+  }
   if(r)online++;
   const box=document.createElement('article');box.className='tile ups-card '+st[1];live.appendChild(box);
   const head=document.createElement('div');head.className='panelhead';box.appendChild(head);
@@ -3887,7 +3985,41 @@ function render(d){
  const startup=t.startup_reconciliation;
  set('startup-reconciliation',d.monitor&&startup&&Number.isFinite(startup.elapsed_ms)?'Last startup evidence reconciliation: '+(startup.elapsed_ms/1000).toFixed(3)+' s · '+timeText(startup.at):'Startup reconciliation timing unavailable.');
  const ops=document.getElementById('operation-progress');
- if(ops){ops.replaceChildren();const j=d.manual_job;if(j&&!['idle','disabled'].includes(j.state)){add(ops,'h3','Manual worker · '+String(j.state).replaceAll('_',' '));add(ops,'p',(j.target||'')+' · '+timeText(j.at)+' · completion is not physical verification','muted');}for(const [label,op] of [['Manual',t.manual_operation],['Automatic',t.automatic_operation]]){if(!op)continue;add(ops,'h3',label+' · '+(op.status==='running'?'Last reported running':op.status||'Latest incident')+' · '+timeText(op.updated||op.at));for(const [a,n] of Object.entries(op.nodes||{})){const row=add(ops,'div','','settingsrow');add(row,'span',(n.name||a)+' · '+a);add(row,'strong',String(n.state||'unknown').replaceAll('_',' '));const raw=typeof n.result==='string'?n.result:'';const labels=[['receiver request lock busy','Receiver request lock busy'],['receiver recorded an uncertain outcome','Receiver recorded an uncertain outcome'],['receiver rejected request','Receiver rejected request; inspect clock, ledger and policy'],['SSH transport failed or timed out','SSH transport failed or timed out'],['capability or SSH unavailable','Readiness check failed'],['shutdown request deadline expired','Request deadline expired'],['coordinated preflight failed','Coordinated preflight failed'],['guest shutdown incomplete','Guest verification incomplete'],['physical poweroff unverified','Accepted; physical poweroff unverified']];const diagnostic=labels.find(([key])=>raw.includes(key));if(diagnostic||n.state==='uncertain'){const details=add(ops,'p',diagnostic?diagnostic[1]:'Delivery outcome uncertain','muted small');if(n.state==='uncertain')add(details,'span',' — verify independently; no automatic retry.');}}}if(!ops.children.length)add(ops,'p','No recent operation loaded.','muted');}
+ if(ops){
+  ops.replaceChildren();
+  const j=d.manual_job;
+  if(j&&!['idle','disabled'].includes(j.state)){
+   add(ops,'h3','Manual worker · '+String(j.state).replaceAll('_',' '));
+   add(ops,'p',(j.target||'')+' · '+timeText(j.at)+' · completion is not physical verification','muted');
+  }
+  const labels=[['receiver request lock busy','Receiver request lock busy'],['receiver recorded an uncertain outcome','Receiver recorded an uncertain outcome'],['receiver rejected request','Receiver rejected request; inspect clock, ledger and policy'],['SSH transport failed or timed out','SSH transport failed or timed out'],['capability or SSH unavailable','Readiness check failed'],['shutdown request deadline expired','Request deadline expired'],['coordinated preflight failed','Coordinated preflight failed'],['guest shutdown incomplete','Guest verification incomplete'],['physical poweroff unverified','Accepted; physical poweroff unverified']];
+  for(const [label,op] of [['Manual',t.manual_operation],['Automatic',t.automatic_operation]]){
+   if(!op)continue;
+   const card=add(ops,'div','','operation-card');
+   add(card,'h3',label+' · '+(op.status==='running'?'Last reported running':String(op.status||'Latest incident').replaceAll('_',' '))+' · '+timeText(op.updated||op.at));
+   const entries=Object.entries(op.nodes||{});
+   const counts=Object.create(null);
+   for(const [,n] of entries){const state=String(n.state||'unknown');counts[state]=(counts[state]||0)+1;}
+   const summary=add(card,'div','','operation-counts');
+   for(const [state,count] of Object.entries(counts))add(summary,'span',count+' '+state.replaceAll('_',' '));
+   for(const [a,n] of entries){
+    const row=add(card,'div','','settingsrow');
+    const identity=add(row,'div','');
+    add(identity,'span',(n.name||a)+' · '+a);
+    const state=String(n.state||'unknown');
+    const raw=typeof n.result==='string'?n.result:'';
+    const diagnostic=labels.find(([key])=>raw.includes(key));
+    if(diagnostic||state==='uncertain'){
+     const details=add(identity,'p',diagnostic?diagnostic[1]:'Delivery outcome uncertain','muted small');
+     if(state==='uncertain')add(details,'span',' — verify independently; no automatic retry.');
+    }
+    const color=state==='accepted'?'good':['uncertain','expired','readiness_failed','preflight_failed','guest_barrier_failed','not_sent'].includes(state)?'warn':'muted';
+    add(row,'strong',state.replaceAll('_',' '),color);
+   }
+   if(!entries.length)add(card,'p','No target records available.','muted');
+  }
+  if(!ops.children.length)add(ops,'p','No recent operation loaded.','muted');
+ }
  set('online-count',online+' / '+d.ups.length);set('monitor-mode',d.monitor?'Active':'Stopped');
  note.textContent=d.monitor?'Poll interval '+d.poll+' s · Dashboard refresh 5 s · Last poll '+(fresh?timeText(t.at):Number.isFinite(age)?'stale / clock anomaly ('+age.toFixed(1)+' s)':'waiting for valid telemetry'):'Monitoring stopped. Start UPS monitoring to see live data.';
 }
@@ -3913,11 +4045,18 @@ async function refresh(force=false){
  finally{refreshPending=null;if(refreshButton)refreshButton.disabled=false;if(live)refreshTimer=setTimeout(refresh,5000);}
 }
 document.addEventListener('click',e=>{
+ const jump=e.target.closest('[data-settings-jump]');
+ if(jump){
+  const tile=Array.from(document.querySelectorAll('[data-settings-tile]')).find(x=>x.dataset.settingsTile===jump.dataset.settingsJump);
+  const section=tile?.querySelector('section');
+  if(section){section.tabIndex=-1;section.focus({preventScroll:true});section.scrollIntoView({block:'start'});}
+ }
  const b=e.target.closest('#ups-refresh,[data-dialog^="details-"]');
  if(b)refresh(true);
 });
 if(live)refresh();
-document.addEventListener('visibilitychange',()=>{if(document.hidden&&last)render({...last,telemetry:{}})});
+window.addEventListener('hashchange',()=>{if(!location.hash||['#dashboard','#ups'].includes(location.hash))refresh()});
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&last)render({...last,telemetry:{}});else if(!document.hidden)refresh()});
 for(const button of document.querySelectorAll('button[data-local-probe]')){
  const form=button.form;if(!form)continue;
  form.addEventListener('submit',async event=>{
@@ -3943,6 +4082,35 @@ const root=document.documentElement;
 function apply(theme){root.dataset.theme=theme==='light'?'light':'dark';try{localStorage.setItem('pveups-theme',root.dataset.theme)}catch{};const b=document.getElementById('theme-toggle');if(b){b.textContent=root.dataset.theme==='dark'?'☀ Light':'☾ Dark';b.setAttribute('aria-label','Switch to '+(root.dataset.theme==='dark'?'light':'dark')+' theme');}}
 try{apply(localStorage.getItem('pveups-theme')||'dark')}catch{apply('dark')}
 document.addEventListener('DOMContentLoaded',()=>{apply(root.dataset.theme||'dark');const b=document.getElementById('theme-toggle');if(b)b.addEventListener('click',()=>apply(root.dataset.theme==='dark'?'light':'dark'));});
+})();"""
+UI_HISTORY_JS = r"""(function(){
+'use strict';
+const controls=document.getElementById('history-zoom'),scale=document.getElementById('history-scale'),pan=document.getElementById('history-pan'),reset=document.getElementById('history-reset'),status=document.getElementById('history-viewport');
+if(!controls||!scale||!pan||!reset||!status)return;
+const start=Number(controls.dataset.start),end=Number(controls.dataset.end),span=end-start;
+if(!Number.isFinite(span)||span<=0||!Number.isFinite(start)||!Number.isFinite(end))return;
+const plots=Array.from(document.querySelectorAll('.history-plot'));
+if(!plots.length)return;
+const utc=t=>new Date(t*1000).toISOString().slice(0,16).replace('T',' ')+' UTC';
+function render(){
+ const factor=[1,2,4,8].includes(Number(scale.value))?Number(scale.value):1;
+ const pos=Math.max(0,Math.min(1,Number(pan.value)/1000));
+ const fraction=(1-1/factor)*pos,first=start+span*fraction,last=first+span/factor;
+ const left=56+648*fraction;
+ for(const svg of plots){
+  const plot=svg.querySelector('[data-history-plot]');
+  if(!plot)continue;
+  plot.setAttribute('transform','translate('+(56-factor*left)+' 0) scale('+factor+' 1)');
+  for(const dot of plot.querySelectorAll('ellipse'))dot.setAttribute('rx',String(2.5/factor));
+  const a=svg.querySelector('[data-history-edge="start"]'),b=svg.querySelector('[data-history-edge="end"]');
+  if(a)a.textContent=utc(first);if(b)b.textContent=utc(last);
+ }
+ pan.disabled=factor===1;pan.setAttribute('aria-valuetext',utc(first)+' to '+utc(last));
+ status.textContent='Visible range: '+utc(first)+' — '+utc(last);
+}
+scale.addEventListener('change',render);pan.addEventListener('input',render);
+reset.addEventListener('click',()=>{scale.value='1';pan.value='1000';render()});
+controls.hidden=false;render();
 })();"""
 UI_LOG_JS = r"""(function(){
 'use strict';
@@ -4472,7 +4640,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
             return
-        if self.path in ("/appearance.js", "/layout.js", "/events.js"):
+        if self.path in ("/appearance.js", "/layout.js", "/events.js", "/history.js"):
             if not self.valid_host():
                 return self.send("Invalid Host", 400)
             if self.path != "/appearance.js":
@@ -4480,7 +4648,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if not csrf or initial:
                     return self.send("Unauthorized", 401)
             payload = (
-                {"/appearance.js": UI_THEME_JS, "/layout.js": UI_LAYOUT_JS, "/events.js": UI_LOG_JS}[
+                {"/appearance.js": UI_THEME_JS, "/layout.js": UI_LAYOUT_JS, "/events.js": UI_LOG_JS, "/history.js": UI_HISTORY_JS}[
                     self.path
                 ]
             ).encode("utf-8")
