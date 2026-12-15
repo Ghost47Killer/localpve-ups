@@ -74,6 +74,34 @@ class Release(unittest.TestCase):
         w.perform("password", {"current":"password","new":"new secure password","repeat":"new secure password"})
         w.set_password.assert_called_once_with("new secure password")
 
+    def test_browser_update_requires_password_revision_fresh_utility_and_fixed_service(self):
+        import time
+        candidate = dict(state="ready", commit="a"*40, sequence=4, version="1.0.3", candidate="a"*40+":4")
+        self.stub(w, "browser_update_info", return_value=candidate)
+        self.d["generation"] = "current"
+        w.monitor_command.return_value = json.dumps(dict(generation="current", at=time.time(), readings={ups["ip"]: utility}))
+        fields = dict(revision=self.d["revision"], confirm="yes", current="password", candidate=candidate["candidate"])
+        for changed in (dict(revision="stale"), dict(confirm="no"), dict(candidate="other")):
+            with self.assertRaises(ValueError):
+                w.perform("browser_update", dict(fields, **changed))
+        w.check_password.return_value = False
+        with self.assertRaises(ValueError):
+            w.perform("browser_update", fields)
+        w.check_password.return_value = True
+        self.d["protection"] = True
+        with self.assertRaises(ValueError):
+            w.perform("browser_update", fields)
+        self.d["protection"] = False
+        w.monitor_command.return_value = json.dumps(dict(generation="current", at=time.time(), readings={ups["ip"]: battery}))
+        with self.assertRaises(ValueError):
+            w.perform("browser_update", fields)
+        w.monitor_command.return_value = json.dumps(dict(generation="current", at=time.time(), readings={ups["ip"]: utility}))
+        result = w.perform("browser_update", fields)
+        self.assertIn("Verified update requested", result)
+        self.assertEqual(w.cmd.call_args_list[-1].args[0], ["systemctl", "start", "--no-block", "pveups-browser-update.service"])
+        self.assertEqual(w.cmd.call_args_list[-2].args[0][3], "authorize")
+        self.assertNotEqual(self.d["revision"], fields["revision"])
+
     def test_prompts(self):
         w.cmd.return_value = json.dumps(
             [

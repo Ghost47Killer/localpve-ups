@@ -21,6 +21,7 @@ import re
 import secrets
 import socket
 import ssl
+import stat
 import struct
 import subprocess as sp
 import sys
@@ -964,6 +965,66 @@ def save_node_assignments(d, f):
     return "Node assignments saved together. Automatic protection is off; review and enable it again."
 
 
+BROWSER_UPDATE_SERVICE = "pveups-browser-update.service"
+
+
+def browser_update_info():
+    # A browser cannot provision the trust anchor, installer or systemd unit.
+    # The trusted console must install these root-owned files independently.
+    paths = (LIB / "pveups-browser-update.py", LIB / "pveups-verify-release.py",
+             Path("/etc/systemd/system") / BROWSER_UPDATE_SERVICE)
+    try:
+        for path in paths:
+            st = path.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022 or st.st_nlink != 1:
+                return dict(state="unavailable")
+        data = json.loads(cmd(["/usr/bin/python3", "-I", str(paths[0]), "status"], timeout=20))
+        state = data.get("state")
+        if state != "ready":
+            return dict(state=state if state in ("queued", "inspect_console") else "unavailable")
+        commit, sequence, version = data["commit"], data["sequence"], data["version"]
+        if (not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit)
+                or type(sequence) is not int or not 0 < sequence < 2**63
+                or not isinstance(version, str) or not re.fullmatch(r"[1-9][0-9]{0,3}\.[0-9]{1,4}\.[0-9]{1,4}", version)
+                or data.get("candidate") != commit + ":" + str(sequence)):
+            return dict(state="unavailable")
+        return dict(state="ready", commit=commit, sequence=sequence, version=version, candidate=data["candidate"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, sp.SubprocessError):
+        return dict(state="unavailable")
+
+
+def request_browser_update(d, f):
+    if not d.get("revision") or f.get("revision") != d["revision"] or f.get("confirm") != "yes":
+        fail("Confirm the current update from the latest Settings page.")
+    if not check_password(f.get("current", ""), auth_record()):
+        fail("Current administrator password required for maintenance.")
+    if d.get("protection") or d.get("authorization"):
+        fail("Disable automatic protection before installing updates.")
+    if not firewall_ok():
+        fail("Restore the managed firewall before maintenance.")
+    candidate = browser_update_info()
+    if candidate.get("state") != "ready" or candidate.get("candidate") != f.get("candidate"):
+        fail("Signed update unavailable or changed. Restage from trusted console.")
+    if d["ups"]:
+        if not active("pveups.service"):
+            fail("Start monitoring and establish utility power before updating.")
+        try:
+            telemetry = json.loads(monitor_command("web-telemetry", timeout=10))
+            valid = (telemetry.get("generation") == d.get("generation")
+                     and 0 <= time.time() - telemetry["at"] < max(25, d["poll"] * 3 + 10)
+                     and all(core().utility_reading(telemetry["readings"].get(u["ip"])) for u in d["ups"]))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, sp.SubprocessError):
+            valid = False
+        if not valid:
+            fail("Every configured UPS must have fresh utility-power readings before updating.")
+    d["revision"] = secrets.token_hex(16)
+    write_config(d)
+    cmd(["/usr/bin/python3", "-I", str(LIB / "pveups-browser-update.py"), "authorize",
+         candidate["candidate"], d["revision"]], timeout=30)
+    cmd(["systemctl", "start", "--no-block", BROWSER_UPDATE_SERVICE])
+    return "Verified update requested. Management will reconnect after maintenance. Inspect the console if unavailable; protection stays off."
+
+
 def perform(action, f):
     # Only this closed dispatch is callable by the separate web account.
     if action != "password" and setup_required(auth_record()):
@@ -972,6 +1033,7 @@ def perform(action, f):
     d = draft()
     if action == "status":
         out = sanitized(d)
+        out["browser_update"] = browser_update_info()
         st = settings()
         out.update(
             monitor=active("pveups.service"),
@@ -987,6 +1049,8 @@ def perform(action, f):
         except (sp.SubprocessError, OSError, ValueError):
             out["telemetry"] = {}
         return out
+    if action == "browser_update":
+        return request_browser_update(d, f)
     if action in ("save_management", "save_ssh"):
         return fresh_save_network(action, d, f)
     if action == "manual_shutdown":
@@ -2292,7 +2356,7 @@ def ui_action_route(action, requested=""):
         ("ups", ("save_ups", "remove_ups")),
         ("nodes", ("save_node", "save_assignments", "remove_node", "enroll", "download_cleanup", "pin", "save_cluster", "remove_cluster", "verify_cluster")),
         ("policy", ("enable_protection", "disable_protection")),
-        ("settings", ("save_management", "save_ssh", "backup", "backups", "password")),
+        ("settings", ("save_management", "save_ssh", "backup", "backups", "password", "browser_update")),
     ]:
         if action in actions:
             return route
@@ -2524,6 +2588,25 @@ def render_shutdown_preview(s):
         out += '<div class="settingsrow"><strong>Controller host · last</strong><span>' + esc(", ".join(n["name"] for n in plan["controller"])) + '</span></div>'
     return out + '</section>'
 
+
+
+def browser_update_panel(csrf, s):
+    update = s.get("browser_update", {})
+    state = update.get("state")
+    out = '<h3>Software update</h3><p class="muted">Only independently signed, console-staged releases are accepted. The browser cannot supply code, URLs or signing keys.</p>'
+    if state == "ready":
+        out += '<div class="settingsrow"><span>Staged version</span><strong>' + esc(update["version"]) + '</strong></div>'
+        out += '<p class="muted">Commit: ' + esc(update["commit"][:12]) + ' · Sequence: ' + esc(str(update["sequence"])) + '</p>'
+        if s.get("protection"):
+            return out + '<p class="warn">Disable automatic protection before updating.</p>'
+        return out + form(csrf, "browser_update", hidden("revision", s.get("revision", "")) + hidden("candidate", update["candidate"])
+                          + field("current", "Current administrator password", "", "password")
+                          + check("confirm", "Install the staged signed release; protection stays off"), "Update UPS Control", "primary")
+    if state == "queued":
+        return out + '<p>Update authorized; reconnect after maintenance.</p>'
+    if state == "inspect_console":
+        return out + '<p class="warn">Prior maintenance requires trusted console inspection. No new update can be started.</p>'
+    return out + '<p class="muted">Signed update not available. The trusted console must provision the maintenance service, owner public key and staged release.</p><button disabled type="button">Update UPS Control</button>'
 
 
 def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
@@ -2932,7 +3015,9 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + '<p class="muted">Dashboard refresh: 5 seconds. Optional voltage and load readings: every 30 seconds. Saving settings preserves monitoring and disables automatic protection.</p></section></div>'
     )
     out += (
-        '<div data-settings-tile="backups" id="backups"><section><h2>Backup &amp; updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.2</strong></div><div class="settingsrow"><span>Update source</span><strong>GitHub main · verified console updates</strong></div><p class="muted">Updates and backup restoration require trusted VM console maintenance. Browser updates are not implemented.</p><h3>Private local backups</h3>'
+        '<div data-settings-tile="backups" id="backups"><section><h2>Backup &amp; updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.2</strong></div><div class="settingsrow"><span>Update source</span><strong>Verified signed staging / console</strong></div>'
+        + browser_update_panel(csrf, s)
+        + '<h3>Private local backups</h3>'
         + form(csrf, "backup", "", "Create backup", "", True)
         + form(csrf, "backups", "", "List backups", "secondary", True)
         + "</section></div></div></div>"

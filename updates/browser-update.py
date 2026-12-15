@@ -127,15 +127,52 @@ def verify_candidate(meta, current, verifier):
     return path, manifest
 
 
+def candidate_token(meta):
+    return meta["commit"] + ":" + str(meta["sequence"])
+
+
+def current_request(meta, config, request, now):
+    if (not isinstance(request, dict) or set(request) != {"candidate", "revision", "at"}
+            or request["candidate"] != candidate_token(meta)
+            or not config.get("revision") or request["revision"] != config["revision"]
+            or config.get("protection") is True or config.get("authorization")
+            or type(request["at"]) not in (int, float) or not 0 <= now - request["at"] <= 120):
+        raise Blocked("Browser authorization expired, changed or unavailable.")
+    return request
+
+
+def operation_state():
+    path = STATE / "operation.json"
+    if not path.exists():
+        return None
+    data = read_json(path)
+    if data.get("state") not in ("running", "failed", "completed"):
+        raise Blocked("Invalid maintenance operation record.")
+    return data["state"]
+
+
+def pending_request():
+    path = STATE / "request.json"
+    if not path.exists():
+        return False
+    data = read_json(path)
+    return type(data.get("at")) in (int, float) and 0 <= time.time() - data["at"] <= 120
+
+
 def status():
     try:
         private_dir(STATE)
+        prior = operation_state()
+        if prior in ("running", "failed"):
+            return dict(state="inspect_console")
+        if pending_request():
+            return dict(state="queued")
         current = installed()
         verifier = load_module(VERIFIER, "trusted_release_verifier")
         meta = read_json(STATE / "candidate.json")
         verify_candidate(meta, current, verifier)
         return dict(state="ready", version=meta["version"], commit=meta["commit"],
-                    sequence=meta["sequence"], candidate=meta["commit"] + ":" + str(meta["sequence"]))
+                    sequence=meta["sequence"], candidate=candidate_token(meta))
     except Exception:
         return dict(state="unavailable")
 
@@ -176,6 +213,8 @@ def stage(source, receipt, commit, run_id):
         raise Blocked("Stage from a normal trusted sudo administrator.")
     private_dir(STATE)
     with maintenance_locks():
+        if operation_state() in ("running", "failed") or pending_request():
+            raise Blocked("Existing maintenance operation needs inspection or completion.")
         current = installed()
         verifier = load_module(VERIFIER, "trusted_release_verifier")
         ci = read_json(receipt)
@@ -189,6 +228,24 @@ def stage(source, receipt, commit, run_id):
         return status()
 
 
+def authorize(candidate, revision):
+    # Invoked only by the root broker, which already holds its mutation lock.
+    # The independent service will re-check the exact authorization.
+    if os.getuid() != 0:
+        raise Blocked("Root broker authorization required.")
+    private_dir(STATE)
+    if operation_state() in ("running", "failed") or pending_request():
+        raise Blocked("An existing maintenance operation must be resolved.")
+    current = installed()
+    verifier = load_module(VERIFIER, "trusted_release_verifier")
+    meta = read_json(STATE / "candidate.json")
+    verify_candidate(meta, current, verifier)
+    config = read_json(CFG / "config.json")
+    request = dict(candidate=candidate, revision=revision, at=time.time())
+    current_request(meta, config, request, time.time())
+    atomic_json(STATE / "request.json", request)
+
+
 def apply():
     if os.getuid() != 0:
         raise Blocked("Fixed maintenance service requires root.")
@@ -198,12 +255,15 @@ def apply():
         verifier = load_module(VERIFIER, "trusted_release_verifier")
         meta = read_json(STATE / "candidate.json")
         path, _ = verify_candidate(meta, current, verifier)
-        # Persist before invoking a signed migration. Never auto-retry an
-        # interrupted installation; the console must inspect managed state.
+        current_request(meta, read_json(CFG / "config.json"),
+                        read_json(STATE / "request.json"), time.time())
+        # Persist before consuming the one-use authorization. An interrupted
+        # or failed update requires console inspection, not automatic replay.
         last = STATE / "operation.json"
-        if last.exists() and read_json(last).get("state") == "running":
-            raise Blocked("Prior update may have been interrupted; inspect from console.")
+        if operation_state() in ("running", "failed"):
+            raise Blocked("Prior update requires inspection from console.")
         atomic_json(last, dict(state="running", version=meta["version"], commit=meta["commit"], at=time.time()))
+        (STATE / "request.json").unlink()
         try:
             migration = load_module(path / "updates/pveups-upgrade.py", "verified_pveups_upgrade")
             migration.upgrade(current["version"], meta["version"], signed_release=meta)
@@ -220,6 +280,9 @@ if __name__ == "__main__":
     subs = parser.add_subparsers(dest="action", required=True)
     subs.add_parser("status")
     subs.add_parser("apply")
+    approve = subs.add_parser("authorize")
+    approve.add_argument("candidate")
+    approve.add_argument("revision")
     prepare = subs.add_parser("stage")
     prepare.add_argument("source", type=Path)
     prepare.add_argument("receipt", type=Path)
@@ -233,6 +296,8 @@ if __name__ == "__main__":
             print(json.dumps(status()))
         elif args.action == "stage":
             print(json.dumps(stage(args.source, args.receipt, args.commit, args.run_id)))
+        elif args.action == "authorize":
+            authorize(args.candidate, args.revision)
         else:
             apply()
     except Exception:
