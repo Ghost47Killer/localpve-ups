@@ -284,15 +284,27 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         page.locator('[data-dashboard-shutdown="cluster:fixture"]').click()
                         expect(confirm).to_contain_text('Second PVE')
                         confirm.get_by_role('button',name='Cancel').click()
+                        expect(confirm).not_to_be_visible()
+                        assert confirm.locator('input[name=review]').input_value()==''
+                        assert confirm.locator('input[name=confirm]').input_value()==''
+                        assert calls.count('manual_shutdown')==1,calls
                         page.locator('nav a[data-nav=protection]').click()
                         page.locator('[data-subnav=nodes]').click()
                         page.locator('[data-shutdown-target="192.0.2.20"]').click()
                         expect(confirm).to_be_visible()
                         confirm.get_by_role('button',name='Cancel').click()
+                        expect(confirm).not_to_be_visible()
+                        assert confirm.locator('input[name=review]').input_value()==''
+                        assert confirm.locator('input[name=confirm]').input_value()==''
+                        assert calls.count('manual_shutdown')==1,calls
                         page.locator('[data-shutdown-target="cluster:fixture"]').click()
                         expect(confirm).to_contain_text('Second PVE')
                         confirm.get_by_role('button',name='Continue').click()
                         confirm.get_by_role('button',name='Cancel').click()
+                        expect(confirm).not_to_be_visible()
+                        assert confirm.locator('input[name=review]').input_value()==''
+                        assert confirm.locator('input[name=confirm]').input_value()==''
+                        assert calls.count('manual_shutdown')==1,calls
                         assert calls.count('manual_shutdown')==1
                         page.locator('nav a[data-nav=testing]').click()
                         panel.locator('select[name=shutdown_target]').select_option('cluster:fixture')

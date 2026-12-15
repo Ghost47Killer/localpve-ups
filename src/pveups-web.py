@@ -1284,6 +1284,14 @@ def history_event_label(row):
 
 # BEGIN MODULE manual_jobs.py
 """Optional fixed-service manual shutdown queue."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import time
 MANUAL_WORKER_SERVICE = "pveups-manual-worker.service"
 MANUAL_WORKER_UNIT = """[Unit]
 Description=UPS Control authorized manual shutdown worker
@@ -2363,7 +2371,11 @@ main{padding:12px}
 .allowlist-row label{flex:1;min-width:0;margin:0}
 .allowlist-row button{flex-shrink:0;margin-bottom:4px}
 #shutdown-dialog [hidden],#allowlist-editor[hidden],label[data-allowlist-raw][hidden]{display:none!important}
-#shutdown-dialog .danger{margin-top:8px}
+#shutdown-dialog form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-areas:"step step" "cancel action";gap:10px;align-items:stretch}
+#shutdown-step{grid-area:step;min-height:3.2em;margin:0}
+#shutdown-dialog form>button{margin:0;min-height:44px;width:100%;white-space:normal}
+#shutdown-cancel{grid-area:cancel}
+#shutdown-next,#shutdown-dialog form>button[type=submit]{grid-area:action}
 #dashboard-nodes{margin:12px 0}
 #dashboard-nodes .node-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:6px}
 #dashboard-nodes .node-mini{display:flex;align-items:center;justify-content:space-between;gap:8px;border:1px solid var(--line);border-radius:6px;padding:8px 10px;min-width:0}
@@ -3885,9 +3897,9 @@ document.addEventListener('click',e=>{
 const shutdownDialog=document.getElementById('shutdown-dialog');
 if(shutdownDialog){
  const opener=document.getElementById('shutdown-open'), target=document.querySelector('[name=shutdown_target]'), cancel=document.getElementById('shutdown-cancel'), form=shutdownDialog.querySelector('form'), submit=form.querySelector('button[type=submit]'), next=document.getElementById('shutdown-next'), step=document.getElementById('shutdown-step');
- let sending=false,trigger=null;
+ let sending=false,trigger=null,reviewedTarget=null;
  function reset(){
-  sending=false;form.reset();form.elements.review.value='';form.elements.confirm.value='';
+  sending=false;reviewedTarget=null;form.reset();form.elements.ip.value='';form.elements.review.value='';form.elements.confirm.value='';
   submit.hidden=true;submit.disabled=true;next.hidden=false;
   step.textContent='Step 1 of 2 — Review the target.';
  }
@@ -3907,16 +3919,31 @@ if(shutdownDialog){
   const button=e.target.closest('[data-shutdown-target],[data-dashboard-shutdown]');
   if(button&&!button.disabled)open(button.dataset.shutdownTarget||button.dataset.dashboardShutdown,button);
  });
- next.addEventListener('click',()=>{
+ next.addEventListener('click',e=>{
+  e.preventDefault();
+  if(!shutdownDialog.open||sending||!form.elements.ip.value)return;
+  reviewedTarget=form.elements.ip.value;
   form.elements.review.value='yes';next.hidden=true;
   submit.hidden=false;submit.disabled=false;
   step.textContent='Step 2 of 2 — Final confirmation: send actual shutdown requests now?';
   cancel.focus();
  });
- cancel.addEventListener('click',()=>shutdownDialog.close());
- shutdownDialog.addEventListener('close',()=>{if(!sending){reset();if(trigger?.isConnected)trigger.focus();}trigger=null;});
+ function cancelShutdown(e){
+  e.preventDefault();
+  if(sending)return;
+  const previous=trigger;
+  trigger=null;reset();shutdownDialog.close();
+  if(previous?.isConnected)previous.focus();
+ }
+ cancel.addEventListener('click',cancelShutdown);
+ shutdownDialog.addEventListener('cancel',cancelShutdown);
+ shutdownDialog.addEventListener('close',()=>{
+  if(shutdownDialog.open||sending)return;
+  const previous=trigger;trigger=null;reset();
+  if(previous?.isConnected)previous.focus();
+ });
  form.addEventListener('submit',e=>{
-  if(!shutdownDialog.open||sending||e.submitter!==submit||form.elements.review.value!=='yes'){e.preventDefault();return;}
+  if(!shutdownDialog.open||sending||e.submitter!==submit||submit.disabled||submit.hidden||form.elements.review.value!=='yes'||!reviewedTarget||form.elements.ip.value!==reviewedTarget){e.preventDefault();return;}
   sending=true;form.elements.confirm.value='yes';submit.disabled=true;
  });
 }

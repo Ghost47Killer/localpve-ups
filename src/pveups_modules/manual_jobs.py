@@ -1,4 +1,12 @@
 """Optional fixed-service manual shutdown queue."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import time
 MANUAL_WORKER_SERVICE = "pveups-manual-worker.service"
 MANUAL_WORKER_UNIT = """[Unit]
 Description=UPS Control authorized manual shutdown worker
