@@ -10,12 +10,14 @@ import re
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE = ROOT / "src/pveups.py"
+WEB = ROOT / "src/pveups-web.py"
 MODULES = ROOT / "src/pveups_modules"
-NAMES = ("decision.py", "delivery.py", "health.py")
+NAMES = ("configuration.py", "decision.py", "delivery.py", "health.py", "state.py", "cluster.py")
+WEB_NAMES = ("topology.py",)
 
 
-def bundled(source):
-    for name in NAMES:
+def bundled(source, names=NAMES):
+    for name in names:
         pattern = r"(?ms)^# BEGIN MODULE " + re.escape(name) + r"\n.*?^# END MODULE " + re.escape(name) + r"\n"
         block = "# BEGIN MODULE " + name + "\n" + (MODULES / name).read_text().rstrip() + "\n# END MODULE " + name + "\n"
         source, count = re.subn(pattern, lambda match: block, source)
@@ -28,10 +30,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    old = CORE.read_text()
-    new = bundled(old)
-    if args.check:
-        if old != new:
-            raise SystemExit("Runtime bundle is stale; run tools/build-modules.py and tools/checksums.py")
-    else:
-        CORE.write_text(new)
+    for path, names in ((CORE, NAMES), (WEB, WEB_NAMES)):
+        old = path.read_text()
+        new = bundled(old, names)
+        if args.check:
+            if old != new:
+                raise SystemExit("Runtime bundle is stale: " + str(path))
+        else:
+            path.write_text(new)

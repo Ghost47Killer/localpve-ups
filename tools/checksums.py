@@ -17,7 +17,7 @@ import base64, zlib
 
 web = Path("src/pveups-web.py")
 encoded = base64.b64encode(zlib.compress(Path("tools/pveups-host-cleanup.sh").read_bytes(), 0))
-source = web.read_text()
+source = builder["bundled"](web.read_text(), builder["WEB_NAMES"])
 start = source.index("CLEANUP = ")
 end = source.index("  # generated cleanup payload", start)
 web.write_text(

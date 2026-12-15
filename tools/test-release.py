@@ -659,8 +659,22 @@ class Release(unittest.TestCase):
         builder = runpy.run_path("tools/build-modules.py")
         source = Path("src/pveups.py").read_text()
         self.assertEqual(builder["bundled"](source), source)
-        for name in ("decision", "delivery", "health"):
+        web_source = Path("src/pveups-web.py").read_text()
+        self.assertEqual(builder["bundled"](web_source, builder["WEB_NAMES"]), web_source)
+        for name in ("configuration", "decision", "delivery", "health", "state", "cluster", "topology"):
             module("src/pveups_modules/" + name)
+
+    def test_topology_uses_configured_feeds_and_cluster_groups(self):
+        a = dict(node, cluster="lab", ups_ips=[ups["ip"]], ups_policy="all")
+        b = dict(node, ip="192.0.2.31", cluster="", local=True)
+        s = dict(ups=[ups, dict(ups, ip="192.0.2.11")], nodes=[a, b],
+                 clusters={"lab": dict(mode="coordinated")})
+        self.assertEqual([u["ip"] for u in w.topology_feeds(s, a)], [ups["ip"]])
+        plan = w.shutdown_preview(s)
+        self.assertEqual([g["name"] for g in plan["coordinated"]], ["lab"])
+        self.assertEqual(plan["controller"], [b])
+        self.assertIn("AND", w.power_topology(s))
+        self.assertIn("verified barrier", w.render_shutdown_preview(s))
 
     def test_delivery_classification_is_conservative(self):
         record = dict(delivery={"a": {}, "b": {}, "c": {}, "d": {}})

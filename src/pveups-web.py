@@ -1785,6 +1785,7 @@ main{padding:12px}
 #dashboard-nodes .node-mini>div{min-width:0}
 #dashboard-nodes .node-mini small{display:block}
 #dashboard-nodes .node-mini button{flex-shrink:0}
+.dashboard-group{margin:8px 0;padding:8px;border:1px solid var(--line);border-radius:8px}.dashboard-group h3{margin:0 0 6px}.node-mini-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:5px}.topology-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr));gap:6px}.topology-grid .tile{display:grid;gap:5px}
 #dashboard-nodes .panelhead{margin-bottom:8px}
 
 
@@ -2349,6 +2350,42 @@ def cluster_panel(csrf, s):
     return out + ui_button("Add cluster ID", "add-cluster") + "</section>"
 
 
+# BEGIN MODULE topology.py
+def topology_groups(s):
+    """Derive group membership and feeds from the same sanitized configuration."""
+    groups = {}
+    for node in s.get("nodes", []):
+        groups.setdefault(node.get("cluster") or "", []).append(node)
+    def key(name):
+        return (1, 0, "") if not name else (0, int(name), name) if name.isascii() and name.isdigit() else (0, 0, name)
+    result = []
+    for name in sorted(groups, key=key):
+        spec = s.get("clusters", {}).get(name, {})
+        result.append(dict(name=name, mode=spec.get("mode", "independent") if isinstance(spec, dict) else "independent",
+                           nodes=groups[name]))
+    return result
+
+
+def topology_feeds(s, n):
+    selected = n.get("ups_ips", [])
+    known = {u["ip"]: u for u in s.get("ups", [])}
+    return [known[a] for a in selected if a in known] if selected else list(known.values())
+
+
+def shutdown_preview(s):
+    """Describe existing order; does not change the dispatch engine."""
+    groups = topology_groups(s)
+    coordinated = [g for g in groups if g["mode"] == "coordinated" and g["name"]]
+    independent = [n for g in groups if g not in coordinated for n in g["nodes"] if not n.get("local")]
+    controller = [n for g in groups for n in g["nodes"] if n.get("local")]
+    return dict(coordinated=coordinated, independent=independent, controller=controller)
+# END MODULE topology.py
+
+
+def dashboard_shutdown_button(target, label, enabled):
+    return shutdown_button(target, label, enabled).replace("data-shutdown-target", "data-dashboard-shutdown", 1)
+
+
 def dashboard_nodes(s):
     out = (
         '<section class="tile" id="dashboard-nodes"><div class="panelhead"><h2>Proxmox nodes · '
@@ -2357,22 +2394,59 @@ def dashboard_nodes(s):
     )
     if not s["nodes"]:
         return out + '<p class="muted">No Proxmox nodes configured.</p>' + ui_button("Add Proxmox", "add-node") + "</section>"
-    out += '<div class="node-list">'
-    for n in s["nodes"]:
-        status = (
-            {"live": "Verified for shutdown", "legacy": "Legacy · re-enroll"}.get(
-                n.get("receiver"), "Pinned · verify SSH"
-            ) if n["pinned"] else "Awaiting key"
-        )
-        out += (
-            '<div class="node-mini"><div><strong>' + esc(n["name"])
-            + '</strong><small>' + esc(n["ip"])
-            + ' · ' + esc(n.get("cluster") or "Standalone") + ' · ' + ("VM host · last" if n["local"] else "Parallel")
-            + '</small><small class="' + ("good" if n["pinned"] and n.get("receiver") == "live" else "muted")
-            + '">' + esc(status) + '</small></div>'
-            + ui_button("Manage", "node-" + n["ip"]) + "</div>"
-        )
-    return out + '</div><small class="muted">Enrollment status, not live host power or reachability.</small></section>'
+    def ready(n):
+        return n.get("pinned") and n.get("receiver") == "live"
+    for group in topology_groups(s):
+        name, nodes = group["name"], group["nodes"]
+        out += '<div class="dashboard-group"><div class="panelhead"><h3>' + esc(name or "Standalone") + '</h3>'
+        if name:
+            out += '<small>' + esc(group["mode"].title()) + ' · ' + str(len(nodes)) + ' nodes</small>'
+            out += dashboard_shutdown_button("cluster:" + name, "Shut down cluster", bool(s.get("firewall") and all(map(ready, nodes))))
+        out += '</div><div class="node-list">'
+        for n in nodes:
+            status = ({"live": "Verified for shutdown", "legacy": "Legacy · re-enroll"}.get(
+                n.get("receiver"), "Pinned · verify SSH") if n.get("pinned") else "Awaiting key")
+            out += ('<div class="node-mini"><div><strong>' + esc(n["name"])
+                    + '</strong><small>' + esc(n["ip"])
+                    + ' · ' + ("VM host · last" if n.get("local") else "Remote")
+                    + '</small><small class="' + ("good" if ready(n) else "muted") + '">' + esc(status)
+                    + '</small></div><div class="node-mini-actions">' + ui_button("Manage", "node-" + n["ip"])
+                    + dashboard_shutdown_button(n["ip"], "Shutdown", bool(s.get("firewall") and ready(n))) + "</div></div>")
+        out += '</div></div>'
+    return out + '<small class="muted">Enrollment status, not live host power or reachability.</small></section>'
+
+
+def power_topology(s):
+    if not s.get("ups") or not s.get("nodes"):
+        return ""
+    out = '<section id="power-topology"><h2>Power dependencies</h2><p class="muted">Configured UPS feeds and live power state; unknown readings are not evidence of utility.</p>'
+    out += '<div class="grid topology-grid">'
+    for u in s["ups"]:
+        out += '<div class="tile"><strong>' + esc(u["name"]) + '</strong><small>' + esc(u["ip"]) + '</small><div class="state muted" id="topology-ups-' + esc(u["ip"]) + '">Unknown</div></div>'
+    out += '</div>'
+    for group in topology_groups(s):
+        out += '<div class="dashboard-group"><h3>' + esc(group["name"] or "Standalone") + '</h3><div class="grid topology-grid">'
+        for n in group["nodes"]:
+            feeds = ", ".join(u["name"] for u in topology_feeds(s, n)) or "None configured"
+            mode = "AND · all feeds" if n.get("ups_policy", "any") == "all" else "OR · any feed"
+            out += '<div class="tile"><small>' + esc(feeds) + ' ↓</small><strong>' + esc(n["name"]) + '</strong><small>' + esc(mode) + '</small></div>'
+        out += '</div></div>'
+    return out + '</section>'
+
+
+def render_shutdown_preview(s):
+    plan = shutdown_preview(s)
+    out = '<section><h2>Shutdown order preview</h2><p class="muted">For a single dispatch batch. Independently triggered scopes can start at different times.</p>'
+    for g in plan["coordinated"]:
+        normal = [n["name"] for n in g["nodes"] if not n.get("late_guests")]
+        late = [n["name"] for n in g["nodes"] if n.get("late_guests")]
+        out += '<div class="settingsrow"><strong>' + esc(g["name"]) + '</strong><span>Ordinary guests: ' + esc(", ".join(normal) or "None") + ' → late guests: ' + esc(", ".join(late) or "None") + ' → verified barrier → parallel poweroff</span></div>'
+    if plan["independent"]:
+        out += '<div class="settingsrow"><strong>Independent nodes</strong><span>' + esc(", ".join(n["name"] for n in plan["independent"])) + ' · parallel</span></div>'
+    if plan["controller"]:
+        out += '<div class="settingsrow"><strong>Controller host · last</strong><span>' + esc(", ".join(n["name"] for n in plan["controller"])) + '</span></div>'
+    return out + '</section>'
+
 
 
 def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
@@ -2437,6 +2511,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         '<div class="grid ups-grid" id="local-live-telemetry" aria-live="polite"></div><p class="muted small" id="local-telemetry-note">Loading live readings…</p>'
     )
     out += dashboard_nodes(s)
+    out += power_topology(s)
     out += '<section><h2>Operational health</h2><p id="receiver-health">Waiting for scheduled receiver checks.</p><small class="muted">UPS data is checked continuously. Receiver checks are read-only and scheduled when utility is stable. Authorization alone does not prove readiness.</small></section>'
     out += (
         '<section><div class="panelhead"><h2>Shutdown protection</h2><span id="dashboard-protection" class="badge">'
@@ -2661,7 +2736,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + ui_details("add-node", "Add Proxmox node", node_form(csrf, s=s))
         + cluster_panel(csrf, s)
         + cleanup_panel(csrf)
-        + "<section><h2>Shutdown order</h2><p>All nodes receive requests concurrently unless an optional VM host is marked last. If this controller stops early, remaining delivery cannot be guaranteed.</p></section></div>"
+        + render_shutdown_preview(s) + "</div>"
     )
     out += (
         '<div data-subpage="policy" id="policy"><section><h2>Shutdown policy</h2><p>ANY UPS on battery can trigger nodes using global defaults. Individual assignments and thresholds are configured in Nodes. Charge or runtime at or below threshold requires consecutive samples. Low or depleted battery alarms act immediately on battery. A nonzero loss timeout applies after two battery samples.</p><p>Saving inventory, UPS assignments or shutdown policy resets automatic protection to off. Monitoring reloads the saved configuration. Review and enable protection again.</p>'
@@ -2929,6 +3004,7 @@ function render(d){
  live.replaceChildren();
  for(const u of d.ups){
   const known=Object.prototype.hasOwnProperty.call(readings,u.ip),r=fresh?readings[u.ip]:null,m=r?(metrics[u.ip]||{}):{},st=status(r,fresh,d.monitor,known);
+  const topo=document.getElementById("topology-ups-"+u.ip);if(topo){topo.textContent=st[0];topo.className="state "+st[1];}
   if(r)online++;
   const box=document.createElement('article');box.className='tile ups-card '+st[1];live.appendChild(box);
   const head=document.createElement('div');head.className='panelhead';box.appendChild(head);
@@ -3111,8 +3187,8 @@ if(shutdownDialog){
  reset();
  opener.addEventListener('click',()=>open(target.value,opener));
  document.addEventListener('click',e=>{
-  const button=e.target.closest('[data-shutdown-target]');
-  if(button&&!button.disabled)open(button.dataset.shutdownTarget,button);
+  const button=e.target.closest('[data-shutdown-target],[data-dashboard-shutdown]');
+  if(button&&!button.disabled)open(button.dataset.shutdownTarget||button.dataset.dashboardShutdown,button);
  });
  next.addEventListener('click',()=>{
   form.elements.review.value='yes';next.hidden=true;

@@ -272,6 +272,17 @@ def load():
     return c
 
 
+# BEGIN MODULE configuration.py
+import re
+
+
+def _configuration_number(value, low, high):
+    result = int(value)
+    if not low <= result <= high:
+        raise RuntimeError(f"Value must be between {low} and {high}.")
+    return result
+
+
 def cluster_settings(c, name):
     value = c.get("clusters", {}).get(name, "independent")
     if value == "independent":
@@ -290,39 +301,39 @@ def valid_cluster_name(name):
 def validate_scopes(c):
     clusters = c.get("clusters", {})
     if not isinstance(clusters, dict) or len(clusters) > 32:
-        fail("Invalid cluster inventory.")
+        raise RuntimeError("Invalid cluster inventory.")
     for name, mode in clusters.items():
         if not valid_cluster_name(name):
-            fail("Cluster ID/name must be 1–40 letters, digits, spaces, dots, hyphens or underscores; start with a letter or digit.")
+            raise RuntimeError("Cluster ID/name must be 1–40 letters, digits, spaces, dots, hyphens or underscores; start with a letter or digit.")
         spec = cluster_settings(c, name)
         if not isinstance(spec, dict) or spec.get("mode") not in ("independent", "coordinated"):
-            fail("Unsupported cluster mode.")
-        number(spec.get("deadline", 180), 30, 240)
-        number(spec.get("reserve", 60), 30, 300)
+            raise RuntimeError("Unsupported cluster mode.")
+        _configuration_number(spec.get("deadline", 180), 30, 240)
+        _configuration_number(spec.get("reserve", 60), 30, 300)
         if spec.get("fallback", "hold") not in ("hold", "native") or type(spec.get("outside", False)) is not bool:
-            fail("Invalid cluster deadline policy.")
+            raise RuntimeError("Invalid cluster deadline policy.")
     ups = {u["ip"] for u in c["ups"]}
     for n in c["nodes"]:
         cluster = n.get("cluster", "")
         if not isinstance(cluster, str) or (cluster and cluster not in clusters):
-            fail("Unknown cluster.")
+            raise RuntimeError("Unknown cluster.")
         if type(n.get("late_guests", False)) is not bool:
-            fail("Invalid guest dependency setting.")
+            raise RuntimeError("Invalid guest dependency setting.")
         if cluster and cluster_mode(c, cluster) == "coordinated" and n.get("local"):
-            fail("Coordinated mode requires the active controller outside the protected cluster.")
+            raise RuntimeError("Coordinated mode requires the active controller outside the protected cluster.")
         if n.get("ups_policy", "any") not in ("any", "all"):
-            fail("Invalid UPS dependency policy.")
+            raise RuntimeError("Invalid UPS dependency policy.")
         mode = n.get("policy_mode", "global")
         if mode not in ("global", "custom", "disabled"):
-            fail("Invalid node policy mode.")
+            raise RuntimeError("Invalid node policy mode.")
         selected = n.get("ups_ips", [])
         if not isinstance(selected, list) or any(not isinstance(a, str) for a in selected):
-            fail("Invalid UPS assignment.")
+            raise RuntimeError("Invalid UPS assignment.")
         if len(set(selected)) != len(selected) or not set(selected) <= ups:
-            fail("Node UPS assignments must refer to configured UPS units.")
+            raise RuntimeError("Node UPS assignments must refer to configured UPS units.")
         if mode == "custom":
-            number(n["charge"], 1, 100)
-            number(n["runtime"], 1, 120)
+            _configuration_number(n["charge"], 1, 100)
+            _configuration_number(n["runtime"], 1, 120)
     return c
 
 
@@ -347,6 +358,8 @@ def node_policy(c, n):
     if n.get("policy_mode") == "custom":
         policy.update(charge=n["charge"], runtime=n["runtime"])
     return policy, selected
+# END MODULE configuration.py
+
 
 
 def validate(c):
@@ -1209,16 +1222,37 @@ def cluster_identity(n):
         return None
 
 
-def cluster_preflight(c, name, nodes):
-    spec = cluster_settings(c, name)
+# BEGIN MODULE cluster.py
+def cluster_ready(c, name, nodes, settings, identify, parallel):
+    spec = settings(c, name)
     if not spec.get("outside") or any(n.get("local") for n in nodes) or len(nodes) < 2:
         return False
-    identities = parallel(nodes, cluster_identity)
+    identities = parallel(nodes, identify)
     if any(x is None for x in identities):
         return False
     cluster, names, _ = identities[0]
     return (len(names) == len(nodes) and all(x[:2] == (cluster, names) for x in identities)
             and set(x[2] for x in identities) == set(names))
+
+
+def cluster_budget(c, nodes, readings, reserve, policy, validate):
+    assigned = [policy(c, n)[1] for n in nodes]
+    known = []
+    for a, r in readings:
+        if r is None or not any(not selected or a in selected for selected in assigned):
+            continue
+        try:
+            if validate(r)["source"] == 5:
+                known.append(r["runtime"] * 60)
+        except RuntimeError:
+            continue
+    return max(0, min(known) - reserve) if known else None
+# END MODULE cluster.py
+
+
+def cluster_preflight(c, name, nodes):
+    return cluster_ready(c, name, nodes, cluster_settings, cluster_identity, parallel)
+
 
 
 def guests_stopped(n):
@@ -1227,17 +1261,7 @@ def guests_stopped(n):
 
 
 def runtime_budget(c, nodes, readings, reserve):
-    assigned = [node_policy(c, n)[1] for n in nodes]
-    known = []
-    for a, r in readings:
-        if r is None or not any(not selected or a in selected for selected in assigned):
-            continue
-        try:
-            if validate_reading(r)["source"] == 5:
-                known.append(r["runtime"] * 60)
-        except RuntimeError:
-            continue
-    return max(0, min(known) - reserve) if known else None
+    return cluster_budget(c, nodes, readings, reserve, node_policy, validate_reading)
 
 
 def latest_readings(c):
@@ -1574,26 +1598,32 @@ def initialize_decision_clock(state, boot_id):
 # END MODULE decision.py
 
 
-def read_state():
-    p = STATE / "incident.json"
+# BEGIN MODULE state.py
+import json
+import os
+import tempfile
+
+
+def load_incident(directory):
+    p = directory / "incident.json"
     if not p.exists():
         return {"history": {}, "sent": None}
     s = json.loads(p.read_text())
-    if not isinstance(s.get("history"), dict) or "sent" not in s:
-        fail("Invalid incident state; inspect before restarting.")
+    if not isinstance(s, dict) or not isinstance(s.get("history"), dict) or "sent" not in s:
+        raise RuntimeError("Invalid incident state; inspect before restarting.")
     return s
 
 
-def save_state(s, filename="incident.json"):
-    p = STATE / filename
-    fd, tmp = tempfile.mkstemp(dir=STATE, prefix=".incident-")
+def persist_json(directory, s, filename="incident.json"):
+    p = directory / filename
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".incident-")
     try:
         with os.fdopen(fd, "w") as f:
             json.dump(s, f)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, p)
-        dirfd = os.open(STATE, os.O_DIRECTORY)
+        dirfd = os.open(directory, os.O_DIRECTORY)
         try:
             os.fsync(dirfd)
         finally:
@@ -1601,6 +1631,16 @@ def save_state(s, filename="incident.json"):
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+# END MODULE state.py
+
+
+def read_state():
+    return load_incident(STATE)
+
+
+def save_state(s, filename="incident.json"):
+    return persist_json(STATE, s, filename)
+
 
 
 
