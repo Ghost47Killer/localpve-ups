@@ -1279,10 +1279,23 @@ def broker():
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    if req["action"] != "remove_node":
-                        fail("Another operation is running; retry when it finishes.")
                     lock.seek(0)
                     marker = lock.read()
+                    # A manual shutdown holds the mutation lock. Only the existing
+                    # read-only, password-gated telemetry action may bypass it.
+                    if req["action"] == "telemetry" and not req["fields"] and marker:
+                        is_manual = marker.startswith(("cluster:", "cluster-native:"))
+                        if not is_manual:
+                            try:
+                                is_manual = addr(marker) == marker
+                            except ValueError:
+                                pass
+                        if is_manual:
+                            result = perform("telemetry", {})
+                            conn.sendall(json.dumps({"ok": True, "result": result}).encode() + b"\n")
+                            return
+                    if req["action"] != "remove_node":
+                        fail("Another operation is running; retry when it finishes.")
                     manual = marker.startswith(("cluster:", "cluster-native:")) or marker == addr(req["fields"]["ip"])
                     fcntl.flock(lock, fcntl.LOCK_EX)
                 c.finish_removal()
@@ -3064,7 +3077,7 @@ function render(d){
  const health=t.health, healthAge=health?d.server_time-health.at:Infinity;
  set('receiver-health',!d.monitor?'Monitoring stopped':!health||!Number.isFinite(healthAge)||healthAge<0?'Receiver health unknown / not yet tested':(health.ok?'Scheduled receiver checks passed':'Receiver or cluster check failed')+' · '+Object.entries(health.nodes||{}).map(([a,v])=>a+': '+v).join(', ')+' · '+timeText(health.at));
  const ops=document.getElementById('operation-progress');
- if(ops){ops.replaceChildren();for(const [label,op] of [['Manual',t.manual_operation],['Automatic',t.automatic_operation]]){if(!op)continue;add(ops,'h3',label+' · '+(op.status||'Latest incident')+' · '+timeText(op.updated||op.at));for(const [a,n] of Object.entries(op.nodes||{})){const row=add(ops,'div','','settingsrow');add(row,'span',(n.name||a)+' · '+a);add(row,'strong',String(n.state||'unknown').replaceAll('_',' '));}}if(!ops.children.length)add(ops,'p','No recent operation loaded.','muted');}
+ if(ops){ops.replaceChildren();for(const [label,op] of [['Manual',t.manual_operation],['Automatic',t.automatic_operation]]){if(!op)continue;add(ops,'h3',label+' · '+(op.status==='running'?'Last reported running':op.status||'Latest incident')+' · '+timeText(op.updated||op.at));for(const [a,n] of Object.entries(op.nodes||{})){const row=add(ops,'div','','settingsrow');add(row,'span',(n.name||a)+' · '+a);add(row,'strong',String(n.state||'unknown').replaceAll('_',' '));}}if(!ops.children.length)add(ops,'p','No recent operation loaded.','muted');}
  set('online-count',online+' / '+d.ups.length);set('monitor-mode',d.monitor?'Active':'Stopped');
  note.textContent=d.monitor?'Poll interval '+d.poll+' s · Dashboard refresh 5 s · Last poll '+(fresh?timeText(t.at):Number.isFinite(age)?'stale / clock anomaly ('+age.toFixed(1)+' s)':'waiting for valid telemetry'):'Monitoring stopped. Start UPS monitoring to see live data.';
 }

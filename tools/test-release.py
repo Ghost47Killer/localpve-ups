@@ -234,6 +234,25 @@ class Release(unittest.TestCase):
         self.assertEqual(writes[-1]["nodes"][node["ip"]]["state"], "accepted")
         self.assertNotIn("enrollment_id", str(c.operation_summary(writes[-1])))
 
+    def test_automatic_operation_journal_immediate_result(self):
+        n = dict(node, enrollment_id="enrolled")
+        self.d.update(protection=True, authorization="test", nodes=[n])
+        self.stub(c, "receiver_ready", return_value=True)
+        def power(target, authorization):
+            incident = c.read_state()["sent"]
+            path = self.tmp / c.automatic_journal_name(incident["incident_id"])
+            self.assertEqual(json.loads(path.read_text())["nodes"][n["ip"]]["state"], "dispatching")
+            return 0, "PVEUPS_ACCEPTED_V1"
+        self.stub(c, "guarded_power", side_effect=power)
+        c.automatic_step(self.d, c.read_state(), [(ups["ip"], dict(battery, battery_status=3))], 1)
+        incident = c.read_state()["sent"]
+        report = json.loads((self.tmp / c.automatic_journal_name(incident["incident_id"])).read_text())
+        self.assertEqual(report["nodes"][n["ip"]]["state"], "accepted")
+        self.assertEqual(report["status"], "finished")
+        self.assertEqual(c.operation_summary(dict(report, status="running"), False)["status"], "interrupted_or_unknown")
+        with self.assertRaises(RuntimeError):
+            c.automatic_journal_name("../unsafe")
+
     def test_manual_numbered_cluster_authorization(self):
         self.d["clusters"] = {"7": dict(mode="independent")}
         self.d["nodes"][0]["cluster"] = "7"

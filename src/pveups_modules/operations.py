@@ -20,6 +20,8 @@ class OperationJournal:
             if address not in self.record["nodes"]:
                 return
             target = self.record["nodes"][address]
+            if target.get("state") == state and target.get("result") == result:
+                return
             target.update(state=state, result=result)
             self.record["updated"] = self.clock()
             self.publish(self.record)
@@ -45,9 +47,12 @@ class OperationJournal:
             self.publish(self.record)
 
 
-def operation_summary(record):
+def operation_summary(record, active=None):
     """Public view excludes enrollment identifiers and any raw configuration."""
-    return dict(id=record["id"], kind=record["kind"], status=record["status"],
+    status = record["status"]
+    if status == "running" and active is False:
+        status = "interrupted_or_unknown"
+    return dict(id=record["id"], kind=record["kind"], status=status,
                 started=record["started"], updated=record["updated"],
                 nodes={a: {k: n.get(k) for k in ("name", "state", "result")}
                        for a, n in record["nodes"].items()})

@@ -1438,6 +1438,8 @@ class OperationJournal:
             if address not in self.record["nodes"]:
                 return
             target = self.record["nodes"][address]
+            if target.get("state") == state and target.get("result") == result:
+                return
             target.update(state=state, result=result)
             self.record["updated"] = self.clock()
             self.publish(self.record)
@@ -1463,9 +1465,12 @@ class OperationJournal:
             self.publish(self.record)
 
 
-def operation_summary(record):
+def operation_summary(record, active=None):
     """Public view excludes enrollment identifiers and any raw configuration."""
-    return dict(id=record["id"], kind=record["kind"], status=record["status"],
+    status = record["status"]
+    if status == "running" and active is False:
+        status = "interrupted_or_unknown"
+    return dict(id=record["id"], kind=record["kind"], status=status,
                 started=record["started"], updated=record["updated"],
                 nodes={a: {k: n.get(k) for k in ("name", "state", "result")}
                        for a, n in record["nodes"].items()})
@@ -1519,6 +1524,26 @@ class AutomaticDispatchWorker:
             save_state(state)
 
 
+def automatic_journal_name(incident_id):
+    if not isinstance(incident_id, str) or not re.fullmatch(r"[0-9a-f]{32}", incident_id):
+        fail("Invalid incident identifier.")
+    return "automatic-operation-" + incident_id + ".json"
+
+
+def prune_automatic_journals(state, worker):
+    # Only this monitor creates automatic journals; never prune live workers.
+    retained = {r.get("incident_id") for r in state.get("incidents", []) if isinstance(r, dict)}
+    if worker:
+        retained.update(r.get("incident_id") for _, r, _ in worker.pending)
+    for p in STATE.glob("automatic-operation-*.json"):
+        if re.fullmatch(r"automatic-operation-[0-9a-f]{32}\.json", p.name):
+            if p.stem.removeprefix("automatic-operation-") not in retained:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    LOG.warning("Unable to prune old automatic operation journal")
+
+
 def launch_automatic(state, record, targets, mark, dispatch, worker=None):
     if worker is not None and not worker.can_start(targets):
         save_state(state)
@@ -1538,11 +1563,23 @@ def launch_automatic(state, record, targets, mark, dispatch, worker=None):
         state["incidents"] = (state.get("incidents", []) + [record])[-20:]
         save_state(state)  # Durable intent before submitting a single operation.
         LOG.warning("Automatic graceful shutdown: %s", record["reasons"])
+        prune_automatic_journals(state, worker)
+        def execute():
+            journal = OperationJournal(targets, "automatic",
+                lambda data: save_state(data, automatic_journal_name(record["incident_id"])),
+                operation_id=record["incident_id"])
+            try:
+                results = dispatch(journal)
+                journal.finish(results, delivery_status)
+                return results
+            except BaseException:
+                journal.interrupted()
+                raise
         if worker is not None:
-            worker.start(record, dispatch, locks, targets)
+            worker.start(record, execute, locks, targets)
             locks = None
         else:
-            record_delivery_results(record, dispatch())
+            record_delivery_results(record, execute())
             save_state(state)
     finally:
         if locks is not None:
@@ -1931,7 +1968,7 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None):
             cluster_scopes[name]["sent"] = True
     snapshot = dict(c, nodes=list(c["nodes"]))
     return launch_automatic(state, record, targets, mark,
-                            lambda: dispatch_scopes(snapshot, targets, readings), worker)
+                            lambda journal: dispatch_scopes(dict(snapshot, _journal=journal), targets, readings), worker)
 
 
 def automatic_step(c, state, readings, now, worker=None, clock=None):
@@ -2318,6 +2355,19 @@ def local_probe_ups(u):
     say(json.dumps(r, indent=2))
 
 
+def operation_lock_busy(path):
+    import fcntl
+    try:
+        with path.open("rb") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return False
+            except BlockingIOError:
+                return True
+    except OSError:
+        return False
+
+
 def local_telemetry():
     p = STATE / "telemetry.json"
     data = json.loads(p.read_text()) if p.is_file() else {}
@@ -2340,7 +2390,7 @@ def local_telemetry():
         pass
     try:
         manual = json.loads((STATE / "manual-operation.json").read_text())
-        data["manual_operation"] = operation_summary(manual)
+        data["manual_operation"] = operation_summary(manual, operation_lock_busy(STATE / "manual-operation.lock"))
     except (OSError, ValueError, TypeError, KeyError):
         pass
     try:
@@ -2350,6 +2400,12 @@ def local_telemetry():
             data["automatic_operation"] = dict(at=record["at"], nodes={
                 a: {k: n.get(k) for k in ("state", "result", "attempt")}
                 for a, n in record["delivery"].items()})
+            try:
+                journal = json.loads((STATE / automatic_journal_name(record["incident_id"])).read_text())
+                if journal.get("id") == record["incident_id"]:
+                    data["automatic_operation"] = operation_summary(journal, operation_lock_busy(STATE / "monitor.lock"))
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                pass
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         pass
     say(json.dumps(data))
