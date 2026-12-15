@@ -57,6 +57,9 @@ def validate_scopes(c):
         validate_ups_thresholds(u)
     ups = {u["ip"] for u in c["ups"]}
     for n in c["nodes"]:
+        protocol = n.get("receiver_protocol", 1)
+        if type(protocol) is not int or protocol not in (1, 2):
+            raise RuntimeError("Invalid receiver protocol.")
         cluster = n.get("cluster", "")
         if not isinstance(cluster, str) or (cluster and cluster not in clusters):
             raise RuntimeError("Unknown cluster.")

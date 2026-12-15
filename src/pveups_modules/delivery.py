@@ -26,7 +26,7 @@ def deliver_once(n, authorization, ready, power, progress=None):
         result = power(n, authorization)
         if result is None:
             return "NOT SENT — inventory changed"
-        if result == (0, "PVEUPS_ACCEPTED_V1"):
+        if accepted_power(n, result):
             return "SENT — ACCEPTED — physical poweroff unverified"
     except Exception:
         pass

@@ -965,6 +965,25 @@ class Release(unittest.TestCase):
         self.assertEqual(state["state"],"expired")
         execute.assert_called_once()
 
+    def test_v2_controller_request_never_falls_back_to_v1(self):
+        target=dict(node,receiver_protocol=2)
+        self.d["nodes"]=[target]
+        key=self.tmp/"key"
+        key.write_text("test")
+        self.stub(c,"keypath",return_value=key)
+        (self.tmp/"config.json").write_text(json.dumps(self.d))
+        c.ssh.side_effect=None
+        c.ssh.return_value=(0,"PVEUPS_V2_ACCEPTED")
+        self.assertEqual(c.guarded_power(target,None),(0,"PVEUPS_V2_ACCEPTED"))
+        wire=c.ssh.call_args.args[1]
+        self.assertRegex(wire,r"^pveups-v2 poweroff [0-9a-f]{32} [0-9]+ [0-9]+$")
+        c.ssh.reset_mock()
+        self.assertIsNone(c.guarded_request(target,None,"guest-stop-v1",deadline=c.time.monotonic()-1))
+        c.ssh.assert_not_called()
+        self.assertFalse(c.accepted_power(target,(0,"PVEUPS_ACCEPTED_V1")))
+        self.assertTrue(c.accepted_power(target,(0,"PVEUPS_V2_ACCEPTED")))
+        self.assertFalse(c.accepted_power(target,(0,"PVEUPS_V2_UNCERTAIN")))
+
     def test_module_bundle_matches_authoring_sources(self):
         import runpy
         builder = runpy.run_path("tools/build-modules.py")
@@ -972,7 +991,7 @@ class Release(unittest.TestCase):
         self.assertEqual(builder["bundled"](source), source)
         web_source = Path("src/pveups-web.py").read_text()
         self.assertEqual(builder["bundled"](web_source, builder["WEB_NAMES"]), web_source)
-        for name in ("configuration", "decision", "delivery", "health", "state", "cluster", "topology", "operations", "stages", "deadlines", "notifications", "notification_events", "notification_policy", "notification_admin", "history", "history_view", "scoped_planner", "simulator", "manual_jobs"):
+        for name in ("configuration", "decision", "delivery", "health", "state", "cluster", "topology", "operations", "stages", "deadlines", "notifications", "notification_events", "notification_policy", "notification_admin", "history", "history_view", "scoped_planner", "simulator", "manual_jobs", "receiver_client"):
             module("src/pveups_modules/" + name)
 
     def test_configurable_stages_keep_cluster_together_and_controller_last(self):

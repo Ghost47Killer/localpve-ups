@@ -332,6 +332,9 @@ def validate_scopes(c):
         validate_ups_thresholds(u)
     ups = {u["ip"] for u in c["ups"]}
     for n in c["nodes"]:
+        protocol = n.get("receiver_protocol", 1)
+        if type(protocol) is not int or protocol not in (1, 2):
+            raise RuntimeError("Invalid receiver protocol.")
         cluster = n.get("cluster", "")
         if not isinstance(cluster, str) or (cluster and cluster not in clusters):
             raise RuntimeError("Unknown cluster.")
@@ -1066,6 +1069,60 @@ def parallel(items, fn):
         return list(ex.map(fn, items))
 
 
+# BEGIN MODULE receiver_client.py
+"""Explicit v2 receiver client; no fallback to the old power commands."""
+import math
+import re
+import secrets
+import time
+
+V2_CLOCK_SKEW = 5
+V2_TTL = 15
+
+
+def receiver_protocol(node):
+    value=node.get("receiver_protocol",1)
+    if type(value) is not int or value not in (1,2):
+        raise ValueError("Invalid receiver protocol.")
+    return value
+
+
+def v2_capability(node, transport, clock=time.time):
+    start=clock()
+    result=transport(node,"capabilities-v2")
+    end=clock()
+    if not isinstance(result,tuple) or len(result)!=2 or result[0]!=0 or not isinstance(result[1],str):
+        return False
+    match=re.fullmatch(r"PVEUPS_CAP_GRACEFUL_V2 ([0-9]{1,12})",result[1])
+    return bool(match and 0<=end-start<=10 and start-V2_CLOCK_SKEW<=int(match[1])<=end+V2_CLOCK_SKEW)
+
+
+def power_wire(node,command,deadline=None,*,clock=time.time,monotonic=time.monotonic,token=secrets.token_hex):
+    if receiver_protocol(node)==1 or command not in ("pveups-poweroff-v1","guest-stop-v1"):
+        return command
+    ttl=V2_TTL
+    if deadline is not None:
+        # Allow for clock uncertainty before a remote execution cutoff.
+        ttl=min(ttl,math.floor(deadline-monotonic()-V2_CLOCK_SKEW))
+    if ttl<1:
+        return None
+    issued=int(clock())
+    if not 0<=issued<10**12-30:
+        return None
+    ident=token(16)
+    if not re.fullmatch(r"[0-9a-f]{32}",ident):
+        raise ValueError("Invalid request identity.")
+    verb="poweroff" if command=="pveups-poweroff-v1" else "guest-stop"
+    return f"pveups-v2 {verb} {ident} {issued} {issued+ttl}"
+
+
+def accepted_power(node,result,guest=False):
+    if receiver_protocol(node)==2:
+        return result==(0,"PVEUPS_V2_ACCEPTED")
+    return result==(0,"PVEUPS_GUEST_STOP_ACCEPTED_V1" if guest else "PVEUPS_ACCEPTED_V1")
+# END MODULE receiver_client.py
+
+
 POWER = "pveups-poweroff-v1"
 CAPABILITY = "PVEUPS_CAP_GRACEFUL_V1"
 
@@ -1076,8 +1133,12 @@ def verify_node(n):
         return "unverified"
     if ssh(n, "check") != (0, "PVEUPS_CHECK_SAFE"):
         return "unverified"
-    result = ssh(n, "capabilities-v1")
     denied = (126, "PVEUPS_REJECTED")
+    if receiver_protocol(n) == 2:
+        if not v2_capability(n, ssh) or ssh(n, "capabilities-v1") != denied:
+            return "unverified"
+        return "live" if all(ssh(n, probe) == denied for probe in ("pveups-denial-check", "")) else "unverified"
+    result = ssh(n, "capabilities-v1")
     if result not in ((0, CAPABILITY), denied):
         return "unverified"
     for probe in ("pveups-denial-check", ""):
@@ -1112,7 +1173,10 @@ def guarded_request(n, authorization, command, *, deadline=None):
             return None
         if deadline is not None and not time_for_request(deadline, time.monotonic()):
             return None
-        return ssh(n, command)
+        wire = power_wire(n, command, deadline)
+        if wire is None:
+            return None
+        return ssh(n, wire)
 
 
 def guarded_power(n, authorization):
@@ -1148,7 +1212,7 @@ def deliver_once(n, authorization, ready, power, progress=None):
         result = power(n, authorization)
         if result is None:
             return "NOT SENT — inventory changed"
-        if result == (0, "PVEUPS_ACCEPTED_V1"):
+        if accepted_power(n, result):
             return "SENT — ACCEPTED — physical poweroff unverified"
     except Exception:
         pass
@@ -1205,6 +1269,15 @@ def retryable_readiness(record, node, clock, boot_id):
 
 
 def receiver_ready(n, attempts=3):
+    if receiver_protocol(n) == 2:
+        if n.get("receiver") != "live" or not n.get("hostkey"):
+            return False
+        for attempt in range(attempts):
+            if v2_capability(n, ssh):
+                return True
+            if attempt + 1 < attempts:
+                time.sleep(2)
+        return False
     return check_receiver(n, ssh, CAPABILITY, time.sleep, attempts)
 
 
@@ -1213,7 +1286,7 @@ def deliver(n, authorization=None):
 
 
 def journal_delivery(n, authorization, journal, override=False):
-    if override and (not n.get("hostkey") or n.get("receiver") != "live"):
+    if override and (not n.get("hostkey") or n.get("receiver") != "live" or receiver_protocol(n) == 2):
         result = "NOT SENT — inventory changed"
     else:
         ready = (lambda node: True) if override else receiver_ready
@@ -1375,7 +1448,7 @@ def coordinated_dispatch(c, name, nodes, readings=()):
         try:
             result = guarded_request(n, auth, "guest-stop-v1", deadline=end - FINAL_BARRIER_WINDOW)
             LOG.warning("Cluster %s guest shutdown %s: %s", name, n["ip"],
-                        "accepted" if result == (0, "PVEUPS_GUEST_STOP_ACCEPTED_V1") else "unconfirmed; no retry")
+                        "accepted" if accepted_power(n, result, guest=True) else "unconfirmed; no retry")
         except Exception:
             LOG.warning("Cluster %s guest shutdown %s delivery unconfirmed; no retry", name, n["ip"])
     complete = True

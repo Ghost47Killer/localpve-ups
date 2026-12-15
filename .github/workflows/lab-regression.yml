@@ -20,7 +20,9 @@ jobs:
           python3 tools/test-notification-agent.py
           python3 tools/test-optional-provision.py
       - name: Verify candidate receiver expiry and deduplication
-        run: python3 tools/test-receiver-protocol.py
+        run: |
+          python3 tools/test-receiver-protocol.py
+          python3 tools/test-receiver-v2-integration.py
       - name: Verify bounded historical telemetry storage
         run: python3 tools/test-history.py
       - name: Verify owner-signed release primitives

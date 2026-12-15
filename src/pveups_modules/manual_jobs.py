@@ -65,7 +65,7 @@ def validate_manual_fields(d,f):
         n=find(d["nodes"],addr(target))
         if not n.get("hostkey") or n.get("receiver")!="live":
             fail("Verify and pin the receiver before requesting asynchronous shutdown.")
-        if f.get("override")=="yes" and (override_offer(d) or {}).get("ip")!=target:
+        if f.get("override")=="yes" and (n.get("receiver_protocol",1)==2 or (override_offer(d) or {}).get("ip")!=target):
             fail("Readiness override expired or unavailable.")
     return dict(f)
 

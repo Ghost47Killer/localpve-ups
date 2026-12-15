@@ -309,7 +309,7 @@ def sanitized(d):
             for u in d["ups"]
         ],
         "nodes": [
-            {k: n[k] for k in ("ip", "name", "local", "receiver", "enrollment_id", "cluster", "policy_mode", "ups_ips", "charge", "runtime", "late_guests", "ups_policy", "stage") if k in n}
+            {k: n[k] for k in ("ip", "name", "local", "receiver", "receiver_protocol", "enrollment_id", "cluster", "policy_mode", "ups_ips", "charge", "runtime", "late_guests", "ups_policy", "stage") if k in n}
             | {"pinned": bool(n.get("hostkey"))}
             for n in d["nodes"]
         ],
@@ -578,6 +578,8 @@ def manual_shutdown(d, f):
         fail("Restore the managed firewall first.")
     if not n.get("hostkey"):
         fail("Enroll the host and pin its key first.")
+    if override and n.get("receiver_protocol",1) == 2:
+        fail("V2 receiver requires a fresh clock/capability check; readiness override unavailable.")
     if override and (override_offer(d) or {}).get("ip") != a:
         fail("Readiness override expired or unavailable. Run normal shutdown readiness again.")
     if n.get("receiver") != "live":
@@ -594,7 +596,7 @@ def manual_shutdown(d, f):
     except (ValueError, OSError, sp.SubprocessError):
         result = "DELIVERY UNCONFIRMED — inspect host before any further attempt."
     if (not override and result == "NOT SENT — capability or SSH unavailable"
-            and n.get("enrollment_id")):
+            and n.get("enrollment_id") and n.get("receiver_protocol",1) == 1):
         d["manual_override"] = dict(ip=a, enrollment_id=n["enrollment_id"], revision=d["revision"], at=time.time())
         write_config(d)
         result += "\nThree readiness attempts failed. Send anyway is available below for two minutes; or cancel by leaving it unused."
@@ -1350,7 +1352,7 @@ def validate_manual_fields(d,f):
         n=find(d["nodes"],addr(target))
         if not n.get("hostkey") or n.get("receiver")!="live":
             fail("Verify and pin the receiver before requesting asynchronous shutdown.")
-        if f.get("override")=="yes" and (override_offer(d) or {}).get("ip")!=target:
+        if f.get("override")=="yes" and (n.get("receiver_protocol",1)==2 or (override_offer(d) or {}).get("ip")!=target):
             fail("Readiness override expired or unavailable.")
     return dict(f)
 
@@ -1680,6 +1682,8 @@ def perform(action, f):
             n["charge"] = c.number(f.get("charge", old.get("charge", d["charge"])), 1, 100)
             n["runtime"] = c.number(f.get("runtime", old.get("runtime", d["runtime"])), 1, 120)
         d["nodes"] = replace(d["nodes"], n)
+        if old.get("receiver_protocol") is not None:
+            n["receiver_protocol"] = old["receiver_protocol"]
         if old.get("receiver"):
             n["receiver"] = old["receiver"]
         save_config(d)
