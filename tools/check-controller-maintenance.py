@@ -77,7 +77,9 @@ def check_deliveries(delivery):
             raise ReviewRefused("Unresolved shutdown delivery; independently reconcile before migration.")
 
 
-def check_idle(state, web, update, monitor_owner, root_owner):
+def check_idle(state, web, update, monitor_owner, root_owner, cfg=None, core=None):
+    def resolved(path, record):
+        return cfg is not None and core is not None and core["evidence_receipt"](cfg,path.name,record) is not None
     job = safe_json(web / ".manual-job.json", root_owner, optional=True)
     if job is not None and job.get("state") not in ("completed", "expired"):
         raise ReviewRefused("Manual authorization or operation unresolved.")
@@ -89,21 +91,22 @@ def check_idle(state, web, update, monitor_owner, root_owner):
     names = sorted(state.glob("automatic-operation-*.json")) + sorted(state.glob("manual-operation-*.json"))
     for path in sorted(state.glob("target-delivery-*.json")) + sorted(state.glob("target-evidence-*.json")):
         evidence = safe_json(path, monitor_owner)
-        if evidence.get("state") not in SAFE_DELIVERY:
+        if evidence.get("state") not in SAFE_DELIVERY and not resolved(path,evidence):
             raise ReviewRefused("Unresolved shared target evidence; independently reconcile before migration.")
     manual = state / "manual-operation.json"
     for path in [manual, *names]:
         journal = safe_json(path, monitor_owner, optional=path == manual)
-        if journal is None:
+        if journal is None or resolved(path,journal):
             continue
         if journal.get("status") != "finished":
             raise ReviewRefused("Shutdown journal is unfinished or interrupted.")
         check_deliveries(journal.get("nodes"))
     for path in sorted(state.glob("incident-evidence-*.json")):
         record = safe_json(path, monitor_owner)
-        check_deliveries(record.get("delivery"))
+        if not resolved(path,record):
+            check_deliveries(record.get("delivery"))
     incident = safe_json(state / "incident.json", monitor_owner, optional=True)
-    if incident is not None:
+    if incident is not None and not resolved(state / "incident.json",incident):
         records = incident.get("incidents", [])
         if not isinstance(records, list):
             raise ReviewRefused("Invalid incident history.")
@@ -140,7 +143,7 @@ def inspect_snapshot(cfg, state, web, update, revision, enrollment, identity, co
             or type(matched[0].get("receiver_protocol", 1)) is not int
             or matched[0].get("receiver_protocol", 1) not in (1, 2)):
         raise ReviewRefused("Reviewed enrollment is missing, ambiguous or unverified.")
-    check_idle(state, web, update, monitor_owner, root_owner)
+    check_idle(state, web, update, monitor_owner, root_owner, cfg, core)
     ups = data.get("ups")
     if not isinstance(ups, list) or not ups or any(not isinstance(u, dict) or not isinstance(u.get("ip"), str) for u in ups):
         raise ReviewRefused("Configure UPS monitoring and verify utility power before maintenance.")

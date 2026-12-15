@@ -58,6 +58,9 @@ def coordinator_blocked(node):
     r = coordinator_read(node["ip"])
     if r is None or r["recovered"]:
         return False
+    receipt=evidence_receipt(CFG,coordinator_path(node["ip"]).name,r)
+    if receipt is not None and receipt["release"] and receipt.get("release_enrollment")==node.get("enrollment_id"):
+        return False
     if r.get("enrollment_id") != node.get("enrollment_id"):
         return True
     return r["state"] not in COORDINATOR_DEFINITE
@@ -129,6 +132,8 @@ def coordinator_archive_previous(node, record):
 
 def coordinator_reserve(config, nodes, operation_id, mode):
     # Check all members under their target leases before publishing any intent.
+    for n in nodes:
+        coordinator_import_legacy(config,n)
     if any(coordinator_blocked(n) for n in nodes):
         fail("Shutdown held by shared incident evidence; verify the previous operation and utility recovery.")
     # Archive every old reservation before publishing a single new one.
@@ -284,6 +289,8 @@ def acquire_automatic_batch(config, targets, busy, worker=None):
                     deferred = True
                     continue
                 try:
+                    for n in unit:
+                        coordinator_import_legacy(config,n)
                     if any(coordinator_blocked(n) for n in unit):
                         deferred = True
                         continue
@@ -302,4 +309,130 @@ def acquire_automatic_batch(config, targets, busy, worker=None):
     except BaseException:
         release_targets(locks)
         raise
+
+def evidence_name(name):
+    return isinstance(name,str) and bool(re.fullmatch(
+        r"(?:manual-operation(?:-[0-9a-f]{32})?|automatic-operation-[0-9a-f]{32}|"
+        r"incident-evidence-[0-9a-f]{32}|incident|target-delivery-[0-9.]+|"
+        r"target-evidence-[0-9.]+-[0-9a-f]{32})\.json",name))
+
+
+def evidence_digest(name, record):
+    if not evidence_name(name):
+        fail("Invalid evidence filename.")
+    return hashlib.sha256(json.dumps(dict(name=name,record=record),sort_keys=True,
+                                    separators=(",",":"),allow_nan=False).encode()).hexdigest()
+
+
+def evidence_receipt(directory, name, record):
+    """Root-owned exact-content receipt; never rewrite historical outcomes."""
+    identity=evidence_digest(name,record)
+    path=Path(directory)/("incident-resolution-"+identity+".json")
+    try:
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd,"rb") as stream:
+        st=os.fstat(stream.fileno())
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_nlink!=1
+                or stat.S_IMODE(st.st_mode)!=0o640):
+            fail("Unsafe incident resolution receipt.")
+        raw=stream.read(16385)
+    if len(raw)>16384:
+        fail("Oversized incident resolution receipt.")
+    receipt=json.loads(raw)
+    if (not isinstance(receipt,dict) or receipt.get("schema")!=1
+            or receipt.get("digest")!=identity or receipt.get("file")!=name
+            or receipt.get("disposition")!="independently_reviewed_no_pending_remote_jobs"
+            or type(receipt.get("release")) is not bool
+            or not isinstance(receipt.get("operator"),str) or not receipt["operator"]
+            or not isinstance(receipt.get("reason"),str) or not receipt["reason"]):
+        fail("Invalid incident resolution receipt.")
+    return receipt
+
+
+def legacy_target_evidence(config,node):
+    """Seed missing target state from legacy latches and latest manual journal.
+
+    Never infer a safe non-send from missing or ambiguous legacy records.
+    Old historical automatic receipts already past their recovery boundary are
+    not automatically re-latched. An active reference without evidence is
+    treated as uncertain, not silently discarded.
+    """
+    address=node["ip"]
+    state=read_state()
+    scopes=state.get("node_scopes",{})
+    scope=scopes.get(address)
+    ref=scope.get("sent") if isinstance(scope,dict) else state.get("sent")
+    if not isinstance(scope,dict) and isinstance(ref,dict) and isinstance(ref.get("delivery"),dict) and address not in ref["delivery"]:
+        ref=None
+    candidates=[]
+    if ref is not None:
+        identity=ref.get("incident_id") if isinstance(ref,dict) else None
+        if isinstance(identity,str) and re.fullmatch("[0-9a-f]{32}",identity):
+            known=[r for r in [state.get("sent"),*state.get("incidents",[])]
+                   if isinstance(r,dict) and r.get("incident_id")==identity]
+            archived=STATE/("incident-evidence-"+identity+".json")
+            if os.path.lexists(archived):
+                known.append(operation_read(archived))
+            for record in known:
+                entry=record.get("delivery",{}).get(address)
+                if isinstance(entry,dict):
+                    candidates.append((identity,"automatic",entry))
+            if not candidates:
+                candidates.append((identity,"automatic",{}))
+        else:
+            # Deterministic synthetic identity preserves repeatable import.
+            identity=hashlib.sha256(json.dumps([address,ref],sort_keys=True).encode()).hexdigest()[:32]
+            candidates.append((identity,"automatic",{}))
+    latest=STATE/"manual-operation.json"
+    if os.path.lexists(latest):
+        record=operation_read(latest)
+        entry=record.get("nodes",{}).get(address)
+        if isinstance(entry,dict):
+            identity=record.get("id")
+            operation_owner_path(identity)
+            candidates.append((identity,"manual",entry))
+    # Prefer ambiguity over certainty when the sources disagree. Definite
+    # non-send is left to existing authorization and bounded retry rules.
+    held=[(identity,mode,entry) for identity,mode,entry in candidates
+          if entry.get("state") not in COORDINATOR_DEFINITE]
+    if not held:
+        return None
+    identity,mode,entry=held[-1]
+    status="accepted" if all(e.get("state")=="accepted" for _,_,e in held) else "uncertain"
+    enrollment=entry.get("enrollment_id")
+    # Missing legacy identity cannot authorize recovery of a replaced host.
+    if any(e.get("enrollment_id")!=enrollment for _,_,e in held):
+        enrollment=None
+    name=node.get("cluster","")
+    return dict(schema=1,address=address,enrollment_id=enrollment,
+                operation_id=identity,outage_id=identity,mode=mode,state=status,
+                feeds=coordinator_feeds(config,node),recovery_seconds=config.get("recovery_seconds",0),
+                coordinated=bool(name and cluster_mode(config,name)=="coordinated"),
+                recovered=False,recovery=0,boot_id=coordinator_boot(),completed_at=time.time(),
+                completed_mono=time.monotonic(),legacy_import=True,
+                legacy_sources=sorted({i for i,_,_ in held}))
+
+
+def coordinator_import_legacy(config,node):
+    # Caller holds target lease. Never replace an existing coordinator record.
+    if coordinator_read(node["ip"]) is not None:
+        return
+    record=legacy_target_evidence(config,node)
+    if record is not None:
+        persist_json(STATE,record,coordinator_path(node["ip"]).name)
+
+
+def coordinator_import_missing(config):
+    for node in config.get("nodes",[]):
+        if coordinator_read(node["ip"]) is not None:
+            continue
+        locks=acquire_targets([node])
+        if locks is None:
+            continue
+        try:
+            coordinator_import_legacy(config,node)
+        finally:
+            release_targets(locks)
 
