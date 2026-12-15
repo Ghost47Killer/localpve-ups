@@ -84,8 +84,17 @@ def incident_step(c, state, readings, now, mode, recovery_blocked=False, allow_l
     if mode != "cluster":
         return []
     reasons = []
+    overrides = {u["ip"]: u.get("thresholds", {}) for u in c.get("ups", [])}
     for address, r in readings:
-        trip, reason = evaluate(c, state["history"], address, r, now)
+        local = dict(c)
+        for key,value in overrides.get(address, {}).items():
+            # Explicit node charge/runtime thresholds take precedence.
+            # Node policy does not currently override elapsed time.
+            if key in ("charge","runtime") and c.get("_node_threshold_override"):
+                continue
+            if key in ("charge","runtime","max_battery_seconds"):
+                local[key] = value
+        trip, reason = evaluate(local, state["history"], address, r, now)
         if trip:
             reasons.append(address + " " + reason)
     restored = bool(readings) and all(utility_reading(r) for _, r in readings)

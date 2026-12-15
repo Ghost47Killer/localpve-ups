@@ -302,6 +302,7 @@ def sanitized(d):
                     "level",
                     "auth",
                     "privacy",
+                    "thresholds",
                 )
                 if k in u
             }
@@ -618,6 +619,22 @@ def ups_from_form(d, f):
     u = dict(ip=a, name=label(f["name"]), version=v, port=core().number(f.get("port", "161"), 1, 65535))
     for k in ("brand", "location"):
         u[k] = ups_metadata(f.get(k, old.get(k, "")))
+
+    # Preserve per-device policy on legacy form submissions and protocol changes.
+    existing = next((x for x in d["ups"] if x["ip"] == a), {})
+    thresholds = dict(existing.get("thresholds", {}))
+    for key,(low,high) in core().UPS_THRESHOLD_FIELDS.items():
+        field_name = "ups_threshold_" + key
+        if field_name not in f:
+            continue
+        value = f[field_name].strip()
+        if not value:
+            thresholds.pop(key, None)
+        else:
+            thresholds[key] = core().number(value, low, high)
+    if thresholds:
+        u["thresholds"] = thresholds
+    core().validate_ups_thresholds(u)
 
     def secret(k, m=1):
         return credential(f.get(k) or old.get(k, ""), m)
@@ -2434,6 +2451,10 @@ def ups_form(csrf, u=None, version="3"):
         + secret("community", "Read-only community")
         + "</div>"
     )
+    fields += '<h3>UPS-specific protection thresholds</h3><p class="muted">Leave blank to inherit global policy. Explicit custom node charge/runtime limits take precedence. Zero elapsed seconds disables that UPS time trigger.</p><div class="grid">'
+    for key,label in (("charge","Battery charge (%)"),("runtime","Remaining runtime (minutes)"),("max_battery_seconds","Maximum on battery (seconds)")):
+        fields += field("ups_threshold_"+key,label,u.get("thresholds",{}).get(key,""),"number",False)
+    fields += '</div>'
     fields += '<p class="warn">Use read-only access. MD5 and DES are weak legacy algorithms. Only authPriv encrypts readings. Use isolated networks for v2c or unauthenticated SNMP.</p>'
     out = form(csrf, "save_ups", fields, "Save UPS")
     out = out.replace(

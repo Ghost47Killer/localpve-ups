@@ -879,6 +879,35 @@ class Release(unittest.TestCase):
         self.assertTrue(any(e.startswith("Stage 3:") and a["ip"] in e and b["ip"] in e for e in report["events"]))
         c.ssh.assert_not_called()
 
+    def test_per_ups_thresholds_and_node_precedence(self):
+        a = dict(ups, thresholds=dict(charge=50,runtime=20,max_battery_seconds=0))
+        b = dict(ups, ip="192.0.2.11")
+        self.d.update(ups=[a,b],charge=30,runtime=10,confirm=2,max_battery_seconds=60)
+        reading = dict(battery,charge=40,runtime=40)
+        state = dict(history={},sent=None)
+        self.assertEqual(c.incident_step(self.d,state,[(a["ip"],reading),(b["ip"],reading)],0,"cluster"),[])
+        reasons = c.incident_step(self.d,state,[(a["ip"],reading),(b["ip"],reading)],5,"cluster")
+        self.assertEqual(len(reasons),1)
+        self.assertTrue(reasons[0].startswith(a["ip"]))
+        policy,_ = c.node_policy(self.d,dict(node,policy_mode="custom",charge=20,runtime=5))
+        state = dict(history={},sent=None)
+        for now in (0,5,10):
+            self.assertEqual(c.incident_step(policy,state,[(a["ip"],reading)],now,"cluster"),[])
+        c.validate_scopes(self.d)
+        for bad in (dict(charge=True),dict(runtime=0),dict(max_battery_seconds=-1),dict(unknown=1)):
+            with self.assertRaises(RuntimeError):
+                c.validate_ups_thresholds(dict(a,thresholds=bad))
+
+    def test_per_ups_form_inherits_clears_and_preserves_thresholds(self):
+        self.d["ups"][0]["thresholds"] = dict(charge=50,runtime=20)
+        form = dict(ups,authpass="test-password",privpass="test-private",ups_threshold_charge="",ups_threshold_max_battery_seconds="0")
+        saved = w.ups_from_form(self.d,form)
+        self.assertEqual(saved["thresholds"],dict(runtime=20,max_battery_seconds=0))
+        self.d["ups"]=[saved]
+        self.assertEqual(w.sanitized(self.d)["ups"][0]["thresholds"],saved["thresholds"])
+        self.assertIn('ups_threshold_charge',w.ups_form("csrf",saved))
+        self.assertNotIn("test-private",w.ups_form("csrf",saved))
+
     def test_module_bundle_matches_authoring_sources(self):
         import runpy
         builder = runpy.run_path("tools/build-modules.py")

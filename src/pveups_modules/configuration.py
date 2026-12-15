@@ -23,6 +23,20 @@ def valid_cluster_name(name):
     return isinstance(name, str) and name == name.strip() and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}", name))
 
 
+UPS_THRESHOLD_FIELDS = {"charge": (1,100), "runtime": (1,120), "max_battery_seconds": (0,86400)}
+
+
+def validate_ups_thresholds(u):
+    values = u.get("thresholds", {})
+    if not isinstance(values, dict) or not set(values) <= set(UPS_THRESHOLD_FIELDS):
+        raise RuntimeError("Invalid per-UPS thresholds.")
+    for key,value in values.items():
+        low,high = UPS_THRESHOLD_FIELDS[key]
+        if type(value) is not int or not low <= value <= high:
+            raise RuntimeError("Invalid per-UPS " + key + " threshold.")
+    return values
+
+
 def validate_scopes(c):
     clusters = c.get("clusters", {})
     if not isinstance(clusters, dict) or len(clusters) > 32:
@@ -39,6 +53,8 @@ def validate_scopes(c):
             raise RuntimeError("Invalid coordinated cluster shutdown stage.")
         if spec.get("fallback", "hold") not in ("hold", "native") or type(spec.get("outside", False)) is not bool:
             raise RuntimeError("Invalid cluster deadline policy.")
+    for u in c["ups"]:
+        validate_ups_thresholds(u)
     ups = {u["ip"] for u in c["ups"]}
     for n in c["nodes"]:
         cluster = n.get("cluster", "")
@@ -85,5 +101,5 @@ def node_policy(c, n):
     selected = set(n.get("ups_ips", []))
     policy = dict(c, ups_policy=n.get("ups_policy", "any"))
     if n.get("policy_mode") == "custom":
-        policy.update(charge=n["charge"], runtime=n["runtime"])
+        policy.update(charge=n["charge"], runtime=n["runtime"], _node_threshold_override=True)
     return policy, selected
