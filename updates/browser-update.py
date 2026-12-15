@@ -34,7 +34,7 @@ class Blocked(RuntimeError):
 
 
 def require_receiver_idle():
-    for name in (".receiver-maintenance.json", ".update-recovery.json", ".update-write-in-progress"):
+    for name in (".receiver-maintenance.json", ".update-recovery.json", ".update-write-in-progress", ".signed-provision.json"):
         try:
             (CFG / name).lstat()
         except FileNotFoundError:
@@ -92,6 +92,8 @@ def atomic_json(path, data):
 
 
 def installed():
+    if os.path.lexists(CFG/".signed-provision.json"):
+        raise Blocked("Initial signing trust setup incomplete; resume from trusted console.")
     version = checked_file(CFG / ".managed").decode().strip()
     commit = checked_file(CFG / ".revision").decode().strip()
     state = read_json(CFG / ".signed-release.json")

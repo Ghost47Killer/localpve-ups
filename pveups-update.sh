@@ -151,7 +151,7 @@ flock -n 9 || die 'Another updater is already running.'
 # Refuse even malformed or dangling maintenance markers before opening egress.
 sudo python3 -I - <<'PYFENCE' || die 'Maintenance recovery or signed-only installation; console channel updater blocked.'
 from pathlib import Path
-for name in ('.receiver-maintenance.json', '.update-recovery.json', '.update-write-in-progress', '.signed-release.json'):
+for name in ('.receiver-maintenance.json', '.update-recovery.json', '.update-write-in-progress', '.signed-release.json', '.signed-provision.json'):
     try:
         (Path('/etc/pveups') / name).lstat()
     except FileNotFoundError:

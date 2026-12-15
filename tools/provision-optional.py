@@ -221,8 +221,66 @@ def trust_state(channel, version, commit, sequence):
     return dict(schema=1, channel=channel, version=version, commit=commit, sequence=sequence)
 
 
-def browser_install(core, key_path, channel, sequence):
-    current_config()
+def provision_plan(state, files):
+    return dict(schema=1, baseline=state, files={
+        str(path): dict(sha256=hashlib.sha256(raw).hexdigest(), mode=mode)
+        for path,(raw,mode) in files.items()})
+
+
+def exact_provision_file(path, raw, mode):
+    st = path.lstat()
+    if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_gid != 0
+            or stat.S_IMODE(st.st_mode) != mode or st.st_nlink != 1
+            or read_regular(path,root=True) != raw):
+        raise RuntimeError("Existing provisioning file differs from reviewed plan.")
+
+
+def resume_browser_provision(core, state, files, *, resume=False):
+    """Only complete the identical initial trust plan; never reset trust."""
+    marker = CFG / ".signed-provision.json"
+    expected = provision_plan(state, files)
+    encoded = (json.dumps(expected,sort_keys=True) + "\n").encode()
+    if os.path.lexists(marker):
+        if not resume:
+            raise RuntimeError("Interrupted trust provisioning; explicitly resume the identical plan.")
+        exact_provision_file(marker,encoded,0o600)
+    else:
+        if resume or os.path.lexists(MSTATE) or any(os.path.lexists(path) for path in files):
+            raise RuntimeError("Existing trust state or missing resume plan; do not reset.")
+        core.put(marker,encoded.decode(),0o600)
+    # The marker predates all managed writes. Both update paths refuse it.
+    private_directory(MSTATE)
+    if any(MSTATE.iterdir()):
+        raise RuntimeError("Unexpected maintenance state during initial provisioning.")
+    # Refuse changed files before writing any missing item.
+    for path,(raw,mode) in files.items():
+        if os.path.lexists(path):
+            exact_provision_file(path,raw,mode)
+    for path,(raw,mode) in files.items():
+        if not os.path.lexists(path):
+            core.put(path,raw.decode("utf-8"),mode)
+        exact_provision_file(path,raw,mode)
+    run("systemctl","daemon-reload")
+    unit=UNITS/"pveups-browser-update.service"
+    effective=run("systemctl","show","--property=FragmentPath","--property=DropInPaths",
+                  "--property=NeedDaemonReload","pveups-browser-update.service").stdout.splitlines()
+    if set(effective)!={"FragmentPath="+str(unit),"DropInPaths=","NeedDaemonReload=no"}:
+        raise RuntimeError("Unexpected effective maintenance unit.")
+    for path,(raw,mode) in files.items():
+        exact_provision_file(path,raw,mode)
+    exact_provision_file(marker,encoded,0o600)
+    marker.unlink()
+    fd=os.open(CFG,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def browser_install(core, key_path, channel, sequence, *, resume=False):
+    config=current_config()
+    if config.get("protection") is not False or config.get("manual_override"):
+        raise RuntimeError("Disarm and resolve manual authorization before initial trust setup.")
     version = read_regular(CFG / ".managed", root=True).decode().strip()
     commit = read_regular(CFG / ".revision", root=True).decode().strip()
     state = trust_state(channel, version, commit, sequence)
@@ -235,18 +293,19 @@ def browser_install(core, key_path, channel, sequence):
         raise RuntimeError("Expected an independently controlled Ed25519 public key.")
     key_target = CFG / "update-signing-public.pem"
     state_target = CFG / ".signed-release.json"
-    paths = (key_target, state_target, LIB / "pveups-verify-release.py",
-             LIB / "pveups-browser-update.py", UNITS / "pveups-browser-update.service")
-    if MSTATE.exists() or MSTATE.is_symlink() or any(p.exists() or p.is_symlink() for p in paths):
-        raise RuntimeError("Existing maintenance trust state; automatic replacement/reset is forbidden.")
-    private_directory(MSTATE)
-    core.put(key_target, key.decode("ascii"), 0o600)
-    core.put(state_target, json.dumps(state, sort_keys=True) + "\n", 0o600)
-    write_source(core, LIB / "pveups-verify-release.py", ROOT / "updates/verify-release.py")
-    write_source(core, LIB / "pveups-browser-update.py", ROOT / "updates/browser-update.py")
     unit = load(ROOT / "updates/browser-update-unit.py", "browser_unit")
-    core.put(UNITS / "pveups-browser-update.service", unit.SERVICE_UNIT)
-    run("systemctl", "daemon-reload")
+    files = {
+        state_target: ((json.dumps(state,sort_keys=True)+"\n").encode(),0o600),
+        key_target: (key,0o600),
+        LIB/"pveups-verify-release.py": (read_regular(ROOT/"updates/verify-release.py"),0o644),
+        LIB/"pveups-browser-update.py": (read_regular(ROOT/"updates/browser-update.py"),0o644),
+        UNITS/"pveups-browser-update.service": (unit.SERVICE_UNIT.encode(),0o644),
+    }
+    for path,(raw,_) in files.items():
+        raw.decode("utf-8")
+        if path.suffix == ".py":
+            compile(raw,str(path),"exec")
+    resume_browser_provision(core,state,files,resume=resume)
     print("Maintenance trust anchor provisioned. Stage an owner-signed release before using Update.")
 
 
@@ -357,11 +416,14 @@ def main():
     browser.add_argument("public_key", type=Path)
     browser.add_argument("--channel", choices=("development", "production"), required=True)
     browser.add_argument("--sequence", type=int, required=True)
+    browser.add_argument("--resume", action="store_true", help="Resume only the identical interrupted initial plan.")
     args = parser.parse_args()
     if os.getuid() != 0:
         parser.exit(1, "Run using sudo from a normal administrator.\n")
     try:
         with locks():
+            if os.path.lexists(CFG/".signed-provision.json") and not (args.action=="browser-update" and args.resume):
+                raise RuntimeError("Interrupted initial trust setup; resume from trusted console.")
             if args.action == "upgrade-browser-bootstrap":
                 browser_upgrade(bootstrap_core())
                 return
@@ -373,7 +435,7 @@ def main():
             elif args.action == "manual-worker":
                 manual_worker_install(core)
             else:
-                browser_install(core, args.public_key, args.channel, args.sequence)
+                browser_install(core, args.public_key, args.channel, args.sequence, resume=args.resume)
     except Exception:
         parser.exit(1, "Optional service provisioning refused or failed. Inspect trusted console and managed files; no credentials are printed.\n")
 

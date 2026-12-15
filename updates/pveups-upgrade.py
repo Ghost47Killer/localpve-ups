@@ -381,7 +381,7 @@ class MaintenanceBlocked(RuntimeError):
 
 
 def maintenance_preflight(c, w, data, running):
-    if any(os.path.lexists(c.CFG / name) for name in (RECOVERY, WRITE_FENCE)):
+    if any(os.path.lexists(c.CFG / name) for name in (RECOVERY, WRITE_FENCE, ".signed-provision.json")):
         raise MaintenanceBlocked("Interrupted signed update requires trusted-console recovery.")
     # Independent of candidate core version: a dangling or corrupt fence is still active.
     try:

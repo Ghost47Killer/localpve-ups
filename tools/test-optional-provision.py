@@ -1,7 +1,7 @@
 """Offline provisioning policy checks. Never modifies the host."""
 import importlib.util
 import hashlib
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 import json
 import os
 from pathlib import Path
@@ -45,6 +45,53 @@ class ProvisionTests(unittest.TestCase):
             self.assertFalse(p.bootstrap_transition(new,new))
             with self.assertRaises(RuntimeError):
                 p.bootstrap_transition(b"modified predecessor",new)
+
+    def test_initial_provision_resume_preserves_identity(self):
+        # Real temporary files, inert service operations; no privileged writes.
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            cfg=root/"cfg"; cfg.mkdir()
+            units=root/"units"; units.mkdir()
+            state=root/"maintenance"
+            marker=cfg/".signed-provision.json"
+            unit=units/"pveups-browser-update.service"
+            files={cfg/".signed-release.json":(b"baseline",0o600),
+                   cfg/"update-signing-public.pem":(b"public",0o600),
+                   unit:(b"unit",0o644)}
+            baseline=p.trust_state("development","1.0.3","a"*40,3)
+            core=Mock()
+            def put(path,value,mode):
+                path.write_text(value)
+                path.chmod(mode)
+            core.put.side_effect=put
+            def exact(path,raw,mode):
+                if path.read_bytes()!=raw or path.stat().st_mode&0o777!=mode:
+                    raise RuntimeError("drift")
+            def private(path):
+                path.mkdir(mode=0o700,exist_ok=True)
+            service=Mock(stdout="FragmentPath="+str(unit)+"\nDropInPaths=\nNeedDaemonReload=no\n")
+            with patch.multiple(p,CFG=cfg,MSTATE=state,UNITS=units), \
+                 patch.object(p,"exact_provision_file",side_effect=exact), \
+                 patch.object(p,"private_directory",side_effect=private), \
+                 patch.object(p,"run",side_effect=RuntimeError("interrupted")):
+                with self.assertRaises(RuntimeError):
+                    p.resume_browser_provision(core,baseline,files)
+            self.assertTrue(marker.exists())
+            self.assertEqual((cfg/".signed-release.json").read_bytes(),b"baseline")
+            with patch.multiple(p,CFG=cfg,MSTATE=state,UNITS=units), \
+                 patch.object(p,"exact_provision_file",side_effect=exact), \
+                 patch.object(p,"private_directory",side_effect=private), \
+                 patch.object(p,"run",return_value=service):
+                with self.assertRaises(RuntimeError):
+                    p.resume_browser_provision(core,dict(baseline,sequence=4),files,resume=True)
+                with self.assertRaises(RuntimeError):
+                    p.resume_browser_provision(core,baseline,files)
+                (cfg/"update-signing-public.pem").unlink()
+                p.resume_browser_provision(core,baseline,files,resume=True)
+                self.assertFalse(marker.exists())
+                self.assertEqual((cfg/"update-signing-public.pem").read_bytes(),b"public")
+                with self.assertRaises(RuntimeError):
+                    p.resume_browser_provision(core,baseline,files,resume=True)
 
     def test_source_symlink_and_oversize_rejected(self):
         with tempfile.TemporaryDirectory() as d:
