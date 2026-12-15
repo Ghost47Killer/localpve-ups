@@ -217,3 +217,5 @@ UI tranche 2: operation cards with per-state counts and conservative result labe
 UI tranche 3: synchronized horizontal history zoom and pan, fixed axes, UTC viewport labels and reset. No extra history reads or interpolation. Authenticated script route follows existing session checks. Browser verification pending.
 
 UI tranche 4: settings section jump buttons, focused keyboard-accessible card navigation, maintenance separation and explicit backup/restore guidance. No management action or existing form authority changed. Installed visual and exact-head regression verification pending.
+
+UI regression remediation: synchronized history_view authoring module with bundled runtime, updated browser selector to renamed range link and added authenticated zoom/reset/pan, no-extra-query, mobile-width, dependency-status and settings-focus checks. Previous regression failed on old label and stale module; new exact-head CI required. No tests suppressed.
