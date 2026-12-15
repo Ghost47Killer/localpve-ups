@@ -51,6 +51,35 @@ class Archive(unittest.TestCase):
                 a.compact(self.root,self.owner,p,digest,"fixture",self.now)
         self.assertEqual(p["read_ledger_state"](self.root/"requests.json",self.owner),(self.records,set()))
 
+    def test_reviewed_unresolved_original_evidence_and_no_replay(self):
+        ident="b"*32
+        original=self.records[ident]
+        reviewed=a.review_identity("fixture",ident,original)
+        with a.locked(self.root,self.owner):
+            with self.assertRaises(ValueError):
+                a.unresolved_export(self.root,self.owner,self.records,self.now,"fixture",ident,"0"*64,"review")
+            path,identity=a.unresolved_export(self.root,self.owner,self.records,self.now,"fixture",ident,reviewed,"Host and controller independently checked")
+            with self.assertRaises(ValueError):
+                a.compact(self.root,self.owner,p,identity,"fixture",self.now)
+            result=a.compact(self.root,self.owner,p,identity,"fixture",self.now,reviewed=True)
+            self.assertEqual(result["compacted"],1)
+            self.assertEqual(a.compact(self.root,self.owner,p,identity,"fixture",self.now,reviewed=True)["compacted"],0)
+        import json
+        self.assertEqual(json.loads(path.read_bytes())["records"][ident],original)
+        records,retired=p["read_ledger_state"](self.root/"requests.json",self.owner)
+        self.assertNotIn(ident,records)
+        self.assertIn(ident,retired)
+        runner=Mock()
+        self.assertEqual(p["execute_request"](p["encode_request"]("guest-stop",ident,self.now),self.root,
+                    owner=self.owner,clock=lambda:self.now,runner=runner),"PVEUPS_V2_UNCERTAIN")
+        runner.assert_not_called()
+
+    def test_review_cannot_waive_recent_or_accepted_record(self):
+        for ident,now in (("b"*32,200),("a"*32,self.now)):
+            reviewed=a.review_identity("fixture",ident,self.records[ident])
+            with self.assertRaises(ValueError):
+                a.unresolved_export(self.root,self.owner,self.records,now,"fixture",ident,reviewed,"review")
+
     def test_active_and_uncertain_records_never_selected(self):
         selected=a.eligible(self.records,self.now)
         self.assertEqual(set(selected),{"a"*32})
