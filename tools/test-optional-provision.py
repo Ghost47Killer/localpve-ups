@@ -140,6 +140,37 @@ class ProvisionTests(unittest.TestCase):
                  patch.object(p,"load",return_value=web), self.assertRaises(RuntimeError):
                 p.worker_review()
 
+    def test_notification_remove_revokes_before_unlink_and_keeps_queue(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            config=root/"cfg"; config.mkdir()
+            units=root/"units"; units.mkdir()
+            unit=units/"pveups-notify.socket"; unit.write_bytes(b"unit")
+            script=root/"sender.py"; script.write_bytes(b"sender")
+            queue=root/"queue.json"; queue.write_bytes(b"evidence")
+            mark=config/".managed"; mark.write_bytes(b"pveups-notify-v1\n")
+            core=Mock()
+            def put(path,value,mode):
+                path.write_text(value)
+            core.put.side_effect=put
+            def firewall(_):
+                self.assertEqual((config/"egress.json").read_text(),"[]\n")
+                self.assertTrue(unit.exists() and script.exists())
+            core.firewall_apply_config.side_effect=firewall
+            with patch.multiple(p,NCFG=config,MARK=mark,UNITS=units), \
+                 patch.object(p,"current_config",return_value={"protection":False}), \
+                 patch.object(p,"read_regular",return_value=b"pveups-notify-v1\n"), \
+                 patch.object(p.pwd,"getpwnam",return_value=Mock(pw_uid=100,pw_shell="/usr/sbin/nologin")), \
+                 patch.object(p,"private_directory"), \
+                 patch.object(p,"notification_artifacts",return_value={unit:b"unit",script:b"sender"}), \
+                 patch.object(p,"exact_provision_file"), \
+                 patch.object(p,"notification_unit_state",side_effect=["busy","busy","idle","absent"]), \
+                 patch.object(p,"run"):
+                p.notification_remove(core)
+            self.assertFalse(unit.exists() or script.exists())
+            self.assertEqual(queue.read_bytes(),b"evidence")
+            self.assertTrue(mark.exists())
+
     def test_source_symlink_and_oversize_rejected(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)

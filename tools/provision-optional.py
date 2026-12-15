@@ -211,6 +211,77 @@ def notification_disable(core):
     print("Notifications disabled; private configuration and queue retained.")
 
 
+def notification_artifacts():
+    units = load(ROOT / "src/pveups_modules/notification_service.py", "notify_units")
+    files = {UNITS / "pveups-notify.socket": units.SOCKET_UNIT.encode(),
+             UNITS / "pveups-notify.service": units.SERVICE_UNIT.encode(),
+             LIB / "pveups-notify.py": read_regular(ROOT / "src/pveups-notify.py")}
+    for name in ("notifications.py", "notification_transport.py", "notification_worker.py"):
+        files[LIB / "pveups_modules" / name] = read_regular(ROOT / "src/pveups_modules" / name)
+    return files
+
+
+def notification_unit_state(unit):
+    fields = {}
+    keys = ("LoadState", "ActiveState", "Job", "FragmentPath", "DropInPaths")
+    result = run("systemctl", "show", *("--property=" + k for k in keys), unit.name, check=False)
+    for line in result.stdout.splitlines():
+        key, sep, value = line.partition("=")
+        if not sep or key not in keys or key in fields:
+            raise RuntimeError("Unexpected notification unit inspection.")
+        fields[key] = value
+    if set(fields) != set(keys) or fields["DropInPaths"]:
+        raise RuntimeError("Notification unit cannot be verified.")
+    if fields["LoadState"] == "not-found" and not fields["FragmentPath"] and fields["ActiveState"] == "inactive" and fields["Job"] in ("", "0"):
+        return "absent"
+    if result.returncode == 0 and fields["LoadState"] == "loaded" and fields["FragmentPath"] == str(unit):
+        return "idle" if fields["ActiveState"] == "inactive" and fields["Job"] in ("", "0") else "busy"
+    raise RuntimeError("Unexpected effective notification unit.")
+
+
+def notification_remove(core):
+    """Remove only reviewed executable artifacts, retaining private queue/config."""
+    config = current_config()
+    if config.get("protection") is not False or config.get("manual_override"):
+        raise RuntimeError("Disarm protection before optional service removal.")
+    if read_regular(MARK, root=True) != b"pveups-notify-v1\n":
+        raise RuntimeError("No managed notification service.")
+    user = pwd.getpwnam(NOTIFY)
+    if user.pw_uid == 0 or user.pw_shell != "/usr/sbin/nologin":
+        raise RuntimeError("Unsafe notification service account.")
+    private_directory(NCFG, 0o750, user.pw_gid)
+    files = notification_artifacts()
+    units = [p for p in files if p.parent == UNITS]
+    for path, raw in files.items():
+        if os.path.lexists(path):
+            exact_provision_file(path, raw, 0o644)
+    for unit in units:
+        notification_unit_state(unit)
+    # Revocation is durable before unit removal. No queue, account, config
+    # or history deletion; an interrupted transmission stays uncertain.
+    core.put(NCFG / "egress.json", "[]\n", 0o600)
+    core.firewall_apply_config(config)
+    for unit in units:
+        if notification_unit_state(unit) != "absent":
+            run("systemctl", "disable", "--now", unit.name, check=False)
+            run("systemctl", "stop", unit.name)
+        if notification_unit_state(unit) not in ("idle", "absent"):
+            raise RuntimeError("Notification unit did not stop.")
+    for path, raw in files.items():
+        if os.path.lexists(path):
+            exact_provision_file(path, raw, 0o644)
+            path.unlink()
+            fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    run("systemctl", "daemon-reload")
+    if any(notification_unit_state(unit) != "absent" for unit in units):
+        raise RuntimeError("Notification unit remains loaded.")
+    print("Notification runtime removed; account, configuration, queue and managed marker retained. Re-provision explicitly.")
+
+
 def trust_state(channel, version, commit, sequence):
     if channel not in ("development", "production"):
         raise RuntimeError("Invalid release channel.")
@@ -468,6 +539,7 @@ def main():
     notify = actions.add_parser("notifications")
     notify.add_argument("config", type=Path)
     actions.add_parser("disable-notifications")
+    actions.add_parser("remove-notifications")
     actions.add_parser("manual-worker")
     actions.add_parser("remove-manual-worker")
     upgrade = actions.add_parser("upgrade-browser-bootstrap")
@@ -492,6 +564,8 @@ def main():
                 notification_install(core, args.config)
             elif args.action == "disable-notifications":
                 notification_disable(core)
+            elif args.action == "remove-notifications":
+                notification_remove(core)
             elif args.action == "manual-worker":
                 manual_worker_install(core)
             elif args.action == "remove-manual-worker":
