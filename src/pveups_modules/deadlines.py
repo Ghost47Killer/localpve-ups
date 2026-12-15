@@ -1,6 +1,6 @@
 # SSH has an eight-second subprocess timeout. Three readiness checks, two
 # two-second pauses and a single poweroff request can consume 36 seconds.
-SSH_WINDOW = 8
+SSH_WINDOW = COORDINATED_SSH_WINDOW
 POWEROFF_WINDOW = 36
 FINAL_BARRIER_WINDOW = 8
 
@@ -143,6 +143,7 @@ def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked):
             rec = records[address] = dict(cutoff=None, feeds=sorted(feeds), recovery=0)
         previous = rec.get("cutoff")
         eligible = "stage_cutoff" in rec
+        previous_positive = rec.get("positive_estimate") is not False or rec.get("positive_cutoff") is not None
         # Old scalar records lack per-feed provenance. Keep an already
         # allocated limit; before first ALL eligibility a scalar from a
         # partial outage cannot establish the redundant target's cutoff.
@@ -157,9 +158,19 @@ def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked):
             if r is not None:
                 cutoff = sample_started + r["runtime"] * 60
                 if estimate is None:
-                    estimate = estimates[feed] = dict(cutoff=cutoff, recovery=0)
-                else:
-                    estimate["cutoff"] = min(estimate["cutoff"], cutoff)
+                    estimate = estimates[feed] = dict(cutoff=cutoff, recovery=0,
+                                                     zero_only=r["runtime"] == 0)
+                elif r["runtime"] > 0:
+                    if estimate.get("zero_only") is True:
+                        # No positive authority existed; a quantized zero is
+                        # not a hard bound on the first positive observation.
+                        estimate.update(cutoff=cutoff, zero_only=False)
+                    else:
+                        estimate["cutoff"] = min(estimate["cutoff"], cutoff)
+                        estimate["zero_only"] = False
+                # A later zero never erases or tightens an established
+                # positive deadline. Legacy records without provenance are
+                # conservatively treated as hard bounds.
             if estimate is None:
                 continue
             if estimate.get("recovery_epoch") != epoch:
@@ -169,23 +180,22 @@ def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked):
                              and address not in blocked, clock):
                 del estimates[feed]
         redundant = rules.get("ups_policy", "any") == "all"
-        if redundant:
-            utility = any(utility_reading(r) for r in valid.values())
-            candidates = [estimates[feed]["cutoff"] for feed in battery]
-            candidate = max(candidates) if candidates and not utility else None
-            if not eligible and utility:
-                rec["cutoff"] = None
-            elif candidate is not None:
-                rec["cutoff"] = min(previous, candidate) if eligible and previous is not None else candidate
-        else:
-            candidates = [estimates[feed]["cutoff"] for feed in assigned if feed in estimates]
-            candidate = min(candidates) if candidates else None
-            if candidate is not None:
-                rec["cutoff"] = min(previous, candidate) if previous is not None and (eligible or legacy) else candidate
-        # A positive estimate bound after eligibility is a real hard limit.
-        # A zero-minute sample is instead eligible for bounded native emergency
-        # handling; it cannot extend a previously allocated positive limit.
-        positive = candidate is not None and candidate > sample_started
+        utility = redundant and any(utility_reading(r) for r in valid.values())
+        selected_estimates = [estimates[feed] for feed in (battery if redundant else assigned)
+                              if feed in estimates]
+        hard = [e["cutoff"] for e in selected_estimates if e.get("zero_only") is not True]
+        zero = [e["cutoff"] for e in selected_estimates if e.get("zero_only") is True]
+        candidates = hard or zero
+        candidate = (max(candidates) if redundant else min(candidates)) if candidates and not utility else None
+        if not eligible and utility:
+            rec["cutoff"] = None
+        elif candidate is not None:
+            # An allocated stage is never renewed. A retained zero-only
+            # observation can be replaced by the first actual positive bound,
+            # but a previously established hard bound cannot be extended.
+            retain_previous = (eligible and previous_positive) or (legacy and not redundant)
+            rec["cutoff"] = min(previous, candidate) if previous is not None and retain_previous else candidate
+        positive = candidate is not None and bool(hard)
         rec["positive_estimate"] = positive
         if eligible and positive:
             current = rec.get("positive_cutoff")
@@ -263,7 +273,7 @@ def deadline_diagnostics(config, state, telemetry, clock, boot):
             return None
         if not finite(value):
             raise ValueError("Invalid retained cutoff.")
-        return min(86400,max(0,math.floor(value-clock)))
+        return min(10080 * 60,max(0,math.floor(value-clock)))
     for node in config["nodes"]:
         address=node["ip"]
         scope=state.get("node_scopes",{}).get(address,{})

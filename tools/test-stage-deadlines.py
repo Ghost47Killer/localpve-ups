@@ -88,6 +88,33 @@ class Tests(unittest.TestCase):
             self.assertEqual(deadline,160)
             self.assertEqual(refresh(),160)
 
+    def test_quantized_zero_before_and_after_first_positive_bound(self):
+        a="192.0.2.10"
+        n=node("192.0.2.2")
+        cfg=dict(ups=[dict(ip=a)], nodes=[n], poll=5)
+        for sequence, expected in (((0,1,1),165),((0,1,0),165),((1,0,1),160)):
+            for status in (2,3,4):
+                with self.subTest(sequence=sequence,status=status):
+                    state=dict(clock_boot_id="boot",coordinator_epoch="epoch")
+                    for tick,minutes in enumerate(sequence):
+                        now=100+tick*5
+                        readings=[(a,dict(source=5,seconds=tick*5,runtime=minutes,
+                                          charge=50,battery_status=status))]
+                        with patch.object(c,"runtime_wall",return_value=1000+tick*5):
+                            retained=c.retain_battery_cutoffs(cfg,state,readings,now,now,set())
+                        if tick==1:
+                            c.retain_stage_cutoffs(cfg,state,[n],now,now)
+                    self.assertEqual(retained[n["ip"]],expected)
+                    self.assertEqual(state["battery_cutoffs"][n["ip"]]["positive_cutoff"],expected)
+                    self.assertEqual(state["battery_cutoffs"][n["ip"]]["stage_cutoff"],141)
+                    snapshot=dict(cfg,_sample_started=110,_initial_readings=readings,
+                                  _retained_battery_cutoffs=retained,
+                                  _retained_positive_cutoffs={n["ip"]:expected},
+                                  _retained_stage_cutoffs={n["ip"]:141})
+                    with patch.object(c.time,"monotonic",return_value=110),patch.object(c,"latest_runtime_sample",return_value=([],None)):
+                        deadline,_=c.native_runtime_deadline(snapshot,n,146)
+                    self.assertEqual(deadline,141)
+
     def test_reboot_preserves_remaining_stage_and_battery_budget(self):
         for new_wall, expected in ((1010, 76), (900, 50), (2000, -914)):
             with self.subTest(wall=new_wall):

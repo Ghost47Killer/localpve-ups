@@ -1,5 +1,12 @@
 import re
 
+# Two bounded read-only SSH queries for each membership preflight, two
+# guest groups (request + status), late and final membership checks, final
+# verification, and a twelve-second scheduling allowance. Poweroff has a
+# separate reserved window and is not included in the guest deadline.
+COORDINATED_SSH_WINDOW = 8
+COORDINATED_MIN_DEADLINE = 11 * COORDINATED_SSH_WINDOW + 12
+
 
 def _configuration_number(value, low, high):
     result = int(value)
@@ -47,7 +54,8 @@ def validate_scopes(c):
         spec = cluster_settings(c, name)
         if not isinstance(spec, dict) or spec.get("mode") not in ("independent", "coordinated"):
             raise RuntimeError("Unsupported cluster mode.")
-        _configuration_number(spec.get("deadline", 180), 30, 240)
+        minimum = COORDINATED_MIN_DEADLINE if spec["mode"] == "coordinated" else 30
+        _configuration_number(spec.get("deadline", 180), minimum, 240)
         _configuration_number(spec.get("reserve", 60), 30, 300)
         if type(spec.get("stage", 1)) is not int or not 1 <= spec.get("stage", 1) <= 8:
             raise RuntimeError("Invalid coordinated cluster shutdown stage.")

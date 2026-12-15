@@ -491,6 +491,36 @@ class Release(unittest.TestCase):
         c.manual_cluster(self.d, "lab")
         self.assertEqual(send.call_count, 1)
 
+    def test_coordinated_minimum_deadline_configuration(self):
+        nodes=[dict(node,cluster="lab"),dict(node,ip="192.0.2.31",cluster="lab",late_guests=True)]
+        spec=dict(mode="coordinated",deadline=c.COORDINATED_MIN_DEADLINE-1,
+                  reserve=60,fallback="hold",outside=True)
+        cfg=dict(self.d,nodes=nodes,clusters={"lab":spec})
+        with self.assertRaises(RuntimeError):
+            c.validate_scopes(cfg)
+        spec["deadline"]=c.COORDINATED_MIN_DEADLINE
+        c.validate_scopes(cfg)
+        clock=[100.0]
+        def preflight(*args,**kwargs):
+            clock[0]+=10
+            return True
+        def request(*args,**kwargs):
+            clock[0]+=3
+            return (0,"PVEUPS_GUEST_STOP_ACCEPTED_V1")
+        def verify(*args,**kwargs):
+            clock[0]+=3
+            return True
+        with patch.object(c,"runtime_monotonic",side_effect=lambda:clock[0]), \
+             patch.object(c,"cluster_preflight",side_effect=preflight), \
+             patch.object(c,"guarded_request",side_effect=request) as send, \
+             patch.object(c,"guests_stopped",side_effect=verify), \
+             patch.object(c,"parallel",side_effect=lambda items,fn:[fn(x) for x in items]), \
+             patch.object(c,"latest_battery_cutoff",return_value=None), \
+             patch.object(c,"live_dispatch",return_value=[]) as final:
+            c.coordinated_dispatch(cfg,"lab",nodes)
+        self.assertEqual(send.call_count,2)
+        final.assert_called_once()
+
     def test_coordinated_barrier(self):
         n2 = dict(node, ip="192.0.2.31", late_guests=True, cluster="lab")
         n1 = dict(node, cluster="lab")

@@ -1656,7 +1656,7 @@ def perform(action, f):
         elif name not in groups:
             fail("Create a cluster first.")
         groups[name] = dict(mode=f.get("mode", ""),
-            deadline=c.number(f.get("deadline", 180), 30, 240), reserve=c.number(f.get("reserve", 60), 30, 300),
+            deadline=c.number(f.get("deadline", 180), c.COORDINATED_MIN_DEADLINE if f.get("mode") == "coordinated" else 30, 240), reserve=c.number(f.get("reserve", 60), 30, 300),
             fallback=f.get("fallback", "hold"), outside=f.get("outside") == "yes",
             stage=c.number(f.get("stage", c.cluster_settings(d, name).get("stage", 1)), 1, 8))
         save_config(d)
@@ -2957,7 +2957,7 @@ def cluster_form(csrf, name="", spec=None):
               + field("name", "Cluster ID / Name", placeholder="HomeLab"))
     fields += select("mode", "Shutdown policy", [("coordinated", "Coordinated (guests first, then hosts)"), ("independent", "Independent nodes; native manual cluster shutdown")], spec["mode"])
     fields += field("stage", "Coordinated cluster stage (1–8)", spec.get("stage", 1), "number")
-    fields += field("deadline", "Guest verification deadline (seconds; 30–240)", spec.get("deadline", 180), "number")
+    fields += field("deadline", "Guest verification deadline (seconds; coordinated 100–240, independent 30–240)", spec.get("deadline", 180), "number")
     fields += field("reserve", "UPS remaining runtime reserve (seconds; 30–300)", spec.get("reserve", 60), "number")
     fields += select("fallback", "When deadline expires", [("hold", "Hold host poweroff; inspect guests"), ("native", "Native graceful poweroff; Proxmox may force remaining guests")], spec.get("fallback", "hold"))
     fields += check("outside", "Active controller runs outside this protected cluster; all members enrolled; no HA", spec.get("outside", False))
@@ -3818,7 +3818,7 @@ function render(d){
   if(!d.monitor||!fresh||!info||info.status!=='retained_estimates'||!Object.keys(info.nodes||{}).length){
    add(timing,'p',!d.protection?'Automatic protection off':!fresh?'No fresh timing evidence':'No retained cutoff available','muted');
   }else{
-   const secs=v=>Number.isFinite(v)&&v>=0?Math.floor(v)+' s':'—';
+   const secs=v=>{if(!Number.isFinite(v)||v<0)return '—';const s=Math.floor(v);return s>=3600?Math.floor(s/3600)+' h '+Math.floor(s%3600/60)+' min':s+' s';};
    for(const [a,n] of Object.entries(info.nodes)){
     const row=add(timing,'div','','settingsrow');
     const detail=add(row,'div','');add(detail,'strong',a+' · '+(n.policy==='all'?'ALL feeds':'ANY feed'));
