@@ -57,6 +57,37 @@ class Tests(unittest.TestCase):
         self.assertEqual(c.runtime_budget(c1,[dict(n,ups_policy="any")],[(a,r(0)),(b,r(10))],0),0)
         self.assertEqual(c.runtime_budget(c1,[n,dict(n,ups_policy="any")],[(a,r(0)),(b,r(10))],0),0)
 
+    def test_low_battery_runtime_quantization(self):
+        a="192.0.2.10"
+        n=node("192.0.2.2")
+        def sample(minutes):
+            return [(a,dict(source=5,seconds=10,runtime=minutes,charge=5,battery_status=3))]
+        base=dict(ups=[dict(ip=a)],nodes=[n],poll=5,_sample_started=100)
+        cases=(
+            # Fresh zero estimate, no established positive cutoff: retain stage cap.
+            (0,105,136,{},136),
+            # A positive one-minute estimate anchors to sample start.
+            (1,105,200,{},160),
+            # Zero quantization must never erase a previously established positive bound.
+            (0,105,136,{"_retained_positive_cutoffs":{n["ip"]:110}},110),
+            # Stale zero sample is not authority for a fresh emergency window.
+            (0,130,166,{},100),
+            # An expired stage allocation remains expired.
+            (0,105,101,{},101),
+        )
+        for minutes,now,stage,extra,expected in cases:
+            with self.subTest(minutes=minutes,now=now,extra=extra):
+                cfg=dict(base,_initial_readings=sample(minutes),**extra)
+                with patch.object(c.time,"monotonic",return_value=now),patch.object(c,"latest_runtime_sample",return_value=([],None)):
+                    deadline,_=c.native_runtime_deadline(cfg,n,stage)
+                self.assertEqual(deadline,expected)
+        # A fresh zero observation may not extend the earlier nonzero bound.
+        cfg=dict(base,_initial_readings=sample(1))
+        with patch.object(c.time,"monotonic",return_value=105),patch.object(c,"latest_runtime_sample",return_value=(sample(0),105)):
+            deadline,refresh=c.native_runtime_deadline(cfg,n,200)
+            self.assertEqual(deadline,160)
+            self.assertEqual(refresh(),160)
+
     def test_reboot_preserves_remaining_stage_and_battery_budget(self):
         for new_wall, expected in ((1010, 76), (900, 50), (2000, -914)):
             with self.subTest(wall=new_wall):

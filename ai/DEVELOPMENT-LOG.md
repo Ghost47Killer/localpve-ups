@@ -218,3 +218,7 @@ Implemented durable signed-update rollback plans and boot-time write fences, an 
 
 ### Receiver capacity and bootstrap compatibility
 Added explicit accepted-record archive/compaction with permanent deduplication identities, and an exact predecessor trusted-bootstrap transition preserving signed trust state. Added offline tests; physical privileged acceptance remains pending. Previous 1770203 checkpoint completed CI successfully.
+
+
+### Final support diagnostics and audit preparation
+Added shared clock provider, closed receiver attempt diagnostics, UPS runtime compatibility matrix and low-minute quantization regression. Consolidated audit and soak checklist. No hardware compatibility certification, privileged or long-duration test execution, release promotion or physical actions.

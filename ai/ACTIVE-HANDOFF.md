@@ -174,3 +174,7 @@ Exact checkpoint 1770203 passed push CI (run 49639975283). Subsequent receiver a
 
 ## Final code-level audit tranche
 Added explicit unresolved receiver disposition, separated incident storage/recovery/admission/evidence from orchestration, and display-only timing/startup diagnostics. Last confirmed full CI checkpoint ba31897. Verify exact new head regressions; independent Codex review and actual privileged disposable system acceptance are still required. No merge, release promotion, live equipment changes or automatic rearm.
+
+
+## Next independent audit preparation
+Use docs/NEXT-AUDIT-CHECKPOINT.md for the consolidated audit inventory and exact-head acceptance contract and docs/UPS-RUNTIME-COMPATIBILITY.md for telemetry compatibility. Receiver refusal support diagnostics and shared clock provider added, quantization coverage expanded. Verify latest push and PR CI, independent audit, real installed acceptance and soak; code status is not release approval. Keep PR #7 draft and production unchanged.

@@ -1,0 +1,46 @@
+# Third independent audit — candidate handoff
+
+Branch: `dev/v1.0.3-reliability`. PR #7 remains draft. Do not merge, promote a release, arm protection, generate production signing keys or execute a physical power action from this review.
+
+Second independent audit exact baseline: `270e553ddbc85bf371ba2e2620520c6e2cf4e3b4`. It independently verified seven original findings in tested paths, partially resolved H-04 and substantially addressed L-01, with 79/81 release tests passing. New defects and operational acceptance requirements were recorded. This document supersedes older implementation-status wording, not the independent audit findings.
+
+## Audit inventory
+
+| Finding | Candidate correction / checkpoint | Required independent result |
+| --- | --- | --- |
+| H-01, H-02, H-03 | Original independent tested concurrency/recovery/dedup paths; subsequent module partition | Reproduce original scenarios at exact new head; no duplicate dispatch or cross-scope blockage |
+| M-01, M-02, M-03, M-04 | Original tested history/ownership/barrier/diagnostic paths | Preserve tested results, including late cluster changes |
+| H-04 / M-05 | Archive identity fix 52161b4, lifecycle 88f45fd, pending index 999d18f | Verify whole-group compaction, interrupted compaction, references, unresolved exclusion, ownership reclamation |
+| H-05 | 1b9f386 policy-aware per-feed battery deadline | Independently reproduce first depleted redundant feed followed by second feed failure |
+| H-06 | 1b9f386 bounded zero-minute native emergency semantics | Zero-runtime eligibility without renewing positive/stage deadline; quantization cases |
+| M-06 | 52161b4 synthetic clocks; 4ce9e51 shared clock provider | Reproduce with different uptime and controlled monotonic/wall clocks; full release suite |
+| M-07 | 52161b4 sample interval freshness | Stale or cross-boot monotonic data rejected even with fresh wall metadata |
+| M-08 | 1b9f386 refresh after readiness | Deadline cannot extend; actual final request bounded |
+| M-09 | 88f45fd streaming/reclamation; 999d18f bounded pending index | Representative historical/pending scale, interruption, restored snapshot safety, inode pressure |
+| R-01 | 88f45fd late cluster revalidation | Membership/quorum/HA change after preflight and before final send |
+| R-02 | 88f45fd conservative cross-boot budget | Reboot, invalid clock, downtime, deferred stage, no renewal |
+| R-03 | Console migration adapters, receiver archive/review | Actual authorized disposable two-console migration/rollback and restart |
+| R-04 | 437976d, fbad276, 1770203, ba31897 | Real isolated interruption/reboot/rollback matrix and trusted bootstrap compatibility |
+| R-05 | f7906e7 effective controller verifier, existing receiver verifier | Installed SSH/PAM/sudo/nft/systemd/TLS and negative-path validation |
+| P1.7 | c5e654f accepted archival; 10c4e9f unresolved disposition | Permanent dedup under timestamp change, archive tampering and crash; local/remote reconciliation |
+| L-01 / P2 | 081878d coordinator partition; ccf8b4f timing metrics; 4ce9e51 clock; 138a462 support diagnostics | Verify no change in authority; diagnostics remain nonauthoritative, no credentials |
+| P2 soak | Pending-index fixture and measurement runbook | Actual long-duration measurement pending |
+
+Commit abbreviations are historical implementation anchors; audit the entire exact current head, not only individual commits. No new finding is independently closed by a developer commit or a passing fixture.
+
+## Independent acceptance procedure
+
+1. Pin the exact PR head and inspect changes since the second audit. Verify draft state, deterministic module assembly, complete manifest, pinned installer sources, diff cleanliness, version/channel unchanged.
+2. Run the existing full workflow from the exact head, including release, history, archive, security, transport, timing and browser tests. Capture both push and PR conclusions and individual failures. Do not suppress a failing test.
+3. Reproduce the audit's original and new P0 scenarios using independent fake transport and clock fixtures. Include partial redundant-feed outage, zero/one-minute runtime, clock skew, positive limit, final readiness tightening, and controller-last order. Review all new code paths for fail-closed handling.
+4. Inspect the storage model and lifecycle: pending marker before reservation, durable results, archived operation references and digest binding, interrupted startup, explicit receiver disposition, full active/retired capacities, restored snapshots, old reader/new ledger incompatibility. No auto-eviction of uncertain evidence. Record resource measurements.
+5. Evaluate receiver migration and signed recovery on disposable installed Debian/Proxmox only, with explicit owner authorization and console access. Follow RECEIVER-V2-MIGRATION.md, OPTIONAL-SERVICES.md and VALIDATION.md. Confirm negative effective privileges and real restart behavior; record exact private evidence, not credentials. Test supported UPS semantics using UPS-RUNTIME-COMPATIBILITY.md.
+6. Produce a finding-by-finding report, with independent evidence and exact source locations. Separate confirmed fixed, partially fixed, regression, unresolved and not tested. Include limitations and release recommendation.
+
+## Long-duration acceptance protocol (not executed)
+
+Use an isolated appliance and fake telemetry/transport with no production network access, plus separately authorized representative installed testing. Run a long-duration monitor soak with stable utility, recurring simulated outages, recovery, disarm/rearm, independent and coordinated topology, known delays and invalid samples. Include restarts during pending work and at quiescence; create representative large historical storage and near-capacity receiver ledger using controlled fixtures. Measure startup reconciliation duration (journal and dashboard), RSS, disk bytes and free inodes, poll latency, history query latency, pending counts and deduplication results. Record environment, exact commit, duration, sample count, maximum observed latency and any failure. Verify every completed/uncertain request remains non-replayed. Actual pass/fail thresholds for hardware performance must be agreed before testing; no unmeasured performance guarantee is asserted.
+
+## Release gates
+
+No release until independent P0 acceptance, full exact-head CI, real installed acceptance R-03/R-04/R-05, representative scale/soak, and owner approval. No HA, Ceph, quorum override, ntfy or production signing key generation. Existing production remains unchanged.

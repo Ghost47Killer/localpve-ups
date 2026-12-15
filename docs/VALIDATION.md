@@ -67,3 +67,6 @@ The Dashboard shows retained per-feed/battery/stage timing estimates only after 
 
 ### Receiver attempt diagnostics
 The controller can label a bounded receiver response as busy, uncertain, refused, or transport failure. These are support hints only: all non-ACK power-changing attempts remain delivery-unconfirmed. Independently inspect the receiver clock, request ledger, exact enrollment policy and host state before any new authorized operation. Local deadline expiry before transmission is reported separately. No automatic retry is authorized by a refusal, and arbitrary remote output is not included in the result.
+
+## Consolidated next audit
+Use [NEXT-AUDIT-CHECKPOINT.md](NEXT-AUDIT-CHECKPOINT.md) for the finding-by-finding independent review and soak protocol. See [UPS-RUNTIME-COMPATIBILITY.md](UPS-RUNTIME-COMPATIBILITY.md) for the implemented telemetry contract and unverified hardware matrix. Code availability, exact-head CI, independent audit and installed-system acceptance are separate evidence categories.

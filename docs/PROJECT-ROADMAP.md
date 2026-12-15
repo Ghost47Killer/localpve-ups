@@ -135,3 +135,6 @@ Final gates: exact-head regression (checksums, bundle parity, receiver negative 
 ## Documents
 
 [Active handoff](../ai/ACTIVE-HANDOFF.md) | [Chronological development log](../ai/DEVELOPMENT-LOG.md) | [Receiver migration](RECEIVER-V2-MIGRATION.md) | [Optional services](OPTIONAL-SERVICES.md) | [Security](SECURITY.md) | [Validation](VALIDATION.md) | [Cluster shutdown](CLUSTER-SHUTDOWN.md) | [Local appliance](LOCAL-APPLIANCE.md).
+
+## Current pre-release candidate acceptance gate
+See NEXT-AUDIT-CHECKPOINT.md for the latest finding-by-finding implementation and acceptance matrix, and UPS-RUNTIME-COMPATIBILITY.md for the supported telemetry contract. Historical milestones in this file are progress records. Receiver archival, explicit unresolved disposition, trusted bootstrap transition, update recovery, pending index and effective security diagnostics are now implemented as candidates, not released or independently accepted. Physical R-03/R-04/R-05, actual long-duration scale/soak and exact-head independent regression remain open.
