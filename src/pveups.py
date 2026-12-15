@@ -1543,7 +1543,9 @@ def coordinated_dispatch(c, name, nodes, readings=()):
     start = time.monotonic()
     reserve = spec.get("reserve", 60)
     limit = spec.get("deadline", 180)
-    initial = battery_cutoff(c, nodes, readings, c.get("_sample_started", c.get("_batch_started")), reserve)
+    # Explicit readings without a batch timestamp retain the direct-call contract.
+    sampled_at = c.get("_sample_started", c.get("_batch_started", start))
+    initial = battery_cutoff(c, nodes, readings, sampled_at, reserve)
     end = start + limit
     if initial is not None:
         end = min(end, initial - POWEROFF_WINDOW)
