@@ -17,6 +17,48 @@ import sys
 import tempfile
 import time
 
+# BEGIN MODULE runtime_clock.py
+"""One controller clock provider for decision, transport and durable evidence.
+
+Production uses system time dynamically. Test injection is process-local and
+not a configuration or web input. Monotonic values never cross machines;
+wall time is used for persisted timestamps and receiver wire expiry.
+"""
+import time
+
+
+class RuntimeClock:
+    def __init__(self, *, wall=None, monotonic=None, sleep=None):
+        self._wall = wall
+        self._mono = monotonic
+        self._sleep = sleep
+
+    def wall(self):
+        return (self._wall if self._wall is not None else time.time)()
+
+    def monotonic(self):
+        return (self._mono if self._mono is not None else time.monotonic)()
+
+    def sleep(self, seconds):
+        return (self._sleep if self._sleep is not None else time.sleep)(seconds)
+
+
+RUNTIME_CLOCK = RuntimeClock()
+
+
+def runtime_wall():
+    return RUNTIME_CLOCK.wall()
+
+
+def runtime_monotonic():
+    return RUNTIME_CLOCK.monotonic()
+
+
+def runtime_sleep(seconds):
+    return RUNTIME_CLOCK.sleep(seconds)
+# END MODULE runtime_clock.py
+
+
 VERSION = "1.0.2"
 APP = Path("/usr/local/libexec/pveups.py")
 CFG = Path("/etc/pveups")
@@ -1102,7 +1144,8 @@ def allowed_receiver_command(node, command):
     return bool(match and 1 <= int(match[3])-int(match[2]) <= 30)
 
 
-def v2_capability(node, transport, clock=time.time):
+def v2_capability(node, transport, clock=None):
+    clock=time.time if clock is None else clock
     start=clock()
     try:
         result=transport(node,"capabilities-v2")
@@ -1115,7 +1158,9 @@ def v2_capability(node, transport, clock=time.time):
     return bool(match and 0<=end-start<=10 and start-V2_CLOCK_SKEW<=int(match[1])<=end+V2_CLOCK_SKEW)
 
 
-def power_wire(node,command,deadline=None,*,clock=time.time,monotonic=time.monotonic,token=secrets.token_hex):
+def power_wire(node,command,deadline=None,*,clock=None,monotonic=None,token=secrets.token_hex):
+    clock=time.time if clock is None else clock
+    monotonic=time.monotonic if monotonic is None else monotonic
     if receiver_protocol(node)==1 or command not in ("pveups-poweroff-v1","guest-stop-v1"):
         return command
     ttl=V2_TTL
@@ -1153,7 +1198,7 @@ def verify_node(n):
         return "unverified"
     denied = (126, "PVEUPS_REJECTED")
     if receiver_protocol(n) == 2:
-        if not v2_capability(n, ssh) or ssh(n, "capabilities-v1") != denied:
+        if not v2_capability(n, ssh, clock=runtime_wall) or ssh(n, "capabilities-v1") != denied:
             return "unverified"
         return "live" if all(ssh(n, probe) == denied for probe in ("pveups-denial-check", "")) else "unverified"
     result = ssh(n, "capabilities-v1")
@@ -1192,9 +1237,9 @@ def guarded_request(n, authorization, command, *, deadline=None):
             )
         ):
             return None
-        if deadline is not None and not time_for_request(deadline, time.monotonic()):
+        if deadline is not None and not time_for_request(deadline, runtime_monotonic()):
             return None
-        wire = power_wire(n, command, deadline)
+        wire = power_wire(n, command, deadline, clock=runtime_wall, monotonic=runtime_monotonic)
         if wire is None:
             return None
         return ssh(n, wire)
@@ -1203,10 +1248,10 @@ def guarded_request(n, authorization, command, *, deadline=None):
 def guarded_power(n, authorization, *, deadline=None):
     if deadline is None:
         return guarded_request(n, authorization, POWER)
-    if not time_for_request(deadline, time.monotonic()):
+    if not time_for_request(deadline, runtime_monotonic()):
         return "deadline"
     result = guarded_request(n, authorization, POWER, deadline=deadline)
-    if result is None and not time_for_request(deadline, time.monotonic()):
+    if result is None and not time_for_request(deadline, runtime_monotonic()):
         return "deadline"
     return result
 
@@ -1307,21 +1352,21 @@ def retryable_readiness(record, node, clock, boot_id):
 def receiver_ready(n, attempts=3, *, deadline=None):
     def can_probe():
         # Preserve room for the final bounded power request, not merely the probe.
-        return deadline is None or time_for_request(deadline, time.monotonic(), 2 * SSH_WINDOW)
+        return deadline is None or time_for_request(deadline, runtime_monotonic(), 2 * SSH_WINDOW)
     if receiver_protocol(n) == 2:
         if n.get("receiver") != "live" or not n.get("hostkey"):
             return False
         for attempt in range(attempts):
             if not can_probe():
                 return False
-            if v2_capability(n, ssh):
+            if v2_capability(n, ssh, clock=runtime_wall):
                 return True
             if attempt + 1 < attempts:
                 if not can_probe():
                     return False
-                time.sleep(2)
+                runtime_sleep(2)
         return False
-    return check_receiver(n, ssh, CAPABILITY, time.sleep, attempts, can_probe=can_probe)
+    return check_receiver(n, ssh, CAPABILITY, runtime_sleep, attempts, can_probe=can_probe)
 
 
 def bounded_delivery(n, authorization, deadline, progress=None, refresh=None, override=False):
@@ -1331,17 +1376,17 @@ def bounded_delivery(n, authorization, deadline, progress=None, refresh=None, ov
         if refresh is not None:
             deadline = min(deadline, refresh())
         return deadline
-    if not time_for_request(current(), time.monotonic(), 2 * SSH_WINDOW):
+    if not time_for_request(current(), runtime_monotonic(), 2 * SSH_WINDOW):
         return "NOT SENT — shutdown request deadline expired"
     def ready(node):
         return override or receiver_ready(node, deadline=current())
     def power(node, auth):
         final = current()
-        if not time_for_request(final, time.monotonic()):
+        if not time_for_request(final, runtime_monotonic()):
             return "deadline"
         return guarded_power(node, auth, deadline=final)
     result = deliver_once(n, authorization, ready, power, progress)
-    if result.startswith("NOT SENT — capability") and not time_for_request(current(), time.monotonic(), 2 * SSH_WINDOW):
+    if result.startswith("NOT SENT — capability") and not time_for_request(current(), runtime_monotonic(), 2 * SSH_WINDOW):
         return "NOT SENT — shutdown request deadline expired"
     return result
 
@@ -1380,7 +1425,7 @@ def native_runtime_deadline(c, n, stage_end):
     started = c.get("_sample_started")
     initial = battery_cutoff(c, [n], c.get("_initial_readings", ()), started, 0)
     zero = (initial is not None and initial == started
-            and 0 <= time.monotonic() - started <= max(25, c["poll"] * 3 + 10))
+            and 0 <= runtime_monotonic() - started <= max(25, c["poll"] * 3 + 10))
     retained = c.get("_retained_battery_cutoffs", {}).get(address)
     if not zero:
         for cutoff in (initial, retained):
@@ -1525,12 +1570,12 @@ def runtime_budget(c, nodes, readings, reserve):
 def latest_runtime_sample(c):
     try:
         data = json.loads((STATE / "telemetry.json").read_text())
-        age = time.time() - data["at"]
+        age = runtime_wall() - data["at"]
         max_age = max(25, c["poll"] * 3 + 10)
         if data.get("generation") == c.get("generation") and 0 <= age <= max_age:
             started = data.get("sample_started")
             completed = data.get("sample_completed")
-            now = time.monotonic()
+            now = runtime_monotonic()
             if (data.get("boot_id") == coordinator_boot() and type(started) in (int, float)
                     and type(completed) in (int, float)
                     and 0 <= started <= completed <= now
@@ -1654,7 +1699,7 @@ def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked):
     boot = state.get("clock_boot_id")
     if not boot:
         return {}
-    checkpoint_battery_clock(c, state, boot, clock, time.time())
+    checkpoint_battery_clock(c, state, boot, clock, runtime_wall())
     records = state["battery_cutoffs"]
     if (sample_started is None or not 0 <= sample_started <= clock
             or clock - sample_started > max(25, c["poll"] * 3 + 10)):
@@ -1840,7 +1885,7 @@ def coordinated_dispatch(c, name, nodes, readings=()):
     auth = c.get("authorization")
     def outcome(msg):
         return [(n["ip"], msg) for n in nodes]
-    start = time.monotonic()
+    start = runtime_monotonic()
     reserve = spec.get("reserve", 60)
     limit = spec.get("deadline", 180)
     # Explicit readings without a batch timestamp retain the direct-call contract.
@@ -1878,14 +1923,14 @@ def coordinated_dispatch(c, name, nodes, readings=()):
     recheck_window = 2 * SSH_WINDOW
     def revalidate():
         refresh_deadline()
-        if not time_for_request(end, time.monotonic(), recheck_window):
+        if not time_for_request(end, runtime_monotonic(), recheck_window):
             return False
         try:
             current = cluster_preflight(c, name, nodes, snapshot=True)
         except Exception:
             current = None
         refresh_deadline()
-        if current != identity or not current or time.monotonic() > end:
+        if current != identity or not current or runtime_monotonic() > end:
             LOG.warning("Cluster %s late membership/quorum/HA revalidation failed", name)
             return False
         return True
@@ -1907,13 +1952,13 @@ def coordinated_dispatch(c, name, nodes, readings=()):
         if late and not revalidate():
             complete = False
             break
-        if not time_for_request(end, time.monotonic(), SSH_WINDOW + FINAL_BARRIER_WINDOW + recheck_window):
+        if not time_for_request(end, runtime_monotonic(), SSH_WINDOW + FINAL_BARRIER_WINDOW + recheck_window):
             complete = False
             break
         parallel(group, request)
         while True:
             refresh_deadline()
-            if not time_for_request(end, time.monotonic(), SSH_WINDOW + FINAL_BARRIER_WINDOW + recheck_window):
+            if not time_for_request(end, runtime_monotonic(), SSH_WINDOW + FINAL_BARRIER_WINDOW + recheck_window):
                 complete = False
                 break
             try:
@@ -1924,7 +1969,7 @@ def coordinated_dispatch(c, name, nodes, readings=()):
             refresh_deadline()
             if len(stopped) != len(group):
                 stopped = [False] * len(group)
-            if time.monotonic() > end - FINAL_BARRIER_WINDOW:
+            if runtime_monotonic() > end - FINAL_BARRIER_WINDOW:
                 complete = False
                 break
             if journal:
@@ -1933,10 +1978,10 @@ def coordinated_dispatch(c, name, nodes, readings=()):
             if all(v is True for v in stopped):
                 break
             refresh_deadline()
-            if not time_for_request(end, time.monotonic(), SSH_WINDOW + FINAL_BARRIER_WINDOW + recheck_window):
+            if not time_for_request(end, runtime_monotonic(), SSH_WINDOW + FINAL_BARRIER_WINDOW + recheck_window):
                 complete = False
                 break
-            time.sleep(min(2, max(0, end - time.monotonic() - SSH_WINDOW - FINAL_BARRIER_WINDOW - recheck_window)))
+            runtime_sleep(min(2, max(0, end - runtime_monotonic() - SSH_WINDOW - FINAL_BARRIER_WINDOW - recheck_window)))
         if not complete:
             break
     if complete:
@@ -1945,7 +1990,7 @@ def coordinated_dispatch(c, name, nodes, readings=()):
             for n in nodes:
                 journal.update(n["ip"], "final_barrier_check")
         verified = []
-        if time_for_request(end, time.monotonic(), FINAL_BARRIER_WINDOW + recheck_window):
+        if time_for_request(end, runtime_monotonic(), FINAL_BARRIER_WINDOW + recheck_window):
             try:
                 verified = parallel(nodes, guests_stopped)
             except Exception:
@@ -1953,7 +1998,7 @@ def coordinated_dispatch(c, name, nodes, readings=()):
         # A new battery estimate may invalidate otherwise successful responses.
         refresh_deadline()
         complete = (len(verified)==len(nodes) and all(v is True for v in verified)
-                    and time.monotonic() <= end and revalidate())
+                    and runtime_monotonic() <= end and revalidate())
         if journal:
             for n in nodes:
                 journal.update(n["ip"], "final_barrier_verified" if complete else "final_barrier_failed")
@@ -1964,7 +2009,7 @@ def coordinated_dispatch(c, name, nodes, readings=()):
         LOG.warning("Cluster %s deadline reached — explicitly authorized native fallback; guests may be forced by Proxmox", name)
     else:
         LOG.warning("Cluster %s all guests verified stopped; requesting parallel physical poweroff", name)
-    power_end = final_dispatch_deadline(start, end, time.monotonic(), emergency=not complete)
+    power_end = final_dispatch_deadline(start, end, runtime_monotonic(), emergency=not complete)
     if stage_end is not None:
         power_end = min(power_end, stage_end)
     results = live_dispatch(dict(c, nodes=nodes, _poweroff_deadline=power_end))
@@ -1999,11 +2044,11 @@ def stage_batches(config, nodes):
 
 def dispatch_scopes(c, nodes, readings):
     # Initial runtime samples belong to the batch start, not each later stage.
-    c = dict(c, _batch_started=c.get("_batch_started", time.monotonic()))
+    c = dict(c, _batch_started=c.get("_batch_started", runtime_monotonic()))
     results = []
     allocated = 0
     for stage, members in stage_batches(c, nodes):
-        start = time.monotonic()
+        start = runtime_monotonic()
         window = stage_window(c, members, cluster_mode, cluster_settings)
         end = stage_cutoff(c["_batch_started"], allocated, start, window)
         allocated += window
@@ -2011,7 +2056,7 @@ def dispatch_scopes(c, nodes, readings):
         if journal:
             for n in members:
                 journal.update(n["ip"], "stage_" + str(stage) + "_starting")
-        if not time_for_request(end, time.monotonic(), 2 * SSH_WINDOW):
+        if not time_for_request(end, runtime_monotonic(), 2 * SSH_WINDOW):
             results.extend((n["ip"], "NOT SENT — shutdown request deadline expired") for n in members)
             continue
         results.extend(dispatch_stage(dict(c, _stage_deadline=end, _stage_started=start), members, readings))
@@ -2031,7 +2076,7 @@ def dispatch_stage(c, nodes, readings):
             native.append(n)
     # Native members have their own bounded window even if a parallel
     # coordinated group is allocated longer. No new window after a wait.
-    now = time.monotonic()
+    now = runtime_monotonic()
     native_end = min(c.get("_stage_deadline", now + POWEROFF_WINDOW),
                      c.get("_stage_started", now) + POWEROFF_WINDOW)
     native_config = dict(c, _poweroff_deadline=native_end,
@@ -2370,8 +2415,8 @@ def coordinator_reserve(config, nodes, operation_id, mode):
                  operation_id=operation_id, outage_id=operation_id, mode=mode, state="dispatching",
                  feeds=coordinator_feeds(config,n), recovery_seconds=config.get("recovery_seconds",0),
                  coordinated=bool(name and cluster_mode(config,name)=="coordinated"),
-                 recovered=False, recovery=0, boot_id=boot, completed_at=time.time(),
-                 completed_mono=time.monotonic())
+                 recovered=False, recovery=0, boot_id=boot, completed_at=runtime_wall(),
+                 completed_mono=runtime_monotonic())
         persist_json(STATE,r,coordinator_path(n["ip"]).name)
 
 
@@ -2395,7 +2440,7 @@ def coordinator_finish(nodes, operation_id, results):
         # a safe retry merely because the final transport expired.
         if r["coordinated"] and state in COORDINATOR_DEFINITE and state!="preflight_failed":
             state="uncertain"
-        r.update(state=state, completed_at=time.time(), completed_mono=time.monotonic(),
+        r.update(state=state, completed_at=runtime_wall(), completed_mono=runtime_monotonic(),
                  recovery=0, recovery_since=None, recovery_last=None)
         persist_json(STATE,r,coordinator_path(n["ip"]).name)
 # END MODULE incident_storage.py
@@ -2427,7 +2472,7 @@ def coordinator_recover(config, readings, clock, epoch, sample_started=None, blo
             if r.get("enrollment_id")!=n.get("enrollment_id"):
                 continue
             if r["state"]=="dispatching" and not operation_active({"id":r["operation_id"]}):
-                r.update(state="uncertain",boot_id=boot,completed_at=time.time(),completed_mono=time.monotonic(),
+                r.update(state="uncertain",boot_id=boot,completed_at=runtime_wall(),completed_mono=runtime_monotonic(),
                          recovery=0,recovery_since=None,recovery_last=None)
                 persist_json(STATE,r,coordinator_path(n["ip"]).name)
                 # A sample that began before orphan classification is not recovery evidence.
@@ -2446,7 +2491,7 @@ def coordinator_recover(config, readings, clock, epoch, sample_started=None, blo
                 continue
             policy=dict(config,recovery_seconds=max(r["recovery_seconds"],config.get("recovery_seconds",0)))
             if recovery_step(policy,r,restored,clock):
-                r.update(recovered=True,recovered_at=time.time())
+                r.update(recovered=True,recovered_at=runtime_wall())
             persist_json(STATE,r,coordinator_path(n["ip"]).name)
         finally:
             release_targets(locks)
@@ -2668,8 +2713,8 @@ def legacy_target_evidence(config,node,manual_candidates=None):
                 operation_id=identity,outage_id=identity,mode=mode,state=status,
                 feeds=coordinator_feeds(config,node),recovery_seconds=config.get("recovery_seconds",0),
                 coordinated=bool(name and cluster_mode(config,name)=="coordinated"),
-                recovered=False,recovery=0,boot_id=coordinator_boot(),completed_at=time.time(),
-                completed_mono=time.monotonic(),legacy_import=True,
+                recovered=False,recovery=0,boot_id=coordinator_boot(),completed_at=runtime_wall(),
+                completed_mono=runtime_monotonic(),legacy_import=True,
                 legacy_sources=sorted({i for i,_,_ in held}))
 
 
@@ -2923,7 +2968,7 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
         for name in selected_groups:
             if name in admitted_groups:
                 cluster_scopes[name]["sent"] = True
-    snapshot = dict(c, nodes=list(c["nodes"]), _batch_started=time.monotonic(),
+    snapshot = dict(c, nodes=list(c["nodes"]), _batch_started=runtime_monotonic(),
                     _sample_started=sample_started if sample_started is not None else clock,
                     _retained_battery_cutoffs=retained,
                     _retained_positive_cutoffs={a: r["positive_cutoff"]
@@ -2982,12 +3027,12 @@ import secrets
 
 class OperationJournal:
     """Separate, atomic operation record; never used as authority to replay a command."""
-    def __init__(self, nodes, kind, publish, clock=time.time, operation_id=None, owner_instance=None):
-        self.clock = clock
+    def __init__(self, nodes, kind, publish, clock=None, operation_id=None, owner_instance=None):
+        self.clock = runtime_wall if clock is None else clock
         self.publish = publish
         self.lock = threading.Lock()
         self.record = dict(id=operation_id or secrets.token_hex(16), kind=kind,
-                           started=clock(), updated=clock(), status="running",
+                           started=self.clock(), updated=self.clock(), status="running",
                            nodes={n["ip"]: dict(state="pending", name=n.get("name", n["ip"]),
                                                 enrollment_id=n.get("enrollment_id")) for n in nodes})
         if owner_instance is not None:
@@ -3203,7 +3248,7 @@ def operation_reconcile(path):
     for target in nodes.values():
         if target.get("state") not in ("accepted","readiness_failed","not_sent","expired","preflight_failed"):
             target.update(state="uncertain",result="Operation interrupted; verify independently")
-    record.update(status="interrupted",updated=time.time(),reconciled_at=time.time())
+    record.update(status="interrupted",updated=runtime_wall(),reconciled_at=runtime_wall())
     save_state(record,path.name)
     return record
 
@@ -3258,7 +3303,7 @@ def reconcile_automatic_startup():
             modified = True
         if modified:
             record["results"] = [(address, target.get("result")) for address, target in delivery.items()]
-            record["reconciled_at"] = time.time()
+            record["reconciled_at"] = runtime_wall()
             persist_incident_evidence(record)
             changed = True
         for scope in state.get("node_scopes", {}).values():
@@ -3510,14 +3555,14 @@ def manual_cluster(c, name, native=False):
         # Explicit emergency selection: deliver() checks each enrolled pinned
         # receiver independently; one offline node does not suppress others.
         return live_dispatch(dict(c, nodes=nodes, authorization=None,
-                                  _poweroff_deadline=time.monotonic() + POWEROFF_WINDOW))
+                                  _poweroff_deadline=runtime_monotonic() + POWEROFF_WINDOW))
     if c.get("_journal"):
         for n in nodes:
             c["_journal"].update(n["ip"], "cluster_preflight")
-    preflight_end = time.monotonic() + 5 * SSH_WINDOW
+    preflight_end = runtime_monotonic() + 5 * SSH_WINDOW
     if any(n.get("receiver") != "live" for n in nodes) or parallel(nodes, verify_node) != ["live"] * len(nodes):
         return [(n["ip"], "NOT SENT — cluster receiver preflight failed") for n in nodes]
-    if time.monotonic() > preflight_end:
+    if runtime_monotonic() > preflight_end:
         return [(n["ip"], "NOT SENT — shutdown request deadline expired") for n in nodes]
     manual = dict(c, nodes=nodes, authorization=None)
     return dispatch_scopes(manual, nodes, ())
@@ -3952,14 +3997,14 @@ def monitor():
 
     with open(STATE / "monitor.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        started=time.monotonic()
+        started=runtime_monotonic()
         reconcile_automatic_startup()
         reconcile_manual_startup()
-        elapsed=time.monotonic()-started
+        elapsed=runtime_monotonic()-started
         LOG.info("Startup evidence reconciliation completed in %.3f seconds",elapsed)
         try:
             save_state(dict(generation=c.get("generation"),boot_id=coordinator_boot(),
-                            at=time.time(),elapsed_ms=round(elapsed*1000)),"startup-status.json")
+                            at=runtime_wall(),elapsed_ms=round(elapsed*1000)),"startup-status.json")
         except (OSError,ValueError,RuntimeError):
             LOG.warning("Optional startup timing report unavailable.")
         monitor_loop(c, armed)
@@ -3989,7 +4034,7 @@ def health_snapshot(config, verify, cluster_check, targets, parallel, now):
 
 def scheduled_health(config):
     try:
-        data = health_snapshot(config, verify_node, cluster_preflight, protection_targets(config), parallel, time.time)
+        data = health_snapshot(config, verify_node, cluster_preflight, protection_targets(config), parallel, runtime_wall)
         save_state(data, "health.json")
     except Exception:
         LOG.warning("Scheduled receiver health check failed")
@@ -4233,13 +4278,13 @@ def monitor_loop(c, armed):
             return u["ip"], None
 
     while True:
-        start = time.monotonic()
+        start = runtime_monotonic()
         if worker is not None:
             worker.collect(state)
-        sample_started = time.monotonic()
+        sample_started = runtime_monotonic()
         readings = parallel(c["ups"], poll)
-        sample_completed = time.monotonic()
-        now = time.time()
+        sample_completed = runtime_monotonic()
+        now = runtime_wall()
         save_state(
             {"generation": c.get("generation"), "at": now, "readings": dict(readings),
              "sample_started": sample_started, "sample_completed": sample_completed, "boot_id": coordinator_boot()}, "telemetry.json"
@@ -4255,7 +4300,7 @@ def monitor_loop(c, armed):
             if not armed:
                 c["nodes"] = []
         if armed:
-            automatic_step(c, state, readings, now, worker, time.monotonic(), sample_started)
+            automatic_step(c, state, readings, now, worker, runtime_monotonic(), sample_started)
         else:
             # Manual operations may occur while monitoring is disarmed.
             # Use current inventory rather than the emptied automatic snapshot.
@@ -4263,7 +4308,7 @@ def monitor_loop(c, armed):
                 current = json.loads((CFG / "config.json").read_text())
                 if current.get("generation") == c.get("generation"):
                     coordinator_import_missing(current)
-                    coordinator_recover(current, readings, time.monotonic(), epoch, sample_started,
+                    coordinator_recover(current, readings, runtime_monotonic(), epoch, sample_started,
                                         coordinator_busy_scopes(current, worker))
             except (OSError, ValueError, KeyError, RuntimeError, TypeError):
                 LOG.warning("Shared incident recovery unavailable; held evidence preserved.")
@@ -4282,9 +4327,9 @@ def monitor_loop(c, armed):
                 metrics = {}
             try:
                 history_writer.submit(readings, now, metrics)
-                if time.monotonic() >= history_status_due:
+                if runtime_monotonic() >= history_status_due:
                     save_state(dict(generation=c.get("generation"),at=now,dropped_session=history_writer.dropped), "history-status.json")
-                    history_status_due = time.monotonic()+60
+                    history_status_due = runtime_monotonic()+60
             except Exception:
                 LOG.warning("Optional history sample unavailable.")
         # Receiver checks never block polling or send power-changing commands.
@@ -4295,16 +4340,16 @@ def monitor_loop(c, armed):
             if current.get("revision") != health_revision:
                 health_due = 0
             if (900 <= interval <= 86400 and current["nodes"] and readings
-                    and time.monotonic() >= health_due
+                    and runtime_monotonic() >= health_due
                     and (health_future is None or health_future.done())
                     and not (worker and worker.pending)
                     and all(utility_reading(r) for _, r in readings)):
                 health_future = health_executor.submit(scheduled_health, current)
                 health_revision = current.get("revision")
-                health_due = time.monotonic() + interval
+                health_due = runtime_monotonic() + interval
         except (OSError, ValueError, KeyError, TypeError):
             LOG.warning("Scheduled health configuration unavailable")
-        time.sleep(max(0, c["poll"] - (time.monotonic() - start)))
+        runtime_sleep(max(0, c["poll"] - (runtime_monotonic() - start)))
 
 
 # BEGIN MODULE notification_policy.py
@@ -4600,12 +4645,12 @@ def local_metrics_loop(c):
         try:
             metrics = dict(parallel(c["ups"], lambda u: (u["ip"], local_read_metrics(u))))
             save_state(
-                {"generation": c.get("generation"), "at": time.time(), "metrics": metrics},
+                {"generation": c.get("generation"), "at": runtime_wall(), "metrics": metrics},
                 "metrics.json",
             )
         except Exception:
             LOG.warning("Optional UPS metrics unavailable.")
-        time.sleep(30)
+        runtime_sleep(30)
 
 
 def local_test_all_ups():
@@ -4670,13 +4715,13 @@ def local_telemetry():
     p = STATE / "metrics.json"
     if p.is_file():
         extra = json.loads(p.read_text())
-        if extra.get("generation") == generation and 0 <= time.time() - extra.get("at", 0) < 90:
+        if extra.get("generation") == generation and 0 <= runtime_wall() - extra.get("at", 0) < 90:
             data["metrics"] = extra.get("metrics", {})
     try:
         health = json.loads((STATE / "health.json").read_text())
         config = json.loads((CFG / "config.json").read_text())
         if (health.get("revision") == config.get("revision")
-                and 0 <= time.time() - health["at"] <= config.get("health_interval", 3600) + 120
+                and 0 <= runtime_wall() - health["at"] <= config.get("health_interval", 3600) + 120
                 and config.get("health_interval", 3600)):
             data["health"] = health
     except (OSError, ValueError, TypeError, KeyError):
@@ -4690,14 +4735,14 @@ def local_telemetry():
         startup=operation_read(STATE/"startup-status.json")
         if (startup.get("generation")==generation and startup.get("boot_id")==coordinator_boot()
                 and type(startup.get("elapsed_ms")) is int and 0<=startup["elapsed_ms"]<=2**53
-                and type(startup.get("at")) in (int,float) and 0<=startup["at"]<=time.time()):
+                and type(startup.get("at")) in (int,float) and 0<=startup["at"]<=runtime_wall()):
             data["startup_reconciliation"]=dict(at=startup["at"],elapsed_ms=startup["elapsed_ms"])
     except (OSError,ValueError,KeyError,TypeError,RuntimeError):
         pass
     try:
         incident = read_state()
         try:
-            data["deadline_diagnostics"]=deadline_diagnostics(config,incident,data,time.monotonic(),coordinator_boot())
+            data["deadline_diagnostics"]=deadline_diagnostics(config,incident,data,runtime_monotonic(),coordinator_boot())
         except (OSError,ValueError,KeyError,TypeError,RuntimeError,AttributeError):
             data["deadline_diagnostics"]={"status":"unavailable","nodes":{}}
         record = incident.get("sent") or (incident.get("incidents") or [None])[-1]
@@ -5199,18 +5244,18 @@ def main():
             fail("History is disabled or UPS is not configured.")
         try:
             if cmd == "web-history-events":
-                result=history_events(STATE / "history.sqlite3", address, int(args[1]), time.time())
+                result=history_events(STATE / "history.sqlite3", address, int(args[1]), runtime_wall())
             else:
                 dropped=None
                 try:
                     status=json.loads((STATE/"history-status.json").read_text())
                     if (status.get("generation")==d.get("generation")
-                            and 0<=time.time()-status["at"]<120
+                            and 0<=runtime_wall()-status["at"]<120
                             and type(status["dropped_session"]) is int and status["dropped_session"]>=0):
                         dropped=status["dropped_session"]
                 except (OSError,ValueError,TypeError,KeyError):
                     pass
-                result=history_read(STATE / "history.sqlite3", address, int(args[1]), time.time(),
+                result=history_read(STATE / "history.sqlite3", address, int(args[1]), runtime_wall(),
                                     retention=d["history_days"],dropped=dropped)
             say(json.dumps(result))
         except sqlite3.Error:

@@ -35,6 +35,7 @@ jobs:
           python3 tools/test-receiver-migration-rehearsal.py
           python3 tools/test-stage-deadlines.py
           python3 tools/test-deadline-diagnostics.py
+          python3 tools/test-runtime-clock.py
       - name: Verify bounded historical telemetry storage
         run: python3 tools/test-history.py
       - name: Verify owner-signed release primitives

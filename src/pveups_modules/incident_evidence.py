@@ -123,8 +123,8 @@ def legacy_target_evidence(config,node,manual_candidates=None):
                 operation_id=identity,outage_id=identity,mode=mode,state=status,
                 feeds=coordinator_feeds(config,node),recovery_seconds=config.get("recovery_seconds",0),
                 coordinated=bool(name and cluster_mode(config,name)=="coordinated"),
-                recovered=False,recovery=0,boot_id=coordinator_boot(),completed_at=time.time(),
-                completed_mono=time.monotonic(),legacy_import=True,
+                recovered=False,recovery=0,boot_id=coordinator_boot(),completed_at=runtime_wall(),
+                completed_mono=runtime_monotonic(),legacy_import=True,
                 legacy_sources=sorted({i for i,_,_ in held}))
 
 

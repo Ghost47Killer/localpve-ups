@@ -110,7 +110,7 @@ def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked):
     boot = state.get("clock_boot_id")
     if not boot:
         return {}
-    checkpoint_battery_clock(c, state, boot, clock, time.time())
+    checkpoint_battery_clock(c, state, boot, clock, runtime_wall())
     records = state["battery_cutoffs"]
     if (sample_started is None or not 0 <= sample_started <= clock
             or clock - sample_started > max(25, c["poll"] * 3 + 10)):

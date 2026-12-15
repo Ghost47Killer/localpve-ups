@@ -5,12 +5,12 @@ import secrets
 
 class OperationJournal:
     """Separate, atomic operation record; never used as authority to replay a command."""
-    def __init__(self, nodes, kind, publish, clock=time.time, operation_id=None, owner_instance=None):
-        self.clock = clock
+    def __init__(self, nodes, kind, publish, clock=None, operation_id=None, owner_instance=None):
+        self.clock = runtime_wall if clock is None else clock
         self.publish = publish
         self.lock = threading.Lock()
         self.record = dict(id=operation_id or secrets.token_hex(16), kind=kind,
-                           started=clock(), updated=clock(), status="running",
+                           started=self.clock(), updated=self.clock(), status="running",
                            nodes={n["ip"]: dict(state="pending", name=n.get("name", n["ip"]),
                                                 enrollment_id=n.get("enrollment_id")) for n in nodes})
         if owner_instance is not None:
@@ -226,7 +226,7 @@ def operation_reconcile(path):
     for target in nodes.values():
         if target.get("state") not in ("accepted","readiness_failed","not_sent","expired","preflight_failed"):
             target.update(state="uncertain",result="Operation interrupted; verify independently")
-    record.update(status="interrupted",updated=time.time(),reconciled_at=time.time())
+    record.update(status="interrupted",updated=runtime_wall(),reconciled_at=runtime_wall())
     save_state(record,path.name)
     return record
 
@@ -281,7 +281,7 @@ def reconcile_automatic_startup():
             modified = True
         if modified:
             record["results"] = [(address, target.get("result")) for address, target in delivery.items()]
-            record["reconciled_at"] = time.time()
+            record["reconciled_at"] = runtime_wall()
             persist_incident_evidence(record)
             changed = True
         for scope in state.get("node_scopes", {}).values():

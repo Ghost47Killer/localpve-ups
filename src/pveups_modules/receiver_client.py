@@ -31,7 +31,8 @@ def allowed_receiver_command(node, command):
     return bool(match and 1 <= int(match[3])-int(match[2]) <= 30)
 
 
-def v2_capability(node, transport, clock=time.time):
+def v2_capability(node, transport, clock=None):
+    clock=time.time if clock is None else clock
     start=clock()
     try:
         result=transport(node,"capabilities-v2")
@@ -44,7 +45,9 @@ def v2_capability(node, transport, clock=time.time):
     return bool(match and 0<=end-start<=10 and start-V2_CLOCK_SKEW<=int(match[1])<=end+V2_CLOCK_SKEW)
 
 
-def power_wire(node,command,deadline=None,*,clock=time.time,monotonic=time.monotonic,token=secrets.token_hex):
+def power_wire(node,command,deadline=None,*,clock=None,monotonic=None,token=secrets.token_hex):
+    clock=time.time if clock is None else clock
+    monotonic=time.monotonic if monotonic is None else monotonic
     if receiver_protocol(node)==1 or command not in ("pveups-poweroff-v1","guest-stop-v1"):
         return command
     ttl=V2_TTL

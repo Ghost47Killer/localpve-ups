@@ -159,8 +159,8 @@ def coordinator_reserve(config, nodes, operation_id, mode):
                  operation_id=operation_id, outage_id=operation_id, mode=mode, state="dispatching",
                  feeds=coordinator_feeds(config,n), recovery_seconds=config.get("recovery_seconds",0),
                  coordinated=bool(name and cluster_mode(config,name)=="coordinated"),
-                 recovered=False, recovery=0, boot_id=boot, completed_at=time.time(),
-                 completed_mono=time.monotonic())
+                 recovered=False, recovery=0, boot_id=boot, completed_at=runtime_wall(),
+                 completed_mono=runtime_monotonic())
         persist_json(STATE,r,coordinator_path(n["ip"]).name)
 
 
@@ -184,6 +184,6 @@ def coordinator_finish(nodes, operation_id, results):
         # a safe retry merely because the final transport expired.
         if r["coordinated"] and state in COORDINATOR_DEFINITE and state!="preflight_failed":
             state="uncertain"
-        r.update(state=state, completed_at=time.time(), completed_mono=time.monotonic(),
+        r.update(state=state, completed_at=runtime_wall(), completed_mono=runtime_monotonic(),
                  recovery=0, recovery_since=None, recovery_last=None)
         persist_json(STATE,r,coordinator_path(n["ip"]).name)

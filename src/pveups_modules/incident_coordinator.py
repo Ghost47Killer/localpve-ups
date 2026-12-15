@@ -202,7 +202,7 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
         for name in selected_groups:
             if name in admitted_groups:
                 cluster_scopes[name]["sent"] = True
-    snapshot = dict(c, nodes=list(c["nodes"]), _batch_started=time.monotonic(),
+    snapshot = dict(c, nodes=list(c["nodes"]), _batch_started=runtime_monotonic(),
                     _sample_started=sample_started if sample_started is not None else clock,
                     _retained_battery_cutoffs=retained,
                     _retained_positive_cutoffs={a: r["positive_cutoff"]

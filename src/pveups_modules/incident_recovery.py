@@ -23,7 +23,7 @@ def coordinator_recover(config, readings, clock, epoch, sample_started=None, blo
             if r.get("enrollment_id")!=n.get("enrollment_id"):
                 continue
             if r["state"]=="dispatching" and not operation_active({"id":r["operation_id"]}):
-                r.update(state="uncertain",boot_id=boot,completed_at=time.time(),completed_mono=time.monotonic(),
+                r.update(state="uncertain",boot_id=boot,completed_at=runtime_wall(),completed_mono=runtime_monotonic(),
                          recovery=0,recovery_since=None,recovery_last=None)
                 persist_json(STATE,r,coordinator_path(n["ip"]).name)
                 # A sample that began before orphan classification is not recovery evidence.
@@ -42,7 +42,7 @@ def coordinator_recover(config, readings, clock, epoch, sample_started=None, blo
                 continue
             policy=dict(config,recovery_seconds=max(r["recovery_seconds"],config.get("recovery_seconds",0)))
             if recovery_step(policy,r,restored,clock):
-                r.update(recovered=True,recovered_at=time.time())
+                r.update(recovered=True,recovered_at=runtime_wall())
             persist_json(STATE,r,coordinator_path(n["ip"]).name)
         finally:
             release_targets(locks)
