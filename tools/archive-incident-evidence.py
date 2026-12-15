@@ -273,11 +273,11 @@ def export(ctl,directory):
 def compact(ctl,bundle,expected):
     if not ARCHIVE_NAME.fullmatch(bundle.name):
         raise ValueError("Invalid archive directory name.")
-    manifest,identity=verify_bundle(bundle)
-    if identity!=expected:
+    manifest,archive_digest=verify_bundle(bundle)
+    if archive_digest!=expected:
         raise ValueError("Reviewed archive digest differs.")
-    index=ctl.cfg/("incident-archive-index-"+identity+".json")
-    index_data=dict(schema=1,archive=str(bundle),digest=identity,manifest=manifest)
+    index=ctl.cfg/("incident-archive-index-"+archive_digest+".json")
+    index_data=dict(schema=1,archive=str(bundle),digest=archive_digest,manifest=manifest)
     prior=ctl.r["safe_json"](index,0,optional=True)
     if prior is not None and prior!=index_data:
         raise ValueError("Archive index differs.")
@@ -293,11 +293,11 @@ def compact(ctl,bundle,expected):
         if name not in members or members[name]["sha256"]!=entry["sha256"]:
             raise ValueError("Record is now active, unresolved or changed.")
         wanted[name]=members[name]
-    for identity in {entry["identity"] for entry in wanted.values()}:
-        if set(groups[identity])!={name for name,entry in wanted.items() if entry["identity"]==identity}:
+    for operation_id in {entry["identity"] for entry in wanted.values()}:
+        if set(groups[operation_id])!={name for name,entry in wanted.items() if entry["identity"]==operation_id}:
             raise ValueError("Operation group changed since export.")
     # The complete archive is verified again before durable index publication.
-    if verify_bundle(bundle)!=(manifest,identity):
+    if verify_bundle(bundle)!=(manifest,archive_digest):
         raise ValueError("Archive changed during review.")
     if prior is None:
         ctl.c["put"](index,json.dumps(index_data,sort_keys=True)+"\n",0o600)
@@ -309,7 +309,7 @@ def compact(ctl,bundle,expected):
             raise ValueError("Local evidence changed before compaction.")
         (ctl.state/name).unlink()
         sync_dir(ctl.state)
-    return dict(compacted=len(wanted),archive=str(bundle),digest=identity,
+    return dict(compacted=len(wanted),archive=str(bundle),digest=archive_digest,
                 reclaimed_bytes=sum(e["size"] for e in wanted.values()),
                 unresolved_deleted=0)
 

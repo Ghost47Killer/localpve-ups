@@ -29,6 +29,7 @@ jobs:
           python3 tools/test-receiver-v2-policy.py
           python3 tools/test-controller-maintenance.py
           python3 tools/test-controller-maintenance-review.py
+          python3 tools/test-incident-archive.py
           python3 tools/test-receiver-migration-rehearsal.py
           python3 tools/test-stage-deadlines.py
       - name: Verify bounded historical telemetry storage

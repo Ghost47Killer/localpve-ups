@@ -1459,11 +1459,15 @@ def latest_runtime_sample(c):
     try:
         data = json.loads((STATE / "telemetry.json").read_text())
         age = time.time() - data["at"]
-        if data.get("generation") == c.get("generation") and 0 <= age <= max(25, c["poll"] * 3 + 10):
+        max_age = max(25, c["poll"] * 3 + 10)
+        if data.get("generation") == c.get("generation") and 0 <= age <= max_age:
             started = data.get("sample_started")
+            completed = data.get("sample_completed")
             now = time.monotonic()
             if (data.get("boot_id") == coordinator_boot() and type(started) in (int, float)
-                    and 0 <= now - started):
+                    and type(completed) in (int, float)
+                    and 0 <= started <= completed <= now
+                    and now - started <= max_age):
                 return list(data["readings"].items()), started
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         pass
@@ -3865,11 +3869,13 @@ def monitor_loop(c, armed):
         start = time.monotonic()
         if worker is not None:
             worker.collect(state)
+        sample_started = time.monotonic()
         readings = parallel(c["ups"], poll)
+        sample_completed = time.monotonic()
         now = time.time()
         save_state(
             {"generation": c.get("generation"), "at": now, "readings": dict(readings),
-             "sample_started": start, "boot_id": coordinator_boot()}, "telemetry.json"
+             "sample_started": sample_started, "sample_completed": sample_completed, "boot_id": coordinator_boot()}, "telemetry.json"
         )
         for address, r in readings:
             if r is not None:
@@ -3882,7 +3888,7 @@ def monitor_loop(c, armed):
             if not armed:
                 c["nodes"] = []
         if armed:
-            automatic_step(c, state, readings, now, worker, time.monotonic(), start)
+            automatic_step(c, state, readings, now, worker, time.monotonic(), sample_started)
         else:
             # Manual operations may occur while monitoring is disarmed.
             # Use current inventory rather than the emptied automatic snapshot.
@@ -3890,7 +3896,7 @@ def monitor_loop(c, armed):
                 current = json.loads((CFG / "config.json").read_text())
                 if current.get("generation") == c.get("generation"):
                     coordinator_import_missing(current)
-                    coordinator_recover(current, readings, time.monotonic(), epoch, start,
+                    coordinator_recover(current, readings, time.monotonic(), epoch, sample_started,
                                         coordinator_busy_scopes(current, worker))
             except (OSError, ValueError, KeyError, RuntimeError, TypeError):
                 LOG.warning("Shared incident recovery unavailable; held evidence preserved.")

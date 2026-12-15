@@ -272,7 +272,9 @@ class Release(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text())["nodes"][n["ip"]]["state"], "dispatching")
             return 0, "PVEUPS_ACCEPTED_V1"
         self.stub(c, "guarded_power", side_effect=power)
-        c.automatic_step(self.d, c.read_state(), [(ups["ip"], dict(battery, battery_status=3))], 1)
+        epoch = 1000000.0
+        with patch.object(c.time, "monotonic", return_value=epoch):
+            c.automatic_step(self.d, c.read_state(), [(ups["ip"], dict(battery, battery_status=3))], 1, clock=epoch)
         incident = c.read_state()["sent"]
         report = json.loads((self.tmp / c.automatic_journal_name(incident["incident_id"])).read_text())
         self.assertEqual(report["nodes"][n["ip"]]["state"], "accepted")
@@ -280,6 +282,25 @@ class Release(unittest.TestCase):
         self.assertEqual(c.operation_summary(dict(report, status="running"), False)["status"], "interrupted_or_unknown")
         with self.assertRaises(RuntimeError):
             c.automatic_journal_name("../unsafe")
+
+    def test_runtime_sample_requires_fresh_monotonic_interval(self):
+        self.d["generation"] = "fixture"
+        self.stub(c, "coordinator_boot", return_value="boot")
+        for epoch in (1000.0, 1000000.0):
+            for started, completed, valid in (
+                (epoch-5, epoch-1, True),
+                (epoch-600, epoch-1, False),
+                (epoch+1, epoch+2, False),
+                (epoch-5, epoch-6, False),
+                (epoch-5, epoch+1, False),
+            ):
+                with self.subTest(epoch=epoch, started=started, completed=completed):
+                    (self.tmp / "telemetry.json").write_text(json.dumps(dict(
+                        generation="fixture", at=100.0, boot_id="boot",
+                        sample_started=started, sample_completed=completed,
+                        readings={ups["ip"]: battery})))
+                    with patch.object(c.time, "monotonic", return_value=epoch), patch.object(c.time, "time", return_value=100.0):
+                        self.assertEqual(c.latest_runtime_sample(self.d)[1], started if valid else None)
 
     def test_manual_numbered_cluster_authorization(self):
         self.d["clusters"] = {"7": dict(mode="independent")}
@@ -695,7 +716,9 @@ class Release(unittest.TestCase):
 
         c.ssh.side_effect = answer
         for index, r in enumerate([battery] * 5 + [utility, battery, utility, utility] + [battery] * 3):
-            c.automatic_step(self.d, c.read_state(), [(ups["ip"], utility), ("192.0.2.11", r)], index)
+            clock = 1000000.0 + index
+            with patch.object(c.time, "monotonic", return_value=clock):
+                c.automatic_step(self.d, c.read_state(), [(ups["ip"], utility), ("192.0.2.11", r)], index, clock=clock)
         self.assertEqual(len(c.read_state()["incidents"]), 2)
         self.assertEqual(sum(x.args[1] == c.POWER for x in c.ssh.call_args_list), 2)
 

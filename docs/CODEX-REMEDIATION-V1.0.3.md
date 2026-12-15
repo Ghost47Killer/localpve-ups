@@ -93,3 +93,9 @@ P1 in order: finish cumulative battery-aware deadlines; fix indexed maximum-capa
 - No unresolved high-risk incident state, no evidence loss, no duplicate send on ambiguous delivery.
 - Exact-head push and PR regression green, plus disposable appliance acceptance for actual OS/SSH/sudo/systemd/network behavior.
 - Second independent audit of the current code (including #44 onward), separate owner authorization for any physical actions and release. Draft PR #7 stays open; production channel unchanged.
+
+## Second independent pre-release audit (2026-12-15)
+
+Audited checkpoint: `270e553ddbc85bf371ba2e2620520c6e2cf4e3b4`. Draft PR #7 remains blocked. Independent audit verified H-01, H-02, H-03 (tested paths), M-01, M-02, M-03 and M-04 (diagnostic); H-04 partially resolved and L-01 substantially addressed. Release suite was 79/81, with uptime-dependent immediate-result and incident-restart failures. New findings H-05, H-06, M-05 through M-09 and operational gates R-01 through R-05 remain tracked; none may be closed on implementation alone.
+
+First remediation change: M-05 separates archive digest from operation identity and adds disposable archive regression cases; M-06 aligns the two failed fixtures with an explicit synthetic monotonic epoch; M-07 bounds monotonic sample age and records collection completion. Regression and independent verification are pending. H-04 remains open until archive lifecycle and ownership scaling are verified. H-05/H-06/M-08 must be addressed together; no release or production authorization is implied.
