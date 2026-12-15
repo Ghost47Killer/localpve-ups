@@ -109,13 +109,17 @@ def check_idle(state, web, update, monitor_owner, root_owner):
 
 
 def inspect_snapshot(cfg, state, web, update, revision, enrollment, identity, core, *,
-                     monitor_owner, root_owner=0, clock=time.time):
+                     monitor_owner, root_owner=0, clock=time.time, expected_fence=None):
     core["maintenance_record"](revision, enrollment, identity)
     safe_directory(cfg, root_owner)
     safe_directory(state, monitor_owner, private=True)
     safe_directory(web, root_owner)
-    for name in (".receiver-maintenance.json", ".removal"):
-        require_absent(cfg / name)
+    require_absent(cfg / ".removal")
+    if expected_fence is None:
+        require_absent(cfg / ".receiver-maintenance.json")
+    elif (expected_fence != core["maintenance_record"](expected_fence["revision"], enrollment, identity)
+          or safe_json(cfg / ".receiver-maintenance.json", root_owner) != expected_fence):
+        raise ReviewRefused("Active maintenance record does not match reviewed identity.")
     data = safe_json(cfg / "config.json", root_owner)
     if (data.get("protection") is not False or data.get("authorization")
             or data.get("monitor_mode") == "cluster" or data.get("manual_override")
