@@ -36,7 +36,7 @@ LIB = Path("/usr/local/libexec")
 SOCKET = "/run/pveups-web-broker.sock"
 PORT = 8443
 LIMIT = 65536
-POLICY = {"poll": 5, "charge": 30, "runtime": 10, "confirm": 3, "loss_timeout": 0, "recovery_seconds": 300, "max_battery_seconds": 0, "health_interval": 3600}
+POLICY = {"poll": 5, "charge": 30, "runtime": 10, "confirm": 3, "loss_timeout": 0, "recovery_seconds": 300, "max_battery_seconds": 0, "health_interval": 3600, "history_days": 0}
 CORE = None
 
 
@@ -121,7 +121,7 @@ def label(v):
 def validate_policy(f):
     c = core()
     p = {
-        k: c.number(f.get(k, 3600 if k == "health_interval" else 0) if k in ("recovery_seconds", "max_battery_seconds", "health_interval") else f[k], lo, hi)
+        k: c.number(f.get(k, 3600 if k == "health_interval" else 0) if k in ("recovery_seconds", "max_battery_seconds", "health_interval", "history_days") else f[k], lo, hi)
         for k, lo, hi in [
             ("poll", 5, 60),
             ("charge", 1, 100),
@@ -131,6 +131,7 @@ def validate_policy(f):
             ("recovery_seconds", 0, 3600),
             ("max_battery_seconds", 0, 86400),
             ("health_interval", 0, 86400),
+            ("history_days", 0, 90),
         ]
     }
     if 0 < p["health_interval"] < 900:
@@ -243,7 +244,7 @@ def save_config(new, arming=False):
     restart = (
         old.get("protection")
         or arming
-        or any(new.get(k) != old.get(k) for k in ("ups", "poll", "monitor_enabled"))
+        or any(new.get(k) != old.get(k) for k in ("ups", "poll", "monitor_enabled", "history_days"))
     )
     if restart:
         new["generation"] = secrets.token_hex(16)
@@ -312,7 +313,7 @@ def sanitized(d):
             for n in d["nodes"]
         ],
         "clusters": d.get("clusters", {}),
-        "policy": {k: d.get(k, 3600 if k == "health_interval" else 0) if k in ("recovery_seconds", "max_battery_seconds", "health_interval") else d[k] for k in POLICY},
+        "policy": {k: d.get(k, 3600 if k == "health_interval" else 0) if k in ("recovery_seconds", "max_battery_seconds", "health_interval", "history_days") else d[k] for k in POLICY},
         "protection": d.get("protection") is True,
         "monitor_enabled": d.get("monitor_enabled", True),
         "revision": d.get("revision", ""),
@@ -1114,6 +1115,50 @@ def request_notification_test(d, f, socket_factory=socket.socket):
     return "Test submitted to local notification ingress. Delivery is not confirmed; refresh Settings and check the destination."
 
 
+# BEGIN MODULE history_view.py
+"""Closed history response validation and CSV formatting."""
+import csv
+import io
+
+HISTORY_WINDOWS = (1, 6, 24, 168, 720, 2160)
+
+
+def checked_history(data, address):
+    if not isinstance(data, dict) or data.get("address") != address:
+        raise ValueError("Invalid history response.")
+    start, end, width = (data.get(k) for k in ("start","end","bucket_seconds"))
+    if (any(type(v) is not int for v in (start,end,width)) or not 0 <= start <= end < 2**53
+            or not 1 <= width <= 10800 or end-start > 90*86400):
+        raise ValueError("Invalid history range.")
+    rows = data.get("rows")
+    if not isinstance(rows, list) or len(rows) > 721:
+        raise ValueError("Invalid history rows.")
+    prior = -1
+    clean = []
+    for row in rows:
+        if not isinstance(row,list) or len(row) != 6:
+            raise ValueError("Invalid history row.")
+        at, source, *values = row
+        if (type(at) is not int or not start <= at <= end or at <= prior
+                or source not in ("utility","battery","other","unknown")
+                or any(v is not None and (type(v) is not int or not 0 <= v <= limit)
+                       for v,limit in zip(values,(100,10080,200,1000)))
+                or source == "unknown" and any(v is not None for v in values)):
+            raise ValueError("Invalid history value.")
+        clean.append(row)
+        prior = at
+    return dict(address=address,start=start,end=end,bucket_seconds=width,rows=clean)
+
+
+def history_csv(data):
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(("timestamp_utc_epoch","source","charge_percent","runtime_minutes","load_percent","input_voltage"))
+    writer.writerows(data["rows"])
+    return out.getvalue()
+# END MODULE history_view.py
+
+
 def perform(action, f):
     # Only this closed dispatch is callable by the separate web account.
     if action != "password" and setup_required(auth_record()):
@@ -1139,6 +1184,13 @@ def perform(action, f):
         except (sp.SubprocessError, OSError, ValueError):
             out["telemetry"] = {}
         return out
+    if action == "history":
+        if set(f) != {"ip", "hours"} or not d.get("history_days", 0):
+            fail("History is disabled or request is invalid.")
+        address = addr(f["ip"])
+        if address not in {u["ip"] for u in d["ups"]} or int(f["hours"]) not in HISTORY_WINDOWS:
+            fail("Select a configured UPS and supported history window.")
+        return checked_history(json.loads(monitor_command("web-history", address, str(int(f["hours"])), timeout=5)), address)
     if action == "browser_update":
         return request_browser_update(d, f)
     if action == "notification_test":
@@ -2208,6 +2260,7 @@ def wrap(body, title="UPS Control", csrf=None):
                     ("protection", "Protection"),
                     ("testing", "Testing"),
                     ("events", "Events"),
+                    ("history", "History"),
                     ("settings", "Settings"),
                 ]
             )
@@ -2423,10 +2476,11 @@ def ui_policy(csrf, s, monitor=False):
         ("recovery_seconds", "Stable utility recovery (seconds; 0 = legacy two polls)"),
         ("max_battery_seconds", "Maximum time on battery (seconds; 0 = disabled)"),
         ("health_interval", "Scheduled receiver check interval (seconds; 0 = disabled)"),
+        ("history_days", "UPS history retention (days; 0 = disabled)"),
     ]
     inside = '<div class="grid">'
     for k, label in fields:
-        visible = (k == "poll") if monitor else (k != "poll")
+        visible = (k in ("poll", "history_days")) if monitor else (k not in ("poll", "history_days"))
         value = p.get(k, 3600 if k == "health_interval" else 0)
         inside += field(k, label, value, "number") if visible else hidden(k, value)
     inside += "</div>"
@@ -2716,6 +2770,20 @@ def browser_update_panel(csrf, s):
     if state == "inspect_console":
         return out + '<p class="warn">Prior maintenance requires trusted console inspection. No new update can be started.</p>'
     return out + '<p class="muted">Signed update not available. The trusted console must provision the maintenance service, owner public key and staged release.</p><button disabled type="button">Update UPS Control</button>'
+
+
+def history_panel(s):
+    out = '<div data-page="history" id="history"><div class="toolbar"><h1>UPS history</h1></div><section>'
+    if not s.get("policy", {}).get("history_days"):
+        return out + '<p>History recording is disabled. Enable retention in Settings → Monitoring preferences.</p></section></div>'
+    out += '<p class="muted">Samples are collected once per minute and on power-source changes. Retention is also capped at 250,000 samples across all UPS devices. Exports contain bounded, downsampled readings, not interpolated data.</p>'
+    for u in s.get("ups", []):
+        out += '<h3>' + esc(u["name"]) + '</h3><div class="actions">'
+        for hours,label in ((1,"1 hour"),(6,"6 hours"),(24,"24 hours"),(168,"7 days"),(720,"30 days"),(2160,"90 days")):
+            query = urllib.parse.urlencode({"ip":u["ip"],"hours":hours})
+            out += '<a href="/pveups-history?' + esc(query) + '" target="_blank" rel="noopener">' + label + ' CSV</a> '
+        out += '</div>'
+    return out + "</section></div>"
 
 
 def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
@@ -3043,6 +3111,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         "<h2>Shutdown delivery and incident history</h2>"
         + form(csrf, "testing_history", "", "Manual test history", "secondary", True),
     )
+    out += history_panel(s)
     out += '<div data-page="settings" id="settings"><div class="toolbar"><h1>Settings</h1></div><div class="settings-grid">'
     out += '<div data-settings-tile="network">'
     st = s["settings"]
@@ -3404,7 +3473,7 @@ if(!document.getElementById('events').hidden)load();
 UI_LAYOUT_JS = r"""(function(){
 'use strict';
 document.documentElement.classList.add('js-ready');
-const pages=['dashboard','ups','protection','testing','events','settings'];
+const pages=['dashboard','ups','protection','testing','events','history','settings'];
 const sub={nodes:'protection',policy:'protection',network:'settings',security:'settings',monitoring:'settings',backups:'settings'};
 const defaults={protection:'nodes'};
 let selection='dashboard',initial=true;
@@ -3816,6 +3885,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path in ("/", "/action"):
                 return self.send(initial_password_page(csrf))
             return self.send("Password change required", 403)
+        if path == "/pveups-history":
+            try:
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=2, strict_parsing=True)
+                if set(query) != {"ip", "hours"} or any(len(v) != 1 for v in query.values()):
+                    return self.send("Invalid history request", 400)
+                fields = {k: v[0] for k,v in query.items()}
+                data = checked_history(ui_rpc("history", fields), addr(fields["ip"]))
+                return self.send(history_csv(data), attachment="ups-history.csv", plain=True)
+            except (ValueError, OSError, KeyError, TypeError):
+                return self.send("History unavailable or request invalid", 503)
         if path == "/action":
             return self.send("", 303, location="/")
         if path != "/":

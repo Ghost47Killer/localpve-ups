@@ -834,6 +834,18 @@ class Release(unittest.TestCase):
         self.assertEqual(c.notification_power_states([(ups["ip"], None)], c.validate_reading),
                          {ups["ip"]: "unknown"})
 
+    def test_history_broker_read_only_and_sanitized(self):
+        self.d["history_days"] = 30
+        reply = dict(address=ups["ip"], start=1, end=100, bucket_seconds=1, rows=[[10,"battery",20,5,11,119]])
+        w.monitor_command.return_value = json.dumps(reply)
+        self.assertEqual(w.perform("history", dict(ip=ups["ip"], hours="24")), reply)
+        w.monitor_command.assert_called_once_with("web-history", ups["ip"], "24", timeout=5)
+        with self.assertRaises(ValueError):
+            w.perform("history", dict(ip=node["ip"], hours="24"))
+        with self.assertRaises(ValueError):
+            w.checked_history(dict(reply, rows=[[10,"=formula",20,5,11,119]]), ups["ip"])
+        self.assertIn("battery,20,5,11,119", w.history_csv(reply))
+
     def test_module_bundle_matches_authoring_sources(self):
         import runpy
         builder = runpy.run_path("tools/build-modules.py")
@@ -841,7 +853,7 @@ class Release(unittest.TestCase):
         self.assertEqual(builder["bundled"](source), source)
         web_source = Path("src/pveups-web.py").read_text()
         self.assertEqual(builder["bundled"](web_source, builder["WEB_NAMES"]), web_source)
-        for name in ("configuration", "decision", "delivery", "health", "state", "cluster", "topology", "operations", "stages", "deadlines", "notifications", "notification_events", "notification_policy", "notification_admin"):
+        for name in ("configuration", "decision", "delivery", "health", "state", "cluster", "topology", "operations", "stages", "deadlines", "notifications", "notification_events", "notification_policy", "notification_admin", "history", "history_view"):
             module("src/pveups_modules/" + name)
 
     def test_configurable_stages_keep_cluster_together_and_controller_last(self):

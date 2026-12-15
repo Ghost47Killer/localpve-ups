@@ -1,0 +1,61 @@
+"""SQLite and nonblocking history contracts; no live hardware."""
+import importlib.util
+from pathlib import Path
+import queue
+import tempfile
+import unittest
+from unittest.mock import Mock
+
+spec = importlib.util.spec_from_file_location("history", "src/pveups_modules/history.py")
+h = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(h)
+
+def valid(r):
+    if r is None:
+        raise RuntimeError("invalid")
+    return r
+
+class HistoryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name)/"history.sqlite3"
+        self.a = "192.0.2.1"
+        self.r = dict(source=5, charge=20, runtime=5)
+
+    def test_sample_redaction_and_unknown(self):
+        self.assertEqual(h.history_sample(self.a,self.r,100,valid,dict(load=12,input_voltage=119,secret="x")),
+                         (100,self.a,"battery",20,5,12,119))
+        self.assertEqual(h.history_sample(self.a,None,100,valid), (100,self.a,"unknown",None,None,None,None))
+
+    def test_real_storage_retention_and_bounded_query(self):
+        store = h.HistoryStore(self.path)
+        self.addCleanup(store.close)
+        store.append([h.history_sample(self.a,self.r,10,valid)],10,1)
+        now = 86420
+        store.append([h.history_sample(self.a,self.r,now-100,valid),
+                      h.history_sample(self.a,None,now-10,valid)],now,1)
+        result = h.history_read(self.path,self.a,1,now)
+        self.assertEqual([r[1] for r in result["rows"]],["battery","unknown"])
+        self.assertEqual(store.db.execute("SELECT count(*) FROM samples").fetchone()[0],2)
+        store.append([h.history_sample(self.a,self.r,now,valid)],now,1,max_rows=1)
+        self.assertEqual(store.db.execute("SELECT count(*) FROM samples").fetchone()[0],1)
+        self.assertEqual(h.history_read(self.path,"192.0.2.2",1,now)["rows"],[])
+        with self.assertRaises(ValueError):
+            h.history_read(self.path,self.a,2,now)
+
+    def test_nonblocking_producer_transition_and_queue_full(self):
+        writer = h.HistoryWriter.__new__(h.HistoryWriter)
+        writer.queue = queue.Queue(maxsize=1)
+        writer.last, writer.dropped, writer.validate = {},0,valid
+        writer.submit([(self.a,self.r)],100)
+        writer.submit([(self.a,self.r)],101)
+        self.assertEqual(writer.dropped,0)
+        writer.submit([(self.a,None)],102)
+        self.assertEqual(writer.dropped,1)
+        writer.queue.get_nowait()
+        writer.submit([(self.a,None)],103)
+        self.assertEqual(writer.queue.get_nowait()[0][0][2],"unknown")
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
