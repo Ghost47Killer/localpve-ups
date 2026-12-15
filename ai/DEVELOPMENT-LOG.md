@@ -192,3 +192,6 @@ Battery deadline tranche (#58 candidate): automatic native per-node deadlines ar
 
 
 #61 final verification hardening: refresh battery deadline after each guest-status collection and after the final barrier; missing result counts, non-True responses, exceptions and late responses cannot establish verified completion. Preserve configured Hold/native fallback and final barrier journal. Existing regression unchanged; independent negative-case acceptance remains required. #60 CI was in progress at review. No live actions.
+
+
+#62 legacy reconciliation scan consolidation: one fresh manual-journal scan per leased missing-target group, preserving evidence order, deduplication and ambiguous outcomes. Monitor groups remote and local leases separately, falling back to individual nonblocking imports on contention; admission and reservation recheck under existing leases. No negative cache across lease boundaries, no evidence deletion. Historical archive scanning still linear per group/poll; memory remains proportional to matching historical evidence. Exact-head CI and independent review pending. #60/#61 CI still running at observation. No live actions.

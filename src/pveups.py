@@ -2034,8 +2034,7 @@ def coordinator_reserve(config, nodes, operation_id, mode):
     if not incident_capacity_available(nodes):
         fail("Insufficient incident storage headroom; no shutdown sent. Preserve evidence and free space.")
     # Check all members under their target leases before publishing any intent.
-    for n in nodes:
-        coordinator_import_legacy(config,n)
+    coordinator_import_leased(config, nodes)
     if any(coordinator_blocked(n) for n in nodes):
         fail("Shutdown held by shared incident evidence; verify the previous operation and utility recovery.")
     # Archive every old reservation before publishing a single new one.
@@ -2194,8 +2193,7 @@ def acquire_automatic_batch(config, targets, busy, worker=None):
                     deferred = True
                     continue
                 try:
-                    for n in unit:
-                        coordinator_import_legacy(config,n)
+                    coordinator_import_leased(config, unit)
                     if any(coordinator_blocked(n) for n in unit):
                         deferred = True
                         continue
@@ -2256,7 +2254,34 @@ def evidence_receipt(directory, name, record):
     return receipt
 
 
-def legacy_target_evidence(config,node):
+def legacy_manual_candidates(addresses):
+    """One fresh archive scan for a set of targets already under lease.
+
+    Do not cache negative results across lease boundaries. Preserve the
+    previous scan order and conflicting latest/archive evidence.
+    """
+    result = {address: [] for address in addresses}
+    seen = {address: set() for address in addresses}
+    latest = STATE / "manual-operation.json"
+    for path in [latest, *sorted(STATE.glob("manual-operation-*.json"))]:
+        if not os.path.lexists(path):
+            continue
+        record = operation_read(path)
+        entries = record.get("nodes", {})
+        for address in addresses:
+            entry = entries.get(address)
+            if not isinstance(entry, dict):
+                continue
+            identity = record.get("id")
+            operation_owner_path(identity)
+            signature = (identity, entry.get("state"), entry.get("enrollment_id"))
+            if signature not in seen[address]:
+                result[address].append((identity, "manual", entry))
+                seen[address].add(signature)
+    return result
+
+
+def legacy_target_evidence(config,node,manual_candidates=None):
     """Seed missing target state from legacy latches and latest manual journal.
 
     Never infer a safe non-send from missing or ambiguous legacy records.
@@ -2293,22 +2318,9 @@ def legacy_target_evidence(config,node):
     # A pre-coordinator manual history can contain more than the latest
     # operation. A missing current reservation is not proof it recovered.
     # Only import records for the exact target; keep conflicting evidence held.
-    latest=STATE/"manual-operation.json"
-    seen=set()
-    for path in [latest,*sorted(STATE.glob("manual-operation-*.json"))]:
-        if not os.path.lexists(path):
-            continue
-        record=operation_read(path)
-        entry=record.get("nodes",{}).get(address)
-        if isinstance(entry,dict):
-            identity=record.get("id")
-            operation_owner_path(identity)
-            # Latest and archive may diverge after interruption. Keep both
-            # different outcomes rather than favoring an older accepted ACK.
-            signature=(identity,entry.get("state"),entry.get("enrollment_id"))
-            if signature not in seen:
-                candidates.append((identity,"manual",entry))
-                seen.add(signature)
+    if manual_candidates is None:
+        manual_candidates = legacy_manual_candidates({address})
+    candidates.extend(manual_candidates.get(address, ()))
     # Prefer ambiguity over certainty when the sources disagree. Definite
     # non-send is left to existing authorization and bounded retry rules.
     held=[(identity,mode,entry) for identity,mode,entry in candidates
@@ -2331,26 +2343,48 @@ def legacy_target_evidence(config,node):
                 legacy_sources=sorted({i for i,_,_ in held}))
 
 
-def coordinator_import_legacy(config,node):
+def coordinator_import_legacy(config,node,manual_candidates=None):
     # Caller holds target lease. Never replace an existing coordinator record.
     if coordinator_read(node["ip"]) is not None:
         return
-    record=legacy_target_evidence(config,node)
+    record=legacy_target_evidence(config,node,manual_candidates)
     if record is not None:
         persist_json(STATE,record,coordinator_path(node["ip"]).name)
 
 
+def coordinator_import_leased(config, nodes):
+    missing = [n for n in nodes if coordinator_read(n["ip"]) is None]
+    if not missing:
+        return
+    candidates = legacy_manual_candidates({n["ip"] for n in missing})
+    for node in missing:
+        coordinator_import_legacy(config, node, candidates)
+
+
 def coordinator_import_missing(config):
-    for node in config.get("nodes",[]):
-        if coordinator_read(node["ip"]) is not None:
+    missing = [n for n in config.get("nodes", []) if coordinator_read(n["ip"]) is None]
+    # Remote nodes share the controller lease; the local controller host
+    # needs its existing exclusive lease. Never wait behind a busy target.
+    for local in (False, True):
+        members = [n for n in missing if bool(n.get("local")) == local]
+        if not members:
             continue
-        locks=acquire_targets([node])
-        if locks is None:
+        locks = acquire_targets(members)
+        if locks is not None:
+            try:
+                coordinator_import_leased(config, members)
+            finally:
+                release_targets(locks)
             continue
-        try:
-            coordinator_import_legacy(config,node)
-        finally:
-            release_targets(locks)
+        # Preserve independent progress if one member is contended.
+        for node in members:
+            locks = acquire_targets([node])
+            if locks is None:
+                continue
+            try:
+                coordinator_import_legacy(config, node)
+            finally:
+                release_targets(locks)
 # END MODULE incident_coordinator.py
 
 
