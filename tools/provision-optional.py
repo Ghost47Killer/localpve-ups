@@ -244,12 +244,28 @@ def browser_install(core, key_path, channel, sequence):
     print("Maintenance trust anchor provisioned. Stage an owner-signed release before using Update.")
 
 
+def manual_worker_install(core):
+    current_config()
+    path=LIB/"pveups-web.py"
+    if read_regular(path,root=True)!=read_regular(ROOT/"src/pveups-web.py"):
+        raise RuntimeError("Reviewed checkout must match installed web runtime.")
+    web=load(path,"installed_web")
+    unit=UNITS/web.MANUAL_WORKER_SERVICE
+    checked_target(unit)
+    if unit.exists() and read_regular(unit,root=True)!=web.MANUAL_WORKER_UNIT.encode():
+        raise RuntimeError("Existing manual worker unit differs.")
+    core.put(unit,web.MANUAL_WORKER_UNIT)
+    run("systemctl","daemon-reload")
+    print("Manual shutdown worker provisioned; no shutdown queued.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
     notify = actions.add_parser("notifications")
     notify.add_argument("config", type=Path)
     actions.add_parser("disable-notifications")
+    actions.add_parser("manual-worker")
     browser = actions.add_parser("browser-update")
     browser.add_argument("public_key", type=Path)
     browser.add_argument("--channel", choices=("development", "production"), required=True)
@@ -264,6 +280,8 @@ def main():
                 notification_install(core, args.config)
             elif args.action == "disable-notifications":
                 notification_disable(core)
+            elif args.action == "manual-worker":
+                manual_worker_install(core)
             else:
                 browser_install(core, args.public_key, args.channel, args.sequence)
     except Exception:

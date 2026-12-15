@@ -101,3 +101,13 @@ A failed/interrupted operation is latched for console inspection. Do not reset s
 - Physical non-HA Proxmox cluster shutdown and independent Codex review.
 
 No ntfy, HA, Ceph or automatic production promotion is part of this milestone.
+
+## Optional asynchronous manual worker
+
+After exact-head review and disposable VM validation, from the matching checkout with protection disarmed:
+
+```sh
+sudo python3 -I tools/provision-optional.py manual-worker
+```
+
+This provisions a fixed oneshot unit without starting it. A double-confirmed browser request then queues a two-minute, configuration-revision-bound authorization; the worker consumes it once and runs the existing restricted dispatcher independently of the HTTP request. The existing sync path remains on installations without the unit. Inspect Dashboard and Testing history; a completed worker does not prove physical poweroff. Never clear an interrupted/uncertain job to force retry before independently verifying the hosts. Live lifecycle and removal testing are still required.

@@ -919,6 +919,52 @@ class Release(unittest.TestCase):
         with self.assertRaises(ValueError):
             w.checked_history_events(dict(data,events=[[60,"unknown",100,60,1,"utility"]]),ups["ip"])
 
+    def test_async_manual_job_single_use_and_revision_bound(self):
+        self.stub(w,"firewall_ok",return_value=True)
+        state={}
+        def persist(job):
+            state.clear()
+            state.update(copy.deepcopy(job))
+        self.stub(w,"read_manual_job",side_effect=lambda:copy.deepcopy(state) if state else None)
+        self.stub(w,"persist_manual_job",side_effect=persist)
+        execute=self.stub(w,"manual_shutdown")
+        fields=dict(ip=node["ip"],revision=self.d["revision"],review="yes",confirm="yes")
+        self.assertIn("queued",w.queue_manual_job(self.d,fields))
+        self.assertEqual(state["state"],"queued")
+        execute.assert_not_called()
+        w.cmd.assert_called_once_with(["systemctl","start","--no-block",w.MANUAL_WORKER_SERVICE])
+        with self.assertRaises(ValueError):
+            w.queue_manual_job(self.d,fields)
+        execute.side_effect=lambda *args:self.assertEqual(state["state"],"running")
+        w.consume_manual_job(clock=lambda:state["at"]+1)
+        self.assertEqual(state["state"],"completed")
+        w.consume_manual_job(clock=lambda:state["at"]+2)
+        execute.assert_called_once()
+        w.queue_manual_job(self.d,fields)
+        self.d["revision"]="changed"
+        w.consume_manual_job(clock=lambda:state["at"]+1)
+        self.assertEqual(state["state"],"expired")
+        execute.assert_called_once()
+
+    def test_async_manual_job_crash_and_expiry(self):
+        self.stub(w,"firewall_ok",return_value=True)
+        fields=dict(ip=node["ip"],revision=self.d["revision"],review="yes",confirm="yes")
+        state=dict(schema=1,id="a"*32,state="queued",at=100,fields=fields,finished=None)
+        self.stub(w,"read_manual_job",side_effect=lambda:copy.deepcopy(state))
+        self.stub(w,"persist_manual_job",side_effect=lambda job:state.update(copy.deepcopy(job)))
+        execute=self.stub(w,"manual_shutdown",side_effect=KeyboardInterrupt())
+        with self.assertRaises(KeyboardInterrupt):
+            w.consume_manual_job(clock=lambda:101)
+        self.assertEqual(state["state"],"uncertain")
+        w.consume_manual_job(clock=lambda:102)
+        execute.assert_called_once()
+        with self.assertRaises(ValueError):
+            w.queue_manual_job(self.d,fields)
+        state.update(state="queued",finished=None)
+        w.consume_manual_job(clock=lambda:300)
+        self.assertEqual(state["state"],"expired")
+        execute.assert_called_once()
+
     def test_module_bundle_matches_authoring_sources(self):
         import runpy
         builder = runpy.run_path("tools/build-modules.py")
@@ -926,7 +972,7 @@ class Release(unittest.TestCase):
         self.assertEqual(builder["bundled"](source), source)
         web_source = Path("src/pveups-web.py").read_text()
         self.assertEqual(builder["bundled"](web_source, builder["WEB_NAMES"]), web_source)
-        for name in ("configuration", "decision", "delivery", "health", "state", "cluster", "topology", "operations", "stages", "deadlines", "notifications", "notification_events", "notification_policy", "notification_admin", "history", "history_view", "scoped_planner", "simulator"):
+        for name in ("configuration", "decision", "delivery", "health", "state", "cluster", "topology", "operations", "stages", "deadlines", "notifications", "notification_events", "notification_policy", "notification_admin", "history", "history_view", "scoped_planner", "simulator", "manual_jobs"):
             module("src/pveups_modules/" + name)
 
     def test_configurable_stages_keep_cluster_together_and_controller_last(self):
