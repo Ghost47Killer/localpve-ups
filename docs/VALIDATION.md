@@ -64,3 +64,6 @@ For signed maintenance, retain private backups and the exact signed development 
 
 ### Timing diagnostics and startup measurements
 The Dashboard shows retained per-feed/battery/stage timing estimates only after a fresh matching decision generation and boot. Zero-runtime text is diagnostic, not authorization. A dash or unavailable status never implies unlimited time. The optional last startup reconciliation timing and service journal are observations, not proof of safe poweroff or a benchmark guarantee. For soak acceptance, compare repeated fresh/legacy/indexed restarts with retained evidence at representative capacities, record duration/RSS/inodes and check no operation replays. No actual long-duration result has been recorded.
+
+### Receiver attempt diagnostics
+The controller can label a bounded receiver response as busy, uncertain, refused, or transport failure. These are support hints only: all non-ACK power-changing attempts remain delivery-unconfirmed. Independently inspect the receiver clock, request ledger, exact enrollment policy and host state before any new authorized operation. Local deadline expiry before transmission is reported separately. No automatic retry is authorized by a refusal, and arbitrary remote output is not included in the result.

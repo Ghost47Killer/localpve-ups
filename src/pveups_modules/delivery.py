@@ -17,6 +17,29 @@ def check_receiver(n, ssh, capability, sleep, attempts=3, can_probe=None):
     return False
 
 
+def unconfirmed_delivery(n, result):
+    """Closed support diagnostics, never permission to resend.
+
+    Do not echo arbitrary SSH output or credentials into persistent evidence.
+    Even a known refusal after a send attempt remains uncertain to the
+    coordinator; operator reconciliation is separate from transport status.
+    """
+    prefix = "SEND ATTEMPTED — DELIVERY UNCONFIRMED"
+    suffix = " — verify independently, no automatic retry"
+    if isinstance(result, tuple) and len(result) == 2:
+        code, response = result
+        if type(code) is int and code == 255:
+            return prefix + " — SSH transport failed or timed out" + suffix
+        if receiver_protocol(n) == 2:
+            if (code, response) == (0, "PVEUPS_V2_BUSY"):
+                return prefix + " — receiver request lock busy" + suffix
+            if (code, response) == (0, "PVEUPS_V2_UNCERTAIN"):
+                return prefix + " — receiver recorded an uncertain outcome" + suffix
+            if (code, response) == (1, "PVEUPS_V2_REFUSED"):
+                return prefix + " — receiver rejected request; inspect clock, ledger and policy" + suffix
+    return prefix + suffix
+
+
 def deliver_once(n, authorization, ready, power, progress=None):
     """No retry after an ambiguous power-changing request."""
     if progress:
@@ -34,9 +57,9 @@ def deliver_once(n, authorization, ready, power, progress=None):
             return "NOT SENT — shutdown request deadline expired"
         if accepted_power(n, result):
             return "SENT — ACCEPTED — physical poweroff unverified"
+        return unconfirmed_delivery(n, result)
     except Exception:
-        pass
-    return "SEND ATTEMPTED — DELIVERY UNCONFIRMED — verify independently, no automatic retry"
+        return unconfirmed_delivery(n, None)
 
 
 def delivery_status(message):

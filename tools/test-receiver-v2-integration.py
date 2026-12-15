@@ -79,6 +79,32 @@ class IntegrationTests(unittest.TestCase):
                 runner.assert_not_called()
             self.assertEqual(core.ssh(v1,"pveups-poweroff-v1"),(0,"PVEUPS_V2_ACCEPTED"))
 
+    def test_power_attempt_diagnostics_never_authorize_retry(self):
+        core=load("src/pveups.py","delivery_core")
+        n=dict(ip="192.0.2.2",receiver_protocol=2)
+        for result,expected in (
+            ((0,"PVEUPS_V2_BUSY"),"request lock busy"),
+            ((0,"PVEUPS_V2_UNCERTAIN"),"uncertain outcome"),
+            ((1,"PVEUPS_V2_REFUSED"),"receiver rejected request"),
+            ((255,""),"transport failed"),
+            ((0,"arbitrary private remote output"),"verify independently"),
+        ):
+            with self.subTest(result=result):
+                calls=[]
+                def send(node,auth):
+                    calls.append(node)
+                    return result
+                message=core.deliver_once(n,None,lambda node:True,send)
+                self.assertIn(expected,message)
+                self.assertIn("no automatic retry",message)
+                self.assertNotIn("arbitrary private remote output",message)
+                self.assertEqual(core.delivery_status(message),"uncertain")
+                self.assertEqual(len(calls),1)
+        self.assertEqual(core.delivery_status(core.deliver_once(
+            n,None,lambda node:True,lambda node,auth:"deadline")),"expired")
+        self.assertEqual(core.delivery_status(core.deliver_once(
+            n,None,lambda node:True,lambda node,auth:(0,"PVEUPS_V2_ACCEPTED"))),"accepted")
+
     def test_v2_transport_exception_is_not_readiness(self):
         def broken(*args):
             raise OSError("mock")
