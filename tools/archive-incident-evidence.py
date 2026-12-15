@@ -261,7 +261,7 @@ def offline(ctl):
         if ctl.r["safe_directory"](update,0,private=True,optional=True):
             ctl.r["require_absent"](update/"request.json")
             operation=ctl.r["safe_json"](update/"operation.json",0,optional=True)
-            if operation is not None and operation.get("state")!="completed":
+            if operation is not None and operation.get("state") not in ("completed","rolled_back","aborted"):
                 raise ValueError("Update operation unresolved.")
         yield
 

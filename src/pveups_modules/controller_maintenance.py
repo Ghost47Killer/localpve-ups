@@ -18,11 +18,11 @@ import tempfile
 MAINTENANCE_NAME = ".receiver-maintenance.json"
 
 
-def maintenance_blocked(directory):
+def maintenance_blocked(directory, name=MAINTENANCE_NAME):
     # Presence alone blocks dispatch, including corrupt records and dangling
     # symlinks. A permission/I/O error is also a closed gate.
     try:
-        (Path(directory) / MAINTENANCE_NAME).lstat()
+        (Path(directory) / name).lstat()
     except FileNotFoundError:
         return False
     except OSError:
@@ -31,8 +31,8 @@ def maintenance_blocked(directory):
 
 
 def receiver_maintenance_active():
-    return maintenance_blocked(CFG) or any(os.path.lexists(CFG / name)
-        for name in (".update-recovery.json", ".update-write-in-progress"))
+    return any(maintenance_blocked(CFG, name) for name in
+               (MAINTENANCE_NAME, ".update-recovery.json", ".update-write-in-progress"))
 
 
 class MaintenanceRefused(ValueError):

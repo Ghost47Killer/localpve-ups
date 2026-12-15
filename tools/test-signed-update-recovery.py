@@ -42,6 +42,7 @@ class Recovery(unittest.TestCase):
         self.enterContext(patch.object(m, "read_private", side_effect=lambda p, **kw:p.read_text()))
         self.enterContext(patch.object(m, "private_backup", side_effect=lambda p:p))
         self.enterContext(patch.object(m, "install_boot_gates"))
+        self.invalidate = self.enterContext(patch.object(m, "invalidate_pending_indexes"))
         self.services = self.enterContext(patch.object(m, "recover_services"))
         self.operation = m.MSTATE/"operation.json"
         put(self.operation,m.canonical(dict(state="running",commit="b"*40,version="1.0.3")),0o600)
@@ -92,6 +93,15 @@ class Recovery(unittest.TestCase):
         self.assertTrue(all(p.read_text()==new for p,new in self.changes.items()))
         self.assertEqual(json.loads(self.operation.read_text())["state"],"completed")
         self.services.assert_not_called()
+
+    def test_unresolved_manual_job_blocks_signed_maintenance(self):
+        for state in ("queued", "running", "uncertain"):
+            with self.subTest(state=state):
+                with self.assertRaises(m.MaintenanceBlocked):
+                    m.signed_idle(SimpleNamespace(read_manual_job=lambda: {"state":state}))
+        m.signed_idle(SimpleNamespace(read_manual_job=lambda: {"state":"completed"}))
+        with self.assertRaises(m.MaintenanceBlocked):
+            m.signed_idle(SimpleNamespace(read_manual_job=lambda: None), {"manual_override": True})
 
     def test_drift_and_corrupt_backup_refused(self):
         self.prepare()

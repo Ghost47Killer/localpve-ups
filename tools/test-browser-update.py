@@ -1,6 +1,12 @@
 """Offline tests for the signed staged maintenance controller."""
 import importlib.util
 import unittest
+import contextlib
+import json
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("browser_update", "updates/browser-update.py")
 b = importlib.util.module_from_spec(spec)
@@ -13,6 +19,32 @@ class CandidateTests(unittest.TestCase):
         self.meta = dict(schema=1, directory="verified-abcdefgh", channel="development",
                          commit="b"*40, run_id=123, sequence=4, version="1.0.3",
                          previous="1.0.2", previous_commit="a"*40, previous_sequence=3, staged_at=100, ci={})
+
+    def test_preplan_abort_requires_exact_unchanged_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            state = Path(tmp)
+            request = dict(candidate=b.candidate_token(self.meta), revision="fresh", at=100)
+            baseline = {"/managed": {"sha256":"c"*64,"mode":384,"gid":0}}
+            operation = dict(state="running", version=self.meta["version"], commit=self.meta["commit"],
+                             at=100, protocol=1, previous=self.current, baseline=baseline, request=request)
+            (state/"operation.json").write_text(json.dumps(operation))
+            (state/"request.json").write_text(json.dumps(request))
+            stack.enter_context(patch.multiple(b, STATE=state, maintenance_locks=contextlib.nullcontext))
+            stack.enter_context(patch.object(b.os,"getuid",return_value=0))
+            stack.enter_context(patch.dict(b.os.environ,{"SUDO_UID":"1000","SUDO_USER":"admin"}))
+            stack.enter_context(patch.object(b.pwd,"getpwuid",return_value=SimpleNamespace(pw_name="admin")))
+            stack.enter_context(patch.object(b,"private_dir"))
+            stack.enter_context(patch.object(b,"require_receiver_idle"))
+            stack.enter_context(patch.object(b,"checked_file",side_effect=lambda p,**kw:p.read_bytes()))
+            stack.enter_context(patch.object(b,"installed",return_value=self.current))
+            snapshot=stack.enter_context(patch.object(b,"baseline_files",return_value={}))
+            with self.assertRaises(b.Blocked):
+                b.abort_preplan()
+            self.assertTrue((state/"request.json").exists())
+            snapshot.return_value=baseline
+            self.assertEqual(b.abort_preplan()["state"],"aborted")
+            self.assertFalse((state/"request.json").exists())
+            self.assertEqual(b.operation_state(),"aborted")
 
     def test_valid_staged_metadata(self):
         self.assertEqual(b.candidate_details(self.meta, self.current, 101), self.meta)

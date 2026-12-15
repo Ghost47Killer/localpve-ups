@@ -134,7 +134,7 @@ def check_idle(state, web, update, monitor_owner, root_owner, cfg=None, core=Non
     if safe_directory(update, root_owner, private=True, optional=True):
         require_absent(update / "request.json")
         operation = safe_json(update / "operation.json", root_owner, optional=True)
-        if operation is not None and operation.get("state") != "completed":
+        if operation is not None and operation.get("state") not in ("completed", "rolled_back", "aborted"):
             raise ReviewRefused("Update operation unresolved.")
     names = sorted(state.glob("automatic-operation-*.json")) + sorted(state.glob("manual-operation-*.json"))
     for path in sorted(state.glob("target-delivery-*.json")) + sorted(state.glob("target-evidence-*.json")):
@@ -178,6 +178,8 @@ def inspect_snapshot(cfg, state, web, update, revision, enrollment, identity, co
     safe_directory(state, monitor_owner, private=True)
     safe_directory(web, root_owner)
     require_absent(cfg / ".removal")
+    require_absent(cfg / ".update-recovery.json")
+    require_absent(cfg / ".update-write-in-progress")
     if expected_fence is None:
         require_absent(cfg / ".receiver-maintenance.json")
     elif (expected_fence != core["maintenance_record"](expected_fence["revision"], enrollment, identity)

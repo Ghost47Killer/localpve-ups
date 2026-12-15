@@ -85,6 +85,8 @@ def installed_core():
     core.root()
     core.vm_only()
     core.administrator()
+    if core.receiver_maintenance_active():
+        raise RuntimeError("Maintenance recovery must be resolved before provisioning.")
     if not run("systemctl", "is-active", "--quiet", "pveups-firewall.service", check=False).returncode == 0:
         raise RuntimeError("Managed firewall must be active.")
     if (CFG / ".removal").exists():

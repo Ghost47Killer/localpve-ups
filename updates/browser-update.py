@@ -8,6 +8,8 @@ request only the fixed apply service; all metadata and bytes are rechecked.
 import argparse
 import contextlib
 import fcntl
+import hashlib
+import pwd
 import importlib.util
 import json
 import os
@@ -20,6 +22,7 @@ import time
 CFG = Path("/etc/pveups")
 STATE = Path("/var/lib/pveups-maintenance")
 LIB = Path("/usr/local/libexec")
+SYSTEM = Path("/etc/systemd/system")
 KEY = CFG / "update-signing-public.pem"
 VERIFIER = LIB / "pveups-verify-release.py"
 SERVICE = "pveups-browser-update.service"
@@ -157,7 +160,7 @@ def operation_state():
     if not path.exists():
         return None
     data = read_json(path)
-    if data.get("state") not in ("running", "failed", "completed", "rolled_back"):
+    if data.get("state") not in ("running", "failed", "completed", "rolled_back", "aborted"):
         raise Blocked("Invalid maintenance operation record.")
     return data["state"]
 
@@ -263,6 +266,63 @@ def authorize(candidate, revision):
     atomic_json(STATE / "request.json", request)
 
 
+def baseline_files():
+    """Capture managed inventory hashes, never raw credential contents."""
+    paths = [LIB / "pveups.py", LIB / "pveups-web.py",
+             *(SYSTEM / name for name in ("pveups.service", "pveups-firewall.service",
+                 "pveups-web.service", "pveups-web-broker.socket", "pveups-web-broker@.service")),
+             *(CFG / name for name in ("config.json", ".managed", ".revision", ".signed-release.json"))]
+    result = {}
+    for path in paths:
+        try:
+            raw = checked_file(path, limit=4 * 1024 * 1024)
+            st = path.lstat()
+        except FileNotFoundError:
+            if path.parent == CFG or os.path.lexists(path):
+                raise
+            result[str(path)] = None
+        else:
+            result[str(path)] = dict(sha256=hashlib.sha256(raw).hexdigest(),
+                                    mode=stat.S_IMODE(st.st_mode), gid=st.st_gid)
+    return result
+
+
+def abort_preplan():
+    """Resolve only a provably untouched recovery-protocol-aware attempt."""
+    if os.getuid() != 0:
+        raise Blocked("Trusted sudo administrator required.")
+    try:
+        uid = int(os.environ["SUDO_UID"])
+        user = pwd.getpwuid(uid)
+    except (KeyError, ValueError):
+        raise Blocked("Trusted sudo administrator required.") from None
+    if uid <= 0 or user.pw_name != os.environ.get("SUDO_USER") or user.pw_name in ("pveups", "pveups-monitor", "pveups-web"):
+        raise Blocked("Trusted sudo administrator required.")
+    private_dir(STATE)
+    with maintenance_locks():
+        require_receiver_idle()
+        path = STATE / "operation.json"
+        operation = read_json(path)
+        required = {"state", "version", "commit", "at", "protocol", "previous", "baseline", "request"}
+        if (not isinstance(operation, dict) or set(operation) != required
+                or operation["state"] not in ("running", "failed") or operation["protocol"] != 1):
+            raise Blocked("Operation requires full console recovery or legacy inspection.")
+        if installed() != operation["previous"] or baseline_files() != operation["baseline"]:
+            raise Blocked("Installed baseline changed; recovery refused.")
+        request_path = STATE / "request.json"
+        if os.path.lexists(request_path):
+            if read_json(request_path) != operation["request"]:
+                raise Blocked("Pending authorization differs.")
+            request_path.unlink()
+            fd = os.open(STATE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        atomic_json(path, dict(operation, state="aborted"))
+        return {"state": "aborted", "managed_files_changed": False}
+
+
 def apply():
     if os.getuid() != 0:
         raise Blocked("Fixed maintenance service requires root.")
@@ -273,23 +333,33 @@ def apply():
         verifier = load_module(VERIFIER, "trusted_release_verifier")
         meta = read_json(STATE / "candidate.json")
         path, _ = verify_candidate(meta, current, verifier)
-        current_request(meta, read_json(CFG / "config.json"),
-                        read_json(STATE / "request.json"), time.time())
+        request = current_request(meta, read_json(CFG / "config.json"),
+                                  read_json(STATE / "request.json"), time.time())
+        migration = load_module(path / "updates/pveups-upgrade.py", "verified_pveups_upgrade")
+        if getattr(migration, "RECOVERY_PROTOCOL", None) != 1:
+            raise Blocked("Signed candidate lacks the durable recovery protocol.")
         # Persist before consuming the one-use authorization. An interrupted
         # or failed update requires console inspection, not automatic replay.
         last = STATE / "operation.json"
         if operation_state() in ("running", "failed"):
             raise Blocked("Prior update requires inspection from console.")
-        atomic_json(last, dict(state="running", version=meta["version"], commit=meta["commit"], at=time.time()))
+        operation = dict(state="running", version=meta["version"], commit=meta["commit"],
+                         at=time.time(), protocol=1, previous=current, baseline=baseline_files(), request=request)
+        atomic_json(last, operation)
         (STATE / "request.json").unlink()
+        fd = os.open(STATE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            migration = load_module(path / "updates/pveups-upgrade.py", "verified_pveups_upgrade")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
             migration.upgrade(current["version"], meta["version"], signed_release=meta)
             if installed()["commit"] != meta["commit"] or installed()["sequence"] != meta["sequence"]:
                 raise Blocked("Installed signed release marker did not match.")
             atomic_json(last, dict(state="completed", version=meta["version"], commit=meta["commit"], at=time.time()))
         except BaseException:
-            atomic_json(last, dict(state="failed", version=meta["version"], commit=meta["commit"], at=time.time()))
+            if operation_state() not in ("completed", "rolled_back"):
+                atomic_json(last, dict(operation, state="failed"))
             raise
 
 
@@ -298,6 +368,7 @@ if __name__ == "__main__":
     subs = parser.add_subparsers(dest="action", required=True)
     subs.add_parser("status")
     subs.add_parser("apply")
+    subs.add_parser("abort-preplan")
     approve = subs.add_parser("authorize")
     approve.add_argument("candidate")
     approve.add_argument("revision")
@@ -316,6 +387,8 @@ if __name__ == "__main__":
             print(json.dumps(stage(args.source, args.receipt, args.commit, args.run_id)))
         elif args.action == "authorize":
             authorize(args.candidate, args.revision)
+        elif args.action == "abort-preplan":
+            print(json.dumps(abort_preplan()))
         else:
             apply()
     except Exception:

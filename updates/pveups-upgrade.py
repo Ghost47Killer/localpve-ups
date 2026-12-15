@@ -21,6 +21,7 @@ SYSTEM = Path("/etc/systemd/system")
 PREVIOUS = "0.5.4-local-lab-web"
 BACKUPS = Path("/var/backups")
 MSTATE = Path("/var/lib/pveups-maintenance")
+RECOVERY_PROTOCOL = 1
 RECOVERY = ".update-recovery.json"
 WRITE_FENCE = ".update-write-in-progress"
 GATED_UNITS = ("pveups.service", "pveups-web.service", "pveups-web-broker.socket",
@@ -259,11 +260,42 @@ def check_inventory(plan, version=None):
             raise MaintenanceBlocked("Managed file drift; recovery refused.")
 
 
+def invalidate_pending_indexes(c):
+    """Stopped services and admission locks required; retain pending evidence."""
+    owner = pwd.getpwnam(c.MON).pw_uid
+    for mode in ("automatic", "manual"):
+        directory = c.STATE / (mode + "-pending")
+        try:
+            st = directory.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != owner or stat.S_IMODE(st.st_mode) != 0o700:
+            raise MaintenanceBlocked("Unsafe pending operation index.")
+        ready = directory / "ready.json"
+        try:
+            st = ready.lstat()
+        except FileNotFoundError:
+            continue
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != owner
+                or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) != 0o600):
+            raise MaintenanceBlocked("Unsafe pending operation index stamp.")
+        remove_durable(ready)
+
+
+def signed_idle(w, data=None):
+    if data is not None and data.get("manual_override"):
+        raise MaintenanceBlocked("Clear the manual readiness override before maintenance.")
+    job = w.read_manual_job()
+    if job is not None and job["state"] not in ("completed", "expired"):
+        raise MaintenanceBlocked("Manual authorization or operation unresolved.")
+
+
 def write_fence(c, w, record, phase):
     install_boot_gates(c, w)
     c.put(c.CFG / WRITE_FENCE, record["plan"] + "\n", 0o600)
     record = marker(c, record, phase)
     w.cmd(["systemctl", "stop", "pveups.service", *SERVICES])
+    invalidate_pending_indexes(c)
     return record
 
 
@@ -278,8 +310,9 @@ def restore_firewall(w, backup):
 
 
 def recover_services(c, w, backup, plan):
-    restore_firewall(w, backup)
     w.cmd(["systemctl", "daemon-reload"])
+    w.cmd(["systemctl", "start", "pveups-firewall.service"])
+    restore_firewall(w, backup)
     w.cmd(["systemctl", "enable" if plan["enabled"] else "disable", "pveups.service"])
     w.cmd(["systemctl", "start", *SERVICES])
     if plan["running"]:
@@ -499,6 +532,7 @@ def upgrade(previous, target, *, signed_release=None):
 
     def recover():
         w.cmd(["systemctl", "stop", "pveups.service", *services])
+        invalidate_pending_indexes(c)
         start(restore)
         w.cmd(["systemctl", "enable" if enabled else "disable", "pveups.service"])
         if running:
@@ -511,9 +545,11 @@ def upgrade(previous, target, *, signed_release=None):
     except MaintenanceBlocked:
         raise
     if signed_release is not None:
+        signed_idle(w, original)
         record = prepare_recovery(c, w, changes, repair, backup, prior, enabled, running, signed_release)
         # No automatic rollback after an abrupt or ambiguous failure; the
         # persisted plan and gate remain available for the console operator.
+        signed_idle(w, original)
         record = write_fence(c, w, record, "writing")
         _, _, plan = load_recovery(c, w)
         check_inventory(plan, "old")
@@ -530,6 +566,7 @@ def upgrade(previous, target, *, signed_release=None):
     else:
         try:
             w.cmd(["systemctl", "stop", "pveups.service", *services])
+            invalidate_pending_indexes(c)
             transaction(c, changes, backup, activate, recover, repair)
         except BaseException:
             if not w.active("pveups-web.service") or running and not w.active("pveups.service"):
@@ -561,6 +598,7 @@ if __name__ == "__main__":
                 c.root()
                 c.vm_only()
                 c.administrator()
+                signed_idle(w)
                 print("Signed update recovery:", recover_signed(c, w))
             elif len(sys.argv) == 3:
                 upgrade(*sys.argv[1:])

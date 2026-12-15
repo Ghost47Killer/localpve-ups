@@ -162,3 +162,7 @@ Battery deadline tranche (#58 candidate): automatic native per-node deadlines ar
 
 
 #67 L-01 coordinator extraction candidate: consolidate automatic worker/admission/dispatch orchestration, journal publication and manual operation orchestration, and scoped monitor integration in the existing shared incident_coordinator.py authoring module. Function bodies and signatures unchanged; preserve deterministic standalone runtime, locking and separate operations/decision/deadline modules. No broad rewrite. L-01 implementation candidate complete pending exact-head CI and independent review; M-03 coverage candidate likewise awaits validation. No live actions.
+
+
+## Second-audit remediation continuation (2026-12-15)
+Draft PR #7, dev/v1.0.3-reliability. Prior correction commits 52161b4, 1b9f386 and 88f45fd passed push regression. New changes: 437976d durable signed replacement/rollback; 999d18f pending-operation startup index (3000-record fixture); subsequent recovery/maintenance interoperability and pre-plan abort. All are development-only. Verify exact final-head CI and repeat independent Codex audit. Physical receiver migration/rollback, firewall/SSH/sudo/systemd effective controls and physical interruption/outage tests remain explicit release gates. No merge, deployment, release marker promotion, or real shutdown performed.
