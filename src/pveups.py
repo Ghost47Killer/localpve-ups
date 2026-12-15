@@ -1107,10 +1107,15 @@ def check_receiver(n, ssh, capability, sleep, attempts=3):
     return False
 
 
-def deliver_once(n, authorization, ready, power):
+def deliver_once(n, authorization, ready, power, progress=None):
     """No retry after an ambiguous power-changing request."""
+    if progress:
+        progress(n["ip"], "checking_readiness")
     if not ready(n):
         return "NOT SENT — capability or SSH unavailable"
+    if progress:
+        # Persist before the first power-changing call. Storage failure blocks dispatch.
+        progress(n["ip"], "dispatching")
     try:
         result = power(n, authorization)
         if result is None:
@@ -1179,9 +1184,20 @@ def deliver(n, authorization=None):
     return deliver_once(n, authorization, receiver_ready, guarded_power)
 
 
+def journal_delivery(n, authorization, journal, override=False):
+    if override and (not n.get("hostkey") or n.get("receiver") != "live"):
+        result = "NOT SENT — inventory changed"
+    else:
+        ready = (lambda node: True) if override else receiver_ready
+        result = deliver_once(n, authorization, ready, guarded_power, journal.update)
+    journal.update(n["ip"], delivery_status(result), result)
+    return result
+
+
 def live_dispatch(c, deliver_one=deliver):
     def target(n):
-        outcome = deliver(n, c.get("authorization")) if deliver_one is deliver else deliver_one(n)
+        journal = c.get("_journal")
+        outcome = (journal_delivery(n, c.get("authorization"), journal) if journal else deliver(n, c.get("authorization"))) if deliver_one is deliver else deliver_one(n)
         if deliver_one is deliver:
             LOG.warning("Shutdown %s %s", n["ip"], outcome)
         return n["ip"], outcome
@@ -1285,6 +1301,10 @@ def coordinated_dispatch(c, name, nodes, readings=()):
     limit = spec.get("deadline", 180)
     budget = runtime_budget(c, nodes, readings or latest_readings(c), reserve)
     end = start + (min(limit, budget) if budget is not None else limit)
+    journal = c.get("_journal")
+    if journal:
+        for n in nodes:
+            journal.update(n["ip"], "cluster_preflight")
     if not cluster_preflight(c, name, nodes):
         LOG.warning("Cluster %s coordinated shutdown preflight failed; no shutdown sent", name)
         return outcome("NOT SENT — coordinated preflight failed: receiver, membership, HA, quorum or controller placement")
@@ -1295,6 +1315,8 @@ def coordinated_dispatch(c, name, nodes, readings=()):
             end = min(end, time.monotonic() + budget)
     refresh_deadline()
     def request(n):
+        if journal:
+            journal.update(n["ip"], "guest_shutdown_requested")
         try:
             result = guarded_request(n, auth, "guest-stop-v1")
             LOG.warning("Cluster %s guest shutdown %s: %s", name, n["ip"],
@@ -1312,7 +1334,11 @@ def coordinated_dispatch(c, name, nodes, readings=()):
             break
         parallel(group, request)
         while True:
-            if all(parallel(group, guests_stopped)):
+            stopped = parallel(group, guests_stopped)
+            if journal:
+                for n, done in zip(group, stopped):
+                    journal.update(n["ip"], "guests_stopped" if done else "waiting_for_guests")
+            if all(stopped):
                 break
             refresh_deadline()
             if time.monotonic() >= end:
@@ -1387,6 +1413,63 @@ def acquire_targets(nodes):
 def release_targets(locks):
     for lock in locks:
         lock.close()
+
+
+# BEGIN MODULE operations.py
+import threading
+import time
+import secrets
+
+
+class OperationJournal:
+    """Separate, atomic operation record; never used as authority to replay a command."""
+    def __init__(self, nodes, kind, publish, clock=time.time, operation_id=None):
+        self.clock = clock
+        self.publish = publish
+        self.lock = threading.Lock()
+        self.record = dict(id=operation_id or secrets.token_hex(16), kind=kind,
+                           started=clock(), updated=clock(), status="running",
+                           nodes={n["ip"]: dict(state="pending", name=n.get("name", n["ip"]),
+                                                enrollment_id=n.get("enrollment_id")) for n in nodes})
+        self.publish(self.record)
+
+    def update(self, address, state, result=None):
+        with self.lock:
+            if address not in self.record["nodes"]:
+                return
+            target = self.record["nodes"][address]
+            target.update(state=state, result=result)
+            self.record["updated"] = self.clock()
+            self.publish(self.record)
+
+    def finish(self, results, classify):
+        with self.lock:
+            answers = {}
+            for address, result in results:
+                answers.setdefault(address, []).append(result)
+            for address, target in self.record["nodes"].items():
+                values = answers.get(address, [])
+                result = values[0] if len(values) == 1 else None
+                target.update(state=classify(result), result=result)
+            self.record.update(status="finished", updated=self.clock())
+            self.publish(self.record)
+
+    def interrupted(self):
+        with self.lock:
+            for target in self.record["nodes"].values():
+                if target["state"] not in ("accepted", "readiness_failed", "not_sent"):
+                    target.update(state="uncertain", result="Operation interrupted; verify independently")
+            self.record.update(status="interrupted", updated=self.clock())
+            self.publish(self.record)
+
+
+def operation_summary(record):
+    """Public view excludes enrollment identifiers and any raw configuration."""
+    return dict(id=record["id"], kind=record["kind"], status=record["status"],
+                started=record["started"], updated=record["updated"],
+                nodes={a: {k: n.get(k) for k in ("name", "state", "result")}
+                       for a, n in record["nodes"].items()})
+# END MODULE operations.py
 
 
 def operation_dispatch(fn, nodes):
@@ -1465,6 +1548,24 @@ def launch_automatic(state, record, targets, mark, dispatch, worker=None):
         if locks is not None:
             release_targets(locks)
 
+def run_manual_operation(config, nodes, kind, execute):
+    # A single fixed manual journal is protected by the existing target leases
+    # and a separate exclusive manual lock; never overwrite an active journal.
+    import fcntl
+    with open(STATE / "manual-operation.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        def run():
+            journal = OperationJournal(nodes, kind, lambda data: save_state(data, "manual-operation.json"))
+            try:
+                results = execute(dict(config, _journal=journal), journal)
+                journal.finish(results, delivery_status)
+                return results
+            except BaseException:
+                journal.interrupted()
+                raise
+        return operation_dispatch(run, nodes)
+
+
 def manual_cluster(c, name, native=False):
     if name not in c.get("clusters", {}):
         fail("Unknown cluster.")
@@ -1476,6 +1577,9 @@ def manual_cluster(c, name, native=False):
         # Explicit emergency selection: deliver() checks each enrolled pinned
         # receiver independently; one offline node does not suppress others.
         return live_dispatch(dict(c, nodes=nodes, authorization=None))
+    if c.get("_journal"):
+        for n in nodes:
+            c["_journal"].update(n["ip"], "cluster_preflight")
     if any(n.get("receiver") != "live" for n in nodes) or parallel(nodes, verify_node) != ["live"] * len(nodes):
         return [(n["ip"], "NOT SENT — cluster receiver preflight failed") for n in nodes]
     manual = dict(c, nodes=nodes, authorization=None)
@@ -2234,6 +2338,20 @@ def local_telemetry():
             data["health"] = health
     except (OSError, ValueError, TypeError, KeyError):
         pass
+    try:
+        manual = json.loads((STATE / "manual-operation.json").read_text())
+        data["manual_operation"] = operation_summary(manual)
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    try:
+        incident = read_state()
+        record = incident.get("sent") or (incident.get("incidents") or [None])[-1]
+        if isinstance(record, dict) and record.get("delivery"):
+            data["automatic_operation"] = dict(at=record["at"], nodes={
+                a: {k: n.get(k) for k in ("state", "result", "attempt")}
+                for a, n in record["delivery"].items()})
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        pass
     say(json.dumps(data))
 
 
@@ -2657,14 +2775,19 @@ def main():
     elif cmd == "incident-status-internal":
         state = read_state()
         say(json.dumps({"current": state["sent"], "history": state.get("incidents", [])}, indent=2))
-    elif cmd == "manual-internal":
+    elif cmd in ("manual-internal", "manual-override-internal"):
         d = json.loads((CFG / "config.json").read_text())
         n = next(n for n in d["nodes"] if n["ip"] == ip(args[0]))
-        say(operation_dispatch(lambda: deliver(n), [n]))
+        override = cmd == "manual-override-internal"
+        results = run_manual_operation(d, [n], "manual_override" if override else "manual_node",
+            lambda config, journal: [(n["ip"], journal_delivery(n, None, journal, override))])
+        say(results[0][1])
     elif cmd in ("manual-cluster-internal", "manual-cluster-native-internal"):
         d = json.loads((CFG / "config.json").read_text())
         members = [n for n in d["nodes"] if n.get("cluster") == args[0]]
-        say(json.dumps(operation_dispatch(lambda: manual_cluster(d, args[0], native=cmd == "manual-cluster-native-internal"), members)))
+        native = cmd == "manual-cluster-native-internal"
+        say(json.dumps(run_manual_operation(d, members, "manual_native_cluster" if native else "manual_cluster",
+            lambda config, journal: manual_cluster(config, args[0], native=native))))
     elif cmd == "verify-cluster":
         d = json.loads((CFG / "config.json").read_text())
         name = args[0]

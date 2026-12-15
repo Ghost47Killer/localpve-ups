@@ -13,10 +13,15 @@ def check_receiver(n, ssh, capability, sleep, attempts=3):
     return False
 
 
-def deliver_once(n, authorization, ready, power):
+def deliver_once(n, authorization, ready, power, progress=None):
     """No retry after an ambiguous power-changing request."""
+    if progress:
+        progress(n["ip"], "checking_readiness")
     if not ready(n):
         return "NOT SENT — capability or SSH unavailable"
+    if progress:
+        # Persist before the first power-changing call. Storage failure blocks dispatch.
+        progress(n["ip"], "dispatching")
     try:
         result = power(n, authorization)
         if result is None:

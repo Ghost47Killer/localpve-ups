@@ -198,6 +198,42 @@ class Release(unittest.TestCase):
         w.monitor_command.assert_called_once_with("manual-internal", node["ip"], timeout=45)
         w.check_password.assert_not_called()
 
+    def test_manual_override_single_use_and_only_definite_failure(self):
+        self.d["nodes"][0]["enrollment_id"] = "fixture"
+        fields = dict(ip=node["ip"], revision=self.d["revision"], review="yes", confirm="yes")
+        w.monitor_command.return_value = "NOT SENT — capability or SSH unavailable"
+        w.perform("manual_shutdown", fields)
+        self.assertEqual(w.override_offer(self.d)["ip"], node["ip"])
+        followup = dict(fields, revision=self.d["revision"], override="yes")
+        w.monitor_command.return_value = "SENT — ACCEPTED — physical poweroff unverified"
+        w.perform("manual_shutdown", followup)
+        w.monitor_command.assert_called_with("manual-override-internal", node["ip"], timeout=45)
+        self.assertIsNone(w.override_offer(self.d))
+        with self.assertRaises(ValueError):
+            w.perform("manual_shutdown", followup)
+        with self.assertRaises(ValueError):
+            w.perform("manual_shutdown", dict(followup, revision=self.d["revision"]))
+
+    def test_manual_override_never_offered_after_ambiguous_delivery(self):
+        self.d["nodes"][0]["enrollment_id"] = "fixture"
+        w.monitor_command.return_value = "SEND ATTEMPTED — DELIVERY UNCONFIRMED"
+        w.perform("manual_shutdown", dict(ip=node["ip"], revision=self.d["revision"], review="yes", confirm="yes"))
+        self.assertIsNone(w.override_offer(self.d))
+
+    def test_operation_journal_durable_before_power_and_no_credential_leak(self):
+        import copy
+        writes = []
+        journal = c.OperationJournal([node], "manual_node", lambda r: writes.append(copy.deepcopy(r)), clock=lambda: 100)
+        self.stub(c, "receiver_ready", return_value=True)
+        def power(n, auth):
+            self.assertEqual(writes[-1]["nodes"][n["ip"]]["state"], "dispatching")
+            return 0, "PVEUPS_ACCEPTED_V1"
+        self.stub(c, "guarded_power", side_effect=power)
+        result = c.journal_delivery(node, None, journal)
+        journal.finish([(node["ip"], result)], c.delivery_status)
+        self.assertEqual(writes[-1]["nodes"][node["ip"]]["state"], "accepted")
+        self.assertNotIn("enrollment_id", str(c.operation_summary(writes[-1])))
+
     def test_manual_numbered_cluster_authorization(self):
         self.d["clusters"] = {"7": dict(mode="independent")}
         self.d["nodes"][0]["cluster"] = "7"
@@ -661,7 +697,7 @@ class Release(unittest.TestCase):
         self.assertEqual(builder["bundled"](source), source)
         web_source = Path("src/pveups-web.py").read_text()
         self.assertEqual(builder["bundled"](web_source, builder["WEB_NAMES"]), web_source)
-        for name in ("configuration", "decision", "delivery", "health", "state", "cluster", "topology"):
+        for name in ("configuration", "decision", "delivery", "health", "state", "cluster", "topology", "operations"):
             module("src/pveups_modules/" + name)
 
     def test_topology_uses_configured_feeds_and_cluster_groups(self):

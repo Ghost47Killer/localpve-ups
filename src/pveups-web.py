@@ -315,6 +315,7 @@ def sanitized(d):
         "protection": d.get("protection") is True,
         "monitor_enabled": d.get("monitor_enabled", True),
         "revision": d.get("revision", ""),
+        "manual_override": override_offer(d),
     }
 
 
@@ -537,12 +538,29 @@ def manual_cluster_shutdown(d, f, name, native=False):
     return testing_save([dict(scenario=("Native emergency cluster shutdown: " if native else "Actual cluster shutdown: ") + name, status="Review per-node delivery", events=events)])
 
 
+def override_offer(d):
+    offer = d.get("manual_override")
+    if not isinstance(offer, dict) or offer.get("revision") != d.get("revision"):
+        return None
+    if not 0 <= time.time() - offer.get("at", 0) <= 120:
+        return None
+    n = next((n for n in d["nodes"] if n["ip"] == offer.get("ip")), None)
+    if not n or not n.get("hostkey") or n.get("receiver") != "live":
+        return None
+    if not n.get("enrollment_id") or n["enrollment_id"] != offer.get("enrollment_id"):
+        return None
+    return dict(ip=n["ip"], name=n["name"])
+
+
 def manual_shutdown(d, f):
     # Authenticated administrator session and CSRF are checked by the web handler.
     # Both explicit confirmations are required for every manual target.
     if f.get("review") != "yes" or f.get("confirm") != "yes":
         fail("Complete both shutdown confirmations.")
     raw = f.get("ip", "")
+    override = f.get("override") == "yes"
+    if override and raw.startswith(("cluster:", "cluster-native:")):
+        fail("Send anyway is only available for an individually verified node.")
     if raw.startswith("cluster-native:"):
         return manual_cluster_shutdown(d, f, raw[15:], native=True)
     if raw.startswith("cluster:"):
@@ -557,22 +575,30 @@ def manual_shutdown(d, f):
         fail("Restore the managed firewall first.")
     if not n.get("hostkey"):
         fail("Enroll the host and pin its key first.")
+    if override and (override_offer(d) or {}).get("ip") != a:
+        fail("Readiness override expired or unavailable. Run normal shutdown readiness again.")
     if n.get("receiver") != "live":
         # Safe verification before allowing a real request from an enrolled host.
         verify_receiver(d, n)
         if n.get("receiver") != "live":
             fail("No shutdown sent: live receiver verification failed.")
-    # Consume this page revision before invoking the monitor to prevent POST replay.
+    # Consume the offer and page revision before invoking the monitor to prevent replay.
+    d.pop("manual_override", None)
     d["revision"] = secrets.token_hex(16)
     write_config(d)
     try:
-        result = monitor_command("manual-internal", a, timeout=45)
+        result = monitor_command("manual-override-internal" if override else "manual-internal", a, timeout=45)
     except (ValueError, OSError, sp.SubprocessError):
         result = "DELIVERY UNCONFIRMED — inspect host before any further attempt."
+    if (not override and result == "NOT SENT — capability or SSH unavailable"
+            and n.get("enrollment_id")):
+        d["manual_override"] = dict(ip=a, enrollment_id=n["enrollment_id"], revision=d["revision"], at=time.time())
+        write_config(d)
+        result += "\nThree readiness attempts failed. Send anyway is available below for two minutes; or cancel by leaving it unused."
     return testing_save(
         [
             {
-                "scenario": "Actual shutdown",
+                "scenario": "Actual shutdown (readiness override)" if override else "Actual shutdown",
                 "status": result,
                 "events": [
                     "Target " + a,
@@ -878,6 +904,13 @@ def testing_panel(csrf, s):
         )
     else:
         p += "<p>No Proxmox nodes configured. Add a node first.</p>"
+    offer = s.get("manual_override")
+    if offer and s.get("firewall"):
+        p += '<div class="result error"><h3>Readiness failed — ' + esc(offer["name"]) + '</h3><p>No poweroff request was sent. Send anyway bypasses only the read-only readiness check, not pinned SSH or receiver permissions. This offer expires after two minutes.</p>'
+        p += form(csrf, "manual_shutdown", hidden("ip", offer["ip"]) + hidden("revision", s["revision"])
+                  + hidden("override", "yes") + check("review", "Review target and accept connectivity risk")
+                  + check("confirm", "Confirm one actual shutdown request"), "Send anyway", "danger")
+        p += '<p class="muted">To cancel, leave this offer unused.</p></div>'
     p += '<p>Check the host console or BMC independently. If delivery is uncertain, inspect it before requesting again.</p><pre id="test-journal-command">journalctl -t pveups -f -n 0</pre><button type="button" class="secondary" id="test-copy-journal">Copy command</button><span id="test-copy-note"></span></section></div>'
     p += (
         '<section class="test-card test-history"><div><h2>Test history</h2><p>Separate from real UPS incidents. Last 20 reports retained locally.</p></div>'
@@ -2512,6 +2545,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     )
     out += dashboard_nodes(s)
     out += power_topology(s)
+    out += '<section><h2>Shutdown operation status</h2><div id="operation-progress" aria-live="polite">No recent operation loaded.</div><small class="muted">Accepted is not proof of physical poweroff. A running record may survive interruption; check timestamps and host console.</small></section>'
     out += '<section><h2>Operational health</h2><p id="receiver-health">Waiting for scheduled receiver checks.</p><small class="muted">UPS data is checked continuously. Receiver checks are read-only and scheduled when utility is stable. Authorization alone does not prove readiness.</small></section>'
     out += (
         '<section><div class="panelhead"><h2>Shutdown protection</h2><span id="dashboard-protection" class="badge">'
@@ -3029,6 +3063,8 @@ function render(d){
  }
  const health=t.health, healthAge=health?d.server_time-health.at:Infinity;
  set('receiver-health',!d.monitor?'Monitoring stopped':!health||!Number.isFinite(healthAge)||healthAge<0?'Receiver health unknown / not yet tested':(health.ok?'Scheduled receiver checks passed':'Receiver or cluster check failed')+' · '+Object.entries(health.nodes||{}).map(([a,v])=>a+': '+v).join(', ')+' · '+timeText(health.at));
+ const ops=document.getElementById('operation-progress');
+ if(ops){ops.replaceChildren();for(const [label,op] of [['Manual',t.manual_operation],['Automatic',t.automatic_operation]]){if(!op)continue;add(ops,'h3',label+' · '+(op.status||'Latest incident')+' · '+timeText(op.updated||op.at));for(const [a,n] of Object.entries(op.nodes||{})){const row=add(ops,'div','','settingsrow');add(row,'span',(n.name||a)+' · '+a);add(row,'strong',String(n.state||'unknown').replaceAll('_',' '));}}if(!ops.children.length)add(ops,'p','No recent operation loaded.','muted');}
  set('online-count',online+' / '+d.ups.length);set('monitor-mode',d.monitor?'Active':'Stopped');
  note.textContent=d.monitor?'Poll interval '+d.poll+' s · Dashboard refresh 5 s · Last poll '+(fresh?timeText(t.at):Number.isFinite(age)?'stale / clock anomaly ('+age.toFixed(1)+' s)':'waiting for valid telemetry'):'Monitoring stopped. Start UPS monitoring to see live data.';
 }
