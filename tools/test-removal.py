@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch, Mock
 from types import SimpleNamespace
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, nullcontext
 from io import StringIO
 
 release = runpy.run_path("tools/test-release.py")
@@ -119,6 +119,46 @@ class Host(unittest.TestCase):
             self.assertEqual(path.read_text(),"preserve")
             self.assertEqual(self.calls,[])
             path.unlink()
+
+    def test_v2_retirement_resumes_without_reactivating_key(self):
+        retire=runpy.run_path("tools/retire-receiver-v2.py")["retire"]
+        ledger=self.root/"var/lib/pveups-host-v2"; ledger.mkdir()
+        evidence=ledger/"requests.json"; evidence.write_bytes(b"preserve-ledger")
+        marker=ledger/"retirement.json"
+        original=self.auth.read_bytes()
+        identity=dict(source=a,target="192.0.2.31",host_pin="host",key_pin="key")
+        def put(path,value,mode):
+            path.write_text(value)
+            path.chmod(mode)
+        def inspect_host(*args,revoked):
+            self.assertEqual(not self.auth.exists(),revoked)
+            return dict(ledger_unresolved=1,ledger_capacity={"active":1})
+        verify=dict(inspect_host=inspect_host,check_key=Mock(),
+                    exact_file=lambda path,*args:path.read_bytes(),
+                    checked=Mock(),local_runner=Mock())
+        pre=dict(fingerprint=Mock(),regular_bytes=Mock())
+        archive=dict(locked=lambda *args:nullcontext(),
+                     private_bytes=lambda path,*args:path.read_bytes(),sync=Mock())
+        drain=Mock(side_effect=RuntimeError("interrupted"))
+        migration=dict(drain=drain)
+        core=dict(AUTHKEY=self.auth,put=put)
+        with patch.dict(retire.__globals__,STATE=ledger):
+            with self.assertRaises(RuntimeError):
+                retire(core,verify,pre,archive,migration,identity)
+            self.assertFalse(self.auth.exists())
+            self.assertEqual(json.loads(marker.read_text())["phase"],"planned")
+            self.assertEqual(evidence.read_bytes(),b"preserve-ledger")
+            with self.assertRaises(ValueError):
+                retire(core,verify,pre,archive,migration,dict(identity,key_pin="different"))
+            drain.side_effect=None
+            result=retire(core,verify,pre,archive,migration,identity)
+            self.assertEqual(result["ledger_unresolved"],1)
+            self.assertEqual(json.loads(marker.read_text())["phase"],"retired")
+            self.assertEqual(retire(core,verify,pre,archive,migration,identity)["status"],"access_revoked")
+            self.assertEqual(evidence.read_bytes(),b"preserve-ledger")
+            self.auth.write_bytes(original)
+            with self.assertRaises(ValueError):
+                retire(core,verify,pre,archive,migration,identity)
 
     def test_legacy(self):
         self.clean()

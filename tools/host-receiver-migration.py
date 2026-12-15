@@ -177,6 +177,8 @@ class Host:
 
     def execute(self,action):
         with self.lock():
+            if os.path.lexists(Path("/var/lib/pveups-host-v2/retirement.json")):
+                raise ValueError("Receiver retirement recorded; old migration tickets cannot restore access.")
             a=self.adapter()
             if action=="migrate":
                 if self.journal.read() is not None:
