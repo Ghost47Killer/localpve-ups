@@ -298,4 +298,3 @@ def deadline_diagnostics(config, state, telemetry, clock, boot):
                             emergency_estimate=estimate is not None and estimate<=sampled and
                                 positive is None and rec.get("positive_estimate") is False)
     return {"status":"retained_estimates","nodes":nodes}
-

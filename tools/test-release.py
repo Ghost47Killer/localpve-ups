@@ -64,6 +64,36 @@ class Release(unittest.TestCase):
         self.stub(c, "ssh", side_effect=AssertionError("No SSH"))
         self.stub(c.sp, "run", side_effect=AssertionError("No subprocess"))
 
+    def test_legacy_evidence_generation_reuses_only_negative_scans(self):
+        # Linux inotify is an optimization; a lost watch must force a scan.
+        gen = c.LegacyEvidenceGeneration()
+        self.addCleanup(gen.close)
+        self.stub(c, "_LEGACY_EVIDENCE_GENERATION", new=gen)
+        if not gen.ensure(self.tmp):
+            self.skipTest("inotify unavailable; uncached fallback remains supported")
+        addresses = {node["ip"], "192.0.2.31"}
+        original = c.scan_legacy_manual_candidates
+        with patch.object(c, "scan_legacy_manual_candidates", wraps=original) as scan:
+            for i in range(3):
+                self.assertEqual(c.legacy_manual_candidates(addresses),
+                                 {a: [] for a in addresses})
+            self.assertEqual(scan.call_count, 1)
+            # Unrelated telemetry writes must not invalidate negative evidence.
+            c.save_state({"at": 123}, "telemetry.json")
+            c.legacy_manual_candidates(addresses)
+            self.assertEqual(scan.call_count, 1)
+            identity = "1" * 32
+            c.save_state({"id": identity, "nodes": {node["ip"]: {"state": "accepted"}}},
+                         "manual-operation-" + identity + ".json")
+            found = c.legacy_manual_candidates(addresses)
+            self.assertEqual(found[node["ip"]][0][0], identity)
+            self.assertEqual(scan.call_count, 2)
+            self.assertEqual(c.legacy_manual_candidates(addresses)[node["ip"]][0][0], identity)
+            self.assertEqual(scan.call_count, 3)  # positive results not cached
+            gen.close()
+            c.legacy_manual_candidates(addresses)
+            self.assertEqual(scan.call_count, 4)
+
     def test_initial_password_broker_gate(self):
         w.auth_record.return_value = {"must_change_password": True}
         for action in ("status", "telemetry", "manual_shutdown", "save_ups", "save_node", "backup", "enable_protection"):

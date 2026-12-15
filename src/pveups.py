@@ -2670,12 +2670,118 @@ def evidence_receipt(directory, name, record):
     return receipt
 
 
-def legacy_manual_candidates(addresses):
-    """One fresh archive scan for a set of targets already under lease.
+class LegacyEvidenceGeneration:
+    """Process-local Linux filesystem generation for negative manual scans.
 
-    Do not cache negative results across lease boundaries. Preserve the
-    previous scan order and conflicting latest/archive evidence.
+    No persisted negative result survives restart, restore or watch loss.
+    The existing target leases exclude legitimate same-target manual writes;
+    all current writers reserve durable target evidence before journal writes.
+    Positive and automatic-latch evidence is never cached here.
     """
+    def __init__(self):
+        self.fd = None
+        self.identity = None
+        self.clean = set()
+
+    def close(self):
+        self.clean.clear()
+        self.identity = None
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def ensure(self, directory):
+        import ctypes
+        st = directory.stat()
+        identity = (str(directory), st.st_dev, st.st_ino)
+        if self.fd is not None and self.identity == identity:
+            return True
+        self.close()
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+            if fd < 0:
+                return False
+            self.fd = fd
+            # modify, attrib, close_write, move/create/delete and self events.
+            mask = 0x2 | 0x4 | 0x8 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800
+            if libc.inotify_add_watch(fd, os.fsencode(directory), mask) < 0:
+                self.close()
+                return False
+            self.identity = identity
+            return True
+        except (OSError, AttributeError):
+            self.close()
+            return False
+
+    def changed(self):
+        """Invalidate on relevant changes, overflow, malformed events or loss."""
+        import struct
+        if self.fd is None:
+            return True
+        event = struct.Struct("iIII")
+        dirty = False
+        # Bound event processing; a continuously busy queue is not authority.
+        for _ in range(32):
+            try:
+                data = os.read(self.fd, 65536)
+            except BlockingIOError:
+                if dirty:
+                    self.clean.clear()
+                return dirty
+            except OSError:
+                self.close()
+                return True
+            pos = 0
+            while pos < len(data):
+                if len(data) - pos < event.size:
+                    self.close()
+                    return True
+                _, mask, _, size = event.unpack_from(data, pos)
+                pos += event.size
+                if size > len(data) - pos:
+                    self.close()
+                    return True
+                name = data[pos:pos+size].split(b"\\0", 1)[0]
+                pos += size
+                if mask & (0x400 | 0x800 | 0x2000 | 0x4000 | 0x8000):
+                    self.close()
+                    return True
+                if name == b"manual-operation.json" or (name.startswith(b"manual-operation-") and name.endswith(b".json")):
+                    dirty = True
+        self.close()
+        return True
+
+
+_LEGACY_EVIDENCE_GENERATION = LegacyEvidenceGeneration()
+
+
+def legacy_manual_candidates(addresses):
+    """Reuse only a verified negative scan while its generation is unchanged."""
+    addresses = set(addresses)
+    generation = _LEGACY_EVIDENCE_GENERATION
+    watched = generation.ensure(STATE)
+    if watched:
+        generation.changed()
+    missing = addresses - generation.clean
+    if not missing:
+        return {address: [] for address in addresses}
+    result = scan_legacy_manual_candidates(missing)
+    if watched and generation.fd is not None and generation.changed():
+        # A relevant writer changed history during the scan. Repeat without
+        # trusting any negative result from the old generation.
+        result = scan_legacy_manual_candidates(addresses)
+        if generation.fd is not None and generation.changed():
+            fail("Legacy manual evidence changed during reconciliation; retry after it is stable.")
+    if generation.fd is not None:
+        if len(generation.clean) + len(result) > 64:
+            generation.clean.clear()
+        generation.clean.update(a for a, entries in result.items() if not entries)
+    return {address: result.get(address, []) for address in addresses}
+
+
+def scan_legacy_manual_candidates(addresses):
+    """Fresh authoritative scan under target leases; keep conflicting evidence."""
     result = {address: [] for address in addresses}
     seen = {address: set() for address in addresses}
     latest = STATE / "manual-operation.json"
@@ -2684,7 +2790,7 @@ def legacy_manual_candidates(addresses):
             continue
         record = operation_read(path)
         entries = record.get("nodes", {})
-        for address in addresses:
+        for address in addresses.intersection(entries):
             entry = entries.get(address)
             if not isinstance(entry, dict):
                 continue
