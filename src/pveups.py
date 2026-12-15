@@ -1362,7 +1362,8 @@ def live_dispatch(c, deliver_one=deliver):
             initial = battery_cutoff(c, [n], c.get("_initial_readings", ()),
                                      c.get("_sample_started"), 0)
             current = latest_battery_cutoff(c, [n], 0)
-            for cutoff in (initial, current):
+            retained = c.get("_retained_battery_cutoffs", {}).get(n["ip"])
+            for cutoff in (initial, current, retained):
                 if cutoff is not None:
                     deadline = min(deadline, cutoff)
         if deliver_one is not deliver:
@@ -1547,8 +1548,10 @@ def coordinated_dispatch(c, name, nodes, readings=()):
     sampled_at = c.get("_sample_started", c.get("_batch_started", start))
     initial = battery_cutoff(c, nodes, readings, sampled_at, reserve)
     end = start + limit
-    if initial is not None:
-        end = min(end, initial - POWEROFF_WINDOW)
+    retained = [c.get("_retained_battery_cutoffs", {}).get(n["ip"]) for n in nodes]
+    for cutoff in (initial, *(value - reserve for value in retained if value is not None)):
+        if cutoff is not None:
+            end = min(end, cutoff - POWEROFF_WINDOW)
     stage_end = c.get("_stage_deadline")
     if stage_end is not None:
         end = min(end, stage_end - POWEROFF_WINDOW)
@@ -3382,6 +3385,59 @@ def simulate_topology(config, phases):
 # END MODULE simulator.py
 
 
+def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked):
+    """Monitor-owned outage estimates; never grant delivery authority.
+
+    Retain the earliest known expiry across polls and same-boot restarts.
+    Only continuous utility on all old/current feeds releases the estimate.
+    """
+    if sample_started is None:
+        return {}
+    boot = state.get("clock_boot_id")
+    if not boot or not 0 <= sample_started <= clock:
+        return {}
+    if state.get("battery_cutoff_boot") != boot:
+        state["battery_cutoff_boot"] = boot
+        state["battery_cutoffs"] = {}
+    records = state.setdefault("battery_cutoffs", {})
+    by_address = dict(readings)
+    result = {}
+    # Keep records for configured inventory only; delivery evidence is separate.
+    active = {n["ip"] for n in c["nodes"]}
+    for address in list(records):
+        if address not in active:
+            del records[address]
+    for n in c["nodes"]:
+        address = n["ip"]
+        feeds = set(coordinator_feeds(c, n))
+        rec = records.get(address)
+        if rec is not None:
+            feeds.update(rec["feeds"])
+        relevant = [(a, by_address.get(a)) for a in feeds]
+        # Explicit historical dependencies remain relevant until recovery.
+        candidate = cluster_budget(dict(c), [dict(n, ups_ips=sorted(feeds))],
+                                   relevant, 0, node_policy, validate_reading)
+        if candidate is not None:
+            cutoff = sample_started + candidate
+            if rec is None:
+                rec = records[address] = dict(cutoff=cutoff, feeds=sorted(feeds),
+                                              recovery=0)
+            else:
+                rec["cutoff"] = min(rec["cutoff"], cutoff)
+        if rec is None:
+            continue
+        rec["feeds"] = sorted(feeds)
+        restored = bool(feeds) and all(utility_reading(by_address.get(a)) for a in feeds)
+        if rec.get("recovery_epoch") != state.get("coordinator_epoch"):
+            rec.update(recovery=0, recovery_since=None, recovery_last=None,
+                       recovery_epoch=state.get("coordinator_epoch"))
+        if recovery_step(c, rec, restored and address not in blocked, clock):
+            del records[address]
+        else:
+            result[address] = rec["cutoff"]
+    return result
+
+
 def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, sample_started=None):
     clock = now if clock is None else clock
     coordinator_import_missing(c)
@@ -3389,6 +3445,10 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
     coordinator_recover(c, readings, clock, state.get("coordinator_epoch", "legacy"), sample_started, recovery_blocked)
     targets, reasons, attempts, selected_groups, readings = scoped_plan(c, state, readings, clock, recovery_blocked)
     scopes, cluster_scopes = state["node_scopes"], state["cluster_scopes"]
+    retained = retain_battery_cutoffs(c, state, readings, clock, sample_started, recovery_blocked)
+    # Persist estimates before admission, including when every target is deferred.
+    if sample_started is not None:
+        save_state(state)
     targets = coordinator_available(c, targets)
     groups = {n.get("cluster") for n in targets}
     selected_groups = [name for name in selected_groups if name in groups]
@@ -3409,7 +3469,8 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
             if name in admitted_groups:
                 cluster_scopes[name]["sent"] = True
     snapshot = dict(c, nodes=list(c["nodes"]), _batch_started=time.monotonic(),
-                    _sample_started=sample_started if sample_started is not None else clock)
+                    _sample_started=sample_started if sample_started is not None else clock,
+                    _retained_battery_cutoffs=retained)
     return launch_automatic(state, record, targets, mark,
                             lambda journal, admitted: dispatch_scopes(dict(snapshot, _journal=journal), admitted, readings),
                             worker, config=c, busy=recovery_blocked)

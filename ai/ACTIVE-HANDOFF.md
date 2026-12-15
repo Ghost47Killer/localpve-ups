@@ -138,3 +138,6 @@ Battery deadline tranche (#58 candidate): automatic native per-node deadlines ar
 
 
 #59 regression correction: #58 push 49627335599 and PR 49627351670 failed; direct coordinated dispatch with explicit low-runtime readings but no batch/sample timestamp ignored that estimate. Restore direct-call timestamp fallback to monotonic entry while preserving real monitor sample anchor. Existing zero-runtime Hold/native fallback regression unchanged. Exact-head CI pending; cross-poll persistence remains open. No live actions.
+
+
+#60 persistent battery estimate tranche: #59 push 49627624557 and PR 49627637915 both passed. Monitor retains earliest per-node monotonic battery expiry across polls and same-boot restarts, including missing telemetry and deferred admission. Configured recovery and all recorded/current feed utility samples release the estimate; new boot invalidates time coordinates. Coordinated guests use minimum retained expiry less reserve; native automatic dispatch uses its own target expiry. Persist before admission. Does not establish authorization or remove delivery evidence. Cumulative configured stage budget across separate polls and emergency policy acceptance remain open; exact-head CI and independent review required. No live actions.
