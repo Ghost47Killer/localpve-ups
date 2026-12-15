@@ -111,7 +111,7 @@ class LegacyEvidenceGeneration:
                 if size > len(data) - pos:
                     self.close()
                     return True
-                name = data[pos:pos+size].split(b"\\0", 1)[0]
+                name = data[pos:pos+size].split(bytes(1), 1)[0]
                 pos += size
                 if mask & (0x400 | 0x800 | 0x2000 | 0x4000 | 0x8000):
                     self.close()
