@@ -22,6 +22,41 @@ ROOT=Path(__file__).resolve().parents[1]
 BACKUPS=Path("/var/lib/pveups-host-migration")
 
 
+def drain_sample(run):
+    # Receiver sessions, known root helper/guest-stop processes and
+    # queued shutdown jobs must all be absent. Never kill a process.
+    uid=pwd.getpwnam("pveups").pw_uid
+    p=subprocess.run(["/usr/bin/pgrep","-u",str(uid)],capture_output=True,timeout=5)
+    if p.returncode!=1:
+        raise ValueError("Receiver account still active.")
+    for path in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            args=path.read_bytes().split(b"\0")
+        except FileNotFoundError:
+            continue
+        if not args or not args[0]:
+            continue
+        exe=Path(os.fsdecode(args[0])).name
+        if (b"/usr/local/libexec/pveups-receiver-v2-root" in args
+                or exe in ("systemd-run","sudo","pvenode","systemctl") and
+                   (b"--unit=pveups-guest-stop.service" in args or b"stopall" in args
+                    or b"poweroff" in args or b"reboot" in args)):
+            raise ValueError("Potential receiver power or guest operation still active.")
+    if run(["/usr/bin/systemctl","show","-p","ActiveState","--value","pveups-guest-stop.service"]) not in ("inactive","failed"):
+        raise ValueError("Guest shutdown service still active.")
+    jobs=run(["/usr/bin/systemctl","list-jobs","--no-legend","--no-pager"])
+    if any(word in jobs for word in ("shutdown.target","poweroff.target","reboot.target","halt.target","pveups-guest-stop.service")):
+        raise ValueError("Shutdown-related systemd job remains.")
+    if run(["/usr/bin/systemctl","is-system-running"])!="running":
+        raise ValueError("Host systemd state not fully running.")
+    return True
+
+def drain(run):
+    drain_sample(run)
+    time.sleep(10)
+    return drain_sample(run)
+
+
 class Host:
     def __init__(self,envelope):
         self.c=runpy.run_path(str(ROOT/"src/pveups.py"))
@@ -65,33 +100,7 @@ class Host:
         return True
 
     def drain_sample(self):
-        # Receiver sessions, known root helper/guest-stop processes and
-        # queued shutdown jobs must all be absent. Never kill a process.
-        uid=pwd.getpwnam("pveups").pw_uid
-        p=subprocess.run(["/usr/bin/pgrep","-u",str(uid)],capture_output=True,timeout=5)
-        if p.returncode!=1:
-            raise ValueError("Receiver account still active.")
-        for path in Path("/proc").glob("[0-9]*/cmdline"):
-            try:
-                args=path.read_bytes().split(b"\0")
-            except FileNotFoundError:
-                continue
-            if not args or not args[0]:
-                continue
-            exe=Path(os.fsdecode(args[0])).name
-            if (b"/usr/local/libexec/pveups-receiver-v2-root" in args
-                    or exe in ("systemd-run","sudo","pvenode","systemctl") and
-                       (b"--unit=pveups-guest-stop.service" in args or b"stopall" in args
-                        or b"poweroff" in args or b"reboot" in args)):
-                raise ValueError("Potential receiver power or guest operation still active.")
-        if self.run(["/usr/bin/systemctl","show","-p","ActiveState","--value","pveups-guest-stop.service"]) not in ("inactive","failed"):
-            raise ValueError("Guest shutdown service still active.")
-        jobs=self.run(["/usr/bin/systemctl","list-jobs","--no-legend","--no-pager"])
-        if any(word in jobs for word in ("shutdown.target","poweroff.target","reboot.target","halt.target","pveups-guest-stop.service")):
-            raise ValueError("Shutdown-related systemd job remains.")
-        if self.run(["/usr/bin/systemctl","is-system-running"])!="running":
-            raise ValueError("Host systemd state not fully running.")
-        return True
+        return drain_sample(self.run)
 
     def drain(self):
         self.drain_sample()

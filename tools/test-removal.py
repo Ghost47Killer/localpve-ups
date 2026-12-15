@@ -108,6 +108,18 @@ class Host(unittest.TestCase):
         self.assertEqual(self.keep.read_text(), "unrelated")
         self.assertNotIn("/usr/bin/systemctl", self.calls)
 
+    def test_v2_cleanup_refuses_all_changes(self):
+        for name in ("var/lib/pveups-host-v2","var/lib/pveups-host-migration",
+                     "usr/local/libexec/pveups-receiver-v2-root"):
+            path=self.write(name,"preserve")
+            before=self.auth.read_bytes()
+            self.assertEqual(self.clean(),1)
+            self.assertEqual(self.auth.read_bytes(),before)
+            self.assertTrue(self.rule.exists() and self.receiver.exists())
+            self.assertEqual(path.read_text(),"preserve")
+            self.assertEqual(self.calls,[])
+            path.unlink()
+
     def test_legacy(self):
         self.clean()
         self.make(legacy=True)
