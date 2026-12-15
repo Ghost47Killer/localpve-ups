@@ -1594,11 +1594,21 @@ def coordinated_dispatch(c, name, nodes, readings=()):
             if not time_for_request(end, time.monotonic(), SSH_WINDOW + FINAL_BARRIER_WINDOW):
                 complete = False
                 break
-            stopped = parallel(group, guests_stopped)
+            try:
+                stopped = parallel(group, guests_stopped)
+            except Exception:
+                LOG.warning("Cluster %s guest verification unavailable; treating as incomplete", name)
+                stopped = []
+            refresh_deadline()
+            if len(stopped) != len(group):
+                stopped = [False] * len(group)
+            if time.monotonic() > end - FINAL_BARRIER_WINDOW:
+                complete = False
+                break
             if journal:
                 for n, done in zip(group, stopped):
                     journal.update(n["ip"], "guests_stopped" if done else "waiting_for_guests")
-            if all(stopped):
+            if all(v is True for v in stopped):
                 break
             refresh_deadline()
             if not time_for_request(end, time.monotonic(), SSH_WINDOW + FINAL_BARRIER_WINDOW):
@@ -1618,6 +1628,8 @@ def coordinated_dispatch(c, name, nodes, readings=()):
                 verified = parallel(nodes, guests_stopped)
             except Exception:
                 LOG.warning("Cluster %s final barrier verification unavailable",name)
+        # A new battery estimate may invalidate otherwise successful responses.
+        refresh_deadline()
         complete = (len(verified)==len(nodes) and all(v is True for v in verified)
                     and time.monotonic() <= end)
         if journal:

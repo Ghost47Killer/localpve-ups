@@ -189,3 +189,6 @@ Battery deadline tranche (#58 candidate): automatic native per-node deadlines ar
 
 
 #60 persistent battery estimate tranche: #59 push 49627624557 and PR 49627637915 both passed. Monitor retains earliest per-node monotonic battery expiry across polls and same-boot restarts, including missing telemetry and deferred admission. Configured recovery and all recorded/current feed utility samples release the estimate; new boot invalidates time coordinates. Coordinated guests use minimum retained expiry less reserve; native automatic dispatch uses its own target expiry. Persist before admission. Does not establish authorization or remove delivery evidence. Cumulative configured stage budget across separate polls and emergency policy acceptance remain open; exact-head CI and independent review required. No live actions.
+
+
+#61 final verification hardening: refresh battery deadline after each guest-status collection and after the final barrier; missing result counts, non-True responses, exceptions and late responses cannot establish verified completion. Preserve configured Hold/native fallback and final barrier journal. Existing regression unchanged; independent negative-case acceptance remains required. #60 CI was in progress at review. No live actions.
