@@ -1949,9 +1949,9 @@ def ui_rpc(action, fields):
             time.sleep(0.25)
 
 
-def rpc(action, fields=None):
+def rpc(action, fields=None, timeout=380):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.settimeout(380)
+        s.settimeout(timeout)
         s.connect(SOCKET)
         data = json.dumps({"action": action, "fields": fields or {}}).encode() + b"\n"
         if len(data) > LIMIT:
@@ -3772,6 +3772,8 @@ class Server(http.server.ThreadingHTTPServer):
         self.config = config
         self.sessions = Sessions()
         self.slots = threading.BoundedSemaphore(8)
+        self.api_lock = threading.Lock()
+        self.api_next = 0.0
 
     def process_request(self, request, address):
         if not self.slots.acquire(False):
@@ -4253,6 +4255,96 @@ def telemetry_response():
     return dict(data, server_time=time.time())
 
 
+def monitoring_admin_epoch(record):
+    if setup_required(record):
+        fail("Complete administrator setup first.")
+    return hashlib.sha256(json.dumps(credential_identity(record)).encode()).hexdigest()
+
+
+def read_monitoring_token(path, owner, gid):
+    with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb") as stream:
+        st=os.fstat(stream.fileno())
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid!=owner or st.st_gid!=gid
+                or stat.S_IMODE(st.st_mode)!=0o640 or st.st_nlink!=1):
+            fail("Unsafe monitoring token record.")
+        raw=stream.read(1025)
+    if len(raw)>1024:
+        fail("Oversized monitoring token record.")
+    data=json.loads(raw)
+    if (not isinstance(data,dict) or set(data)!={"schema","digest","admin_epoch"}
+            or type(data["schema"]) is not int or data["schema"]!=1
+            or not all(isinstance(data[k],str) and re.fullmatch(r"[0-9a-f]{64}",data[k]) for k in ("digest","admin_epoch"))):
+        fail("Invalid monitoring token record.")
+    return data
+
+
+def monitoring_token_record():
+    return read_monitoring_token(WCFG/"monitoring-api.json",0,grp.getgrnam(WEB).gr_gid)
+
+
+def monitoring_authorized(headers):
+    if len(headers)!=1 or not re.fullmatch(r"Bearer [0-9a-f]{64}",headers[0]):
+        return False
+    try:
+        record=monitoring_token_record()
+        return (hmac.compare_digest(record["admin_epoch"],monitoring_admin_epoch(auth_record()))
+                and hmac.compare_digest(record["digest"],hashlib.sha256(headers[0][7:].encode()).hexdigest()))
+    except (OSError,ValueError,TypeError,KeyError):
+        return False
+
+
+def monitoring_api_view(data, now):
+    """Closed read-only projection. Never include raw broker results or secrets."""
+    if not isinstance(data,dict) or not isinstance(data.get("ups"),list) or len(data["ups"])>20:
+        fail("Invalid telemetry response.")
+    def bounded(v,maximum):
+        return v if type(v) is int and 0<=v<=maximum else None
+    def flag(v):
+        return v if type(v) is bool else None
+    t=data.get("telemetry")
+    t=t if isinstance(t,dict) else {}
+    at=t.get("at")
+    poll=data.get("poll")
+    fresh=(data.get("monitor") is True and type(at) in (int,float)
+           and type(poll) is int and 5<=poll<=60 and 0<=now-at<max(25,poll*3+10))
+    devices=[]
+    seen=set()
+    for u in data["ups"]:
+        address=str(ipaddress.IPv4Address(u["ip"]))
+        if address in seen:
+            fail("Duplicate telemetry address.")
+        seen.add(address)
+        name=u.get("name")
+        if not isinstance(name,str) or len(name)>80 or not name.isprintable():
+            fail("Invalid telemetry name.")
+        driver=u.get("driver","rfc1628")
+        if driver not in ("rfc1628","apc-powernet","cyberpower"):
+            fail("Invalid telemetry driver.")
+        reading=t.get("readings",{}).get(address) if fresh and isinstance(t.get("readings"),dict) else None
+        metrics=t.get("metrics",{}).get(address) if fresh and isinstance(t.get("metrics"),dict) else None
+        if not isinstance(reading,dict):
+            reading=None
+        else:
+            selected={k:bounded(reading.get(k),maximum) for k,maximum in
+                      (("battery_status",4),("seconds",2**53-1),("runtime",10080),("charge",100),("source",7))}
+            if (any(v is None for v in selected.values()) or selected["battery_status"] not in (2,3,4)
+                    or selected["source"] not in (2,3,4,5,6,7)
+                    or selected["source"]==3 and selected["seconds"]>0):
+                reading=None
+            else:
+                reading=selected
+        if reading is None or not isinstance(metrics,dict):
+            metrics=None
+        else:
+            metrics={key:bounded(metrics.get(key),maximum) for key,maximum in
+                     (("input_voltage",1000),("output_voltage",1000),("load",200))}
+        devices.append(dict(ip=address,name=name,driver=driver,reading=reading,metrics=metrics))
+    return dict(schema=1,server_time=now,observed_at=at if fresh else None,
+                telemetry="fresh" if fresh else "stopped" if data.get("monitor") is False else "stale",
+                monitoring=flag(data.get("monitor")),firewall=flag(data.get("firewall")),
+                protection_authorized=flag(data.get("protection")),devices=devices)
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     server_version = "PVEUPS"
     sys_version = ""
@@ -4260,14 +4352,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def send(self, body, status=200, cookie=None, attachment=None, plain=False, location=None):
+    def send(self, body, status=200, cookie=None, attachment=None, plain=False, location=None, json_body=False):
         data = body.encode()
         self.send_response(status)
         if location:
             self.send_header("Location", location)
         self.send_header(
             "Content-Type",
-            "text/plain; charset=utf-8" if attachment or plain else "text/html; charset=utf-8",
+            "application/json; charset=utf-8" if json_body else "text/plain; charset=utf-8" if attachment or plain else "text/html; charset=utf-8",
         )
         if attachment:
             self.send_header("Content-Disposition", 'attachment; filename="' + attachment + '"')
@@ -4339,7 +4431,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 cookie=cookie,
             )
 
+    def monitoring_status(self):
+        def reply(data,status=200):
+            return self.send(json.dumps(data,allow_nan=False),status,json_body=True)
+        if not self.valid_host():
+            return reply({"error":"invalid_host"},400)
+        if not monitoring_authorized(self.headers.get_all("Authorization",[])):
+            return reply({"error":"unauthorized"},401)
+        if not self.server.api_lock.acquire(False):
+            return reply({"error":"rate_limited"},429)
+        try:
+            now=time.monotonic()
+            if now<self.server.api_next:
+                return reply({"error":"rate_limited"},429)
+            self.server.api_next=now+5
+            try:
+                data=rpc("telemetry",{},timeout=15)
+                return reply(monitoring_api_view(data,time.time()))
+            except (OSError,ValueError,TypeError,KeyError):
+                return reply({"error":"telemetry_unavailable"},503)
+        finally:
+            self.server.api_lock.release()
+
     def do_GET(self):
+        if self.path == "/api/v1/status":
+            return self.monitoring_status()
         if self.path == "/favicon.svg":
             if not self.valid_host():
                 return self.send("Invalid Host", 400)
