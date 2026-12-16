@@ -1261,11 +1261,11 @@ def provision_ui_update():
 
 
 def request_ui_update(d, f):
-    if (set(f) != {"revision", "current", "confirm"} or not d.get("revision")
-            or f["revision"] != d["revision"] or f["confirm"] != "yes"):
-        fail("Confirm the UI update from the latest dashboard.")
-    if not check_password(f["current"], auth_record()):
-        fail("Current administrator password required.")
+    # The authenticated, CSRF-protected admin session and restricted web
+    # broker socket authorize bounded theme data only. Application updates
+    # retain their independent password and confirmation requirements.
+    if set(f) != {"revision"} or not d.get("revision") or f["revision"] != d["revision"]:
+        fail("Refresh the dashboard before updating the UI.")
     ui_update_guard()
     ui_update_unit_ok()
     state = ui_update_status()["state"]
@@ -3234,6 +3234,21 @@ body:not(.workspace) .login p:last-child{margin:14px 0 0}
 @media(max-width:1000px){.workspace .dashboard-secondary{grid-template-columns:repeat(2,minmax(0,1fr))}.workspace .dashboard-secondary .timing-detail{grid-column:1/-1}}
 @media(max-width:720px){.workspace .dashboard-secondary{grid-template-columns:minmax(0,1fr)}.workspace .dashboard-primary .ups-card,.workspace .dashboard-primary .ups-card:only-child{padding:12px}.workspace #power-topology .power-map{max-height:none}.workspace #power-topology .power-map-scroll{overflow-x:auto}.workspace .power-alert.good{align-items:flex-start}.workspace .summary-grid .tile{padding:12px}}
 
+
+/* UI-05: compact update dialog, optional setup and version details. */
+#ui-dialog #software-update>summary{display:none}
+#software-update .update-card{padding:14px;margin:0 0 10px;background:var(--field);border:1px solid var(--line);border-radius:9px}
+#software-update .update-card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+#software-update .update-card h3{margin:0 0 3px;font-size:15px}
+#software-update .update-card p{margin:9px 0;font-size:13px}
+#software-update .update-card form.inline{margin:0}
+#software-update .update-card button{min-height:34px;white-space:nowrap}
+#software-update .update-card progress{width:100%;height:7px;accent-color:var(--accent)}
+#software-update .update-info{margin:9px 0 0;padding:7px 0 0;font-size:12px}
+#software-update .update-info summary{font-weight:400;color:var(--mut)}
+#software-update .update-auth{margin-top:8px}
+#software-update .update-card:last-child{margin-bottom:0}
+
 """
 
 
@@ -3981,46 +3996,54 @@ def notification_panel(csrf, s):
 def ui_theme_update_panel(csrf, s):
     d = s.get("ui_theme_update", {})
     state = d.get("state", "unavailable")
-    messages = {"unavailable": "One-time trusted console setup required.", "idle": "Ready to check for UI updates.",
-                "queued": "Update queued.", "checking": "Checking the latest main revision.",
-                "downloading": "Downloading verified theme data.", "verifying": "Verifying checksum and theme schema.",
-                "installing": "Installing theme data.", "applied": "UI updated. Refresh the page to see changes.",
-                "unchanged": "UI theme is already current.", "failed": "UI update failed or not ready. Check service status and retry."}
+    messages = {"unavailable": "Setup required", "idle": "Ready to update",
+                "queued": "Queued…", "checking": "Checking for updates…",
+                "downloading": "Downloading…", "verifying": "Verifying…",
+                "installing": "Installing…", "applied": "UI updated",
+                "unchanged": "Already up to date", "failed": "Update failed — retry or inspect the console."}
     state = state if state in messages else "unavailable"
     pending = state in UI_FETCH_PENDING
-    out = ('<h3>Update UI</h3><p class="muted">Development-only theme data from GitHub main. No monitoring restart or protection changes.</p>'
+    out = ('<section class="update-card"><div class="update-card-head"><div><h3>Update UI</h3>'
+           '<small class="muted">Appearance only · No service restart</small></div>'
+           + (form(csrf, "ui_theme_update", hidden("revision", s.get("revision", "")), "Update UI", "primary", True)
+              if state != "unavailable" and not pending else '<button disabled type="button">Update UI</button>')
+           + '</div><p id="ui-update-state" data-state="' + esc(state) + '" role="status">' + esc(messages[state]) + '</p>'
+           '<progress id="ui-update-progress" aria-label="UI update progress"' + ('' if pending else ' hidden') + '></progress>'
+           '<details class="update-info"><summary>' + ('Setup instructions' if state == "unavailable" else 'Version details') + '</summary>'
            '<div class="settingsrow"><span>Installed UI revision</span><strong id="ui-installed">'
            + esc((d.get("installed") or "")[:12] or "Built-in / local") + '</strong></div>'
            '<div class="settingsrow"><span>Available / last checked</span><strong id="ui-available">'
-           + esc((d.get("available") or "")[:12] or "Not checked") + '</strong></div>'
-           '<p id="ui-update-state" data-state="' + esc(state) + '" role="status">' + esc(messages[state]) + '</p>'
-           '<progress id="ui-update-progress" aria-label="UI update progress"' + ('' if pending else ' hidden') + '></progress>')
+           + esc((d.get("available") or "")[:12] or "Not checked") + '</strong></div>')
     if state == "unavailable":
-        return out + '<p class="muted">Run once on the trusted VM console:</p><pre>sudo python3 -I /usr/local/libexec/pveups-web.py provision-ui-update</pre>'
-    if pending:
-        return out + '<p>Update in progress. The page refreshes on completion.</p>'
-    return out + form(csrf, "ui_theme_update", hidden("revision", s.get("revision", ""))
-                      + field("current", "Current administrator password", "", "password")
-                      + check("confirm", "Download and install the verified UI theme"), "Update UI", "primary")
+        out += '<p class="muted">On the trusted VM console, temporarily disable automatic protection and run once:</p><pre>sudo python3 -I /usr/local/libexec/pveups-web.py provision-ui-update</pre><p class="muted">Review and re-enable protection afterward.</p>'
+    out += '<p class="muted">Verified development theme data from GitHub main. No application code or protection changes.</p></details></section>'
+    return out
 
 
 def browser_update_panel(csrf, s):
     update = s.get("browser_update", {})
     state = update.get("state")
-    out = '<h3>Update Application</h3><div class="settingsrow"><span>Installed application revision</span><strong>' + esc((s.get("application_revision") or "")[:12] or "Unknown") + '</strong></div><p class="muted">Only independently signed, console-staged releases are accepted. The browser cannot supply code, URLs or signing keys.</p>'
-    if state == "ready":
-        out += '<div class="settingsrow"><span>Staged version</span><strong>' + esc(update["version"]) + '</strong></div>'
-        out += '<p class="muted">Commit: ' + esc(update["commit"][:12]) + ' · Sequence: ' + esc(str(update["sequence"])) + '</p>'
-        if s.get("protection"):
-            return out + '<p class="warn">Disable automatic protection before updating.</p>'
-        return out + form(csrf, "browser_update", hidden("revision", s.get("revision", "")) + hidden("candidate", update["candidate"])
+    out = ('<section class="update-card"><div class="update-card-head"><div><h3>Update Application</h3>'
+           '<small class="muted">Installed: ' + esc((s.get("application_revision") or "")[:12] or "Unknown") + '</small></div>')
+    if state == "ready" and not s.get("protection"):
+        out += '</div><p>Version ' + esc(update["version"]) + ' ready to install.</p>'
+        out += '<details class="update-auth"><summary>Install update</summary>' + form(csrf, "browser_update", hidden("revision", s.get("revision", "")) + hidden("candidate", update["candidate"])
                           + field("current", "Current administrator password", "", "password")
-                          + check("confirm", "Install the staged signed release; protection stays off"), "Update UPS Control", "primary")
-    if state == "queued":
-        return out + '<p>Update authorized; reconnect after maintenance.</p>'
-    if state == "inspect_console":
-        return out + '<p class="warn">Prior maintenance requires trusted console inspection. No new update can be started.</p>'
-    return out + '<p class="muted">Signed update not available. The trusted console must provision the maintenance service, owner public key and staged release.</p><button disabled type="button">Update UPS Control</button>'
+                          + check("confirm", "Install the staged signed release; protection stays off"), "Update UPS Control", "primary") + '</details>'
+    else:
+        out += '<button disabled type="button">Update Application</button></div>'
+        if state == "ready":
+            out += '<p class="warn">Disable automatic protection before updating.</p>'
+        elif state == "queued":
+            out += '<p>Update in progress. Reconnect after maintenance.</p>'
+        elif state == "inspect_console":
+            out += '<p class="warn">Maintenance requires console inspection.</p>'
+        else:
+            out += '<p class="muted">No signed release staged.</p>'
+    out += '<details class="update-info"><summary>Update requirements</summary><p class="muted">Only independently signed, console-staged releases are accepted. The browser cannot supply code, URLs or signing keys. Provision the maintenance service and owner public key from the trusted console.</p>'
+    if state == "ready":
+        out += '<p class="muted">Commit: ' + esc(update["commit"][:12]) + ' · Sequence: ' + esc(str(update["sequence"])) + '</p>'
+    return out + '</details></section>'
 
 
 HISTORY_RANGE_OPTIONS = ((1,"1 hour"),(6,"6 hours"),(24,"24 hours"),(168,"7 days"),
@@ -4952,8 +4975,9 @@ UI_LAYOUT_JS = r"""(function(){
 'use strict';
 document.documentElement.classList.add('js-ready');
 const uiStatus=document.getElementById('ui-update-state');
-if(uiStatus&&['queued','checking','downloading','verifying','installing'].includes(uiStatus.dataset.state)){
- const captions={queued:'Update queued.',checking:'Checking main revision.',downloading:'Downloading theme data.',verifying:'Verifying checksum and theme schema.',installing:'Installing theme data.'};
+const uiPending=uiStatus&&['queued','checking','downloading','verifying','installing'].includes(uiStatus.dataset.state);
+if(uiPending){
+ const captions={queued:'Queued…',checking:'Checking for updates…',downloading:'Downloading…',verifying:'Verifying…',installing:'Installing…'};
  const refreshUI=async()=>{
   try{
    const res=await fetch('/ui-theme-update-status',{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(5000)});
@@ -5018,6 +5042,12 @@ document.addEventListener('click',e=>{
  if(modal.open)return;
  placeholder=document.createComment('dialog position');d.before(placeholder);moved=d;trigger=b;title.textContent=d.querySelector('summary').textContent;slot.appendChild(d);d.open=true;modal.showModal();
 });
+// Reopen the same dialog after a successful update POST/refresh. The
+// marker is only a presentation preference and never authorizes an action.
+const themeForm=document.querySelector('#software-update form input[name=action][value=ui_theme_update]')?.form;
+if(themeForm)themeForm.addEventListener('submit',()=>{try{sessionStorage.setItem('pveups-ui-update-dialog','1')}catch{}});
+let resumeTheme=false;try{resumeTheme=sessionStorage.getItem('pveups-ui-update-dialog')==='1';if(!uiPending)sessionStorage.removeItem('pveups-ui-update-dialog')}catch{}
+if(resumeTheme&&modal&&uiStatus)document.querySelector('header [data-dialog=software-update]')?.click();
 const shutdownDialog=document.getElementById('shutdown-dialog');
 if(shutdownDialog){
  const opener=document.getElementById('shutdown-open'), target=document.querySelector('[name=shutdown_target]'), cancel=document.getElementById('shutdown-cancel'), form=shutdownDialog.querySelector('form'), submit=form.querySelector('button[type=submit]'), next=document.getElementById('shutdown-next'), step=document.getElementById('shutdown-step');
@@ -5672,7 +5702,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.server.sessions.clear()
                 return self.send(login_page("Password updated. Sign in again."), cookie=self.cookie(""))
             if action == "ui_theme_update":
-                return self.send("",303,location="/#backups")
+                return self.send("",303,location="/#dashboard")
             if action == "manual_shutdown":
                 key=self.server.sessions.remember_manual_result(token,self.ui_result_page,result,False)
                 return self.send("",303,location="/manual-result?id="+key)
