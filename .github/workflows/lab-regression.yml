@@ -31,6 +31,8 @@ jobs:
           python3 tools/test-ci-scope.py
       - name: Verify installer and source checksums
         run: sha256sum -c SHA256SUMS
+      - name: Verify published release security evidence
+        run: python3 tools/verify-publication-security.py
       - name: Validate declarative UI theme
         if: ${{ steps.scope.outputs.scope == 'full' || steps.scope.outputs.scope == 'theme' }}
         run: |

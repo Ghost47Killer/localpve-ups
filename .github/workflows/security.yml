@@ -21,6 +21,7 @@ jobs:
       - name: Targeted static and security regressions
         run: |
           python3 tools/test-security-hardening.py
+          python3 tools/test-github-update.py
           python3 tools/test-outage-continuity.py
           python3 tools/test-controller-effective.py
           python3 tools/test-receiver-v2-policy.py

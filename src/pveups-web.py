@@ -1661,6 +1661,9 @@ def gh_download(user, addresses, resource, limit):
         url = raw + "main/release-channel.json"
     elif re.fullmatch(r"actions/runs/[1-9][0-9]{0,18}", resource):
         url = api + resource
+    elif re.fullmatch(r"security-runs/[0-9a-f]{40}", resource):
+        url = (api + "actions/workflows/security.yml/runs?branch=main&event=push&head_sha="
+               + resource.split("/")[1] + "&per_page=20")
     elif re.fullmatch(r"compare/[0-9a-f]{40}\.\.\.[0-9a-f]{40}", resource):
         url = api + resource + "?per_page=1&page=2"
     elif re.fullmatch("[0-9a-f]{40}", resource[:40]) and resource[40:41] == "/" and resource[41:] in (*GH_FILES, "SHA256SUMS"):
@@ -1687,6 +1690,38 @@ def gh_json(raw):
     return json.loads(raw, object_pairs_hook=unique)
 
 
+def gh_security_run(fetch, sha, target):
+    """Require an exact successful main-push security receipt for future releases."""
+    if (not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha)
+            or not isinstance(target, str) or not re.fullmatch(r"1\.0\.(0|[1-9][0-9]?)", target)):
+        fail("Invalid release identity for security verification.")
+    # Existing production releases predate this workflow. Do not strand them.
+    if int(target.split(".")[-1]) < 7:
+        return None
+    data = gh_json(fetch("security-runs/" + sha, 1024*1024))
+    runs = data.get("workflow_runs") if isinstance(data, dict) else None
+    if not isinstance(runs, list) or len(runs) > 20:
+        fail("Invalid release security response.")
+    matches = []
+    for item in runs:
+        if (isinstance(item, dict) and type(item.get("id")) is int
+                and 0 < item["id"] < 2**63 and item.get("head_sha") == sha
+                and item.get("event") == "push" and item.get("head_branch") == "main"
+                and item.get("path") == ".github/workflows/security.yml"
+                and item.get("name") == "PVEUPS security checks"
+                and isinstance(item.get("repository"), dict)
+                and item["repository"].get("full_name") == GH_REPO):
+            matches.append(item)
+    # Prefer the latest exact run; do not fall back to a stale success after a
+    # newer failure, cancellation or incomplete rerun.
+    if not matches:
+        fail("Release security check not found for this exact commit.")
+    latest = max(matches, key=lambda item: item["id"])
+    if latest.get("status") != "completed" or latest.get("conclusion") != "success":
+        fail("Release security check has not passed for this exact commit.")
+    return latest["id"]
+
+
 def gh_verify(fetch, installed, old, expected=None):
     pin = gh_json(fetch("pin", 8192))
     sha, run, target = pin["commit"], pin["run_id"], pin["version"]
@@ -1706,6 +1741,9 @@ def gh_verify(fetch, installed, old, expected=None):
             or ci["event"] != "push" or ci["status"] != "completed" or ci["conclusion"] != "success"
             or ci["path"] != ".github/workflows/lab-regression.yml" or ci["name"] != "PVEUPS regression checks"):
         fail("Release regression not verified.")
+    security_run = gh_security_run(fetch, sha, target)
+    if expected and expected.get("security_run") != security_run:
+        fail("Approved security receipt changed. Check again.")
     if target == installed or sha == old:
         if target != installed or sha != old or expected:
             fail("Refusing conflicting or replayed release.")
@@ -1727,7 +1765,10 @@ def gh_verify(fetch, installed, old, expected=None):
             files[name] = data
     if gh_json(fetch("pin", 8192)) != pin:
         fail("Release changed during download.")
-    return dict(version=target, commit=sha, run=run, digest=digest, old=old), files
+    release = dict(version=target, commit=sha, run=run, digest=digest, old=old)
+    if security_run is not None:
+        release["security_run"] = security_run
+    return release, files
 
 
 def gh_admit(d):
