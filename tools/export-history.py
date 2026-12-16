@@ -73,7 +73,8 @@ def main():
         address=str(ipaddress.IPv4Address(args.ups))
         if address not in {u["ip"] for u in ctl.config()["ups"]}:
             raise ValueError("Select a configured UPS.")
-        rows,cursor=raw_page(ctl.state/"history.sqlite3",ctl.owner,address,args.start,args.end,args.after,args.limit)
+        path=ctl.c["history_database_path"](ctl.state,ctl.cfg,ctl.owner)
+        rows,cursor=raw_page(path,ctl.owner,address,args.start,args.end,args.after,args.limit)
         writer=csv.writer(sys.stdout)
         writer.writerow(("timestamp_utc_epoch","source","charge_percent","runtime_minutes","load_percent","input_voltage"))
         writer.writerows(rows)

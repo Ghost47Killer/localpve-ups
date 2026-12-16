@@ -23,6 +23,40 @@ class HistoryTests(unittest.TestCase):
         self.a = "192.0.2.1"
         self.r = dict(source=5, charge=20, runtime=5)
 
+    def test_selected_history_volume_never_falls_back(self):
+        cfg = self.path.parent / "config"
+        cfg.mkdir()
+        state = self.path.parent
+        selection = cfg / h.HISTORY_VOLUME_SELECTION
+        volume = state / h.HISTORY_VOLUME_DIRECTORY
+        self.assertEqual(h.history_database_path(state, cfg), self.path)
+        token = b"a" * 32 + b"\n"
+        selection.write_bytes(token)
+        with patch.object(h, "history_volume_token", side_effect=lambda path: path.read_bytes()):
+            with self.assertRaises(OSError):
+                h.history_database_path(state, cfg)
+            volume.mkdir(mode=0o700)
+            with self.assertRaises(ValueError):
+                h.history_database_path(state, cfg)
+            with patch.object(h, "history_dedicated_directory", return_value=volume):
+                with self.assertRaises(FileNotFoundError):
+                    h.history_database_path(state, cfg)
+                marker = volume / h.HISTORY_VOLUME_MARKER
+                marker.write_bytes(b"b" * 32 + b"\n")
+                with self.assertRaises(ValueError):
+                    h.history_database_path(state, cfg)
+                marker.write_bytes(token)
+                self.assertEqual(h.history_database_path(state, cfg), volume / self.path.name)
+            self.assertFalse(self.path.exists())
+
+    def test_unavailable_volume_drops_optional_sample_without_legacy_database(self):
+        provider = Mock(side_effect=OSError("selected mount missing"))
+        writer = h.HistoryWriter(self.path, 14, valid, Mock(), path_provider=provider)
+        writer.submit([(self.a, self.r)], 100)
+        self.assertTrue(writer.close())
+        self.assertEqual(writer.dropped, 1)
+        self.assertFalse(self.path.exists())
+
     def test_sample_redaction_and_unknown(self):
         self.assertEqual(h.history_sample(self.a,self.r,100,valid,dict(load=12,input_voltage=119,secret="x")),
                          (100,self.a,"battery",20,5,12,119))

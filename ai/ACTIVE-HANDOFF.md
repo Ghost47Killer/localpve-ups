@@ -11,7 +11,7 @@ Work from **main**. The development version is **v1.0.3**. The approved [product
 | [#8](https://github.com/Ghost47Killer/localpve-ups/pull/8) | MS-02 merged at `535132e` |
 | [#9](https://github.com/Ghost47Killer/localpve-ups/pull/9) | MS-03 through MS-05 integration merged at `c20e0a3` |
 
-The [roadmap](../docs/PROJECT-ROADMAP.md) owns milestone status and remaining scope. MS-03 through MS-05 are partial. MS-06 remains pending. Preserve the 20 UPS / 32 Proxmox node baseline and 14-day history default.
+The [roadmap](../docs/PROJECT-ROADMAP.md) owns milestone status and remaining scope. MS-03 through MS-05 are partial. MS-06 remains pending. Preserve the minimum acceptance baseline of 20 UPS / 10 Proxmox nodes and 14-day history default. Keep independent software capacity at 32 nodes and maximum-inventory stress coverage.
 
 ## Working agreements
 

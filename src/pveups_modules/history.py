@@ -3,6 +3,7 @@ import ipaddress
 import os
 import queue
 import sqlite3
+import stat
 import threading
 import time
 
@@ -33,6 +34,63 @@ def history_sample(address, reading, stamp, validate, metrics=None):
     return (at, address, source, r["charge"], r["runtime"],
             load if type(load) is int and 0 <= load <= 200 else None,
             voltage if type(voltage) is int and 0 <= voltage <= 1000 else None)
+
+
+HISTORY_VOLUME_DIRECTORY = "history-volume"
+HISTORY_VOLUME_SELECTION = "history-volume.id"
+HISTORY_VOLUME_MARKER = ".pveups-history-volume.id"
+
+
+def history_volume_token(path):
+    """A root-controlled, bounded volume identity; reject links and writable markers."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_nlink != 1
+                or stat.S_IMODE(st.st_mode) not in (0o640, 0o644) or st.st_size != 33):
+            raise ValueError("Unsafe history volume identity.")
+        data = os.read(fd, 34)
+        if (len(data) != 33 or data[-1:] != b"\n"
+                or any(ch not in b"0123456789abcdef" for ch in data[:32])):
+            raise ValueError("Invalid history volume identity.")
+        return data
+    finally:
+        os.close(fd)
+
+
+def history_dedicated_directory(state, owner):
+    directory = state / HISTORY_VOLUME_DIRECTORY
+    st = directory.lstat()
+    if (not stat.S_ISDIR(st.st_mode) or st.st_uid != owner
+            or stat.S_IMODE(st.st_mode) != 0o700
+            or not os.path.ismount(directory) or st.st_dev == state.stat().st_dev):
+        raise ValueError("Dedicated history filesystem is unavailable or unsafe.")
+    return directory
+
+
+def history_database_path(state, config, owner=None):
+    """A selected missing or mismatched volume must never fall back to state."""
+    owner = os.geteuid() if owner is None else owner
+    selection = config / HISTORY_VOLUME_SELECTION
+    try:
+        token = history_volume_token(selection)
+    except FileNotFoundError:
+        if os.path.lexists(selection):
+            raise ValueError("Unsafe history volume selection.")
+        return state / "history.sqlite3"
+    directory = history_dedicated_directory(state, owner)
+    if history_volume_token(directory / HISTORY_VOLUME_MARKER) != token:
+        raise ValueError("Dedicated history volume identity differs.")
+    return directory / "history.sqlite3"
+
+
+def history_volume_status(state, config, owner=None):
+    try:
+        path = history_database_path(state, config, owner)
+        return dict(mode="dedicated" if path.parent != state else "shared",
+                    status="ready" if history_storage_available(path) else "low")
+    except (OSError, ValueError):
+        return dict(mode="dedicated", status="unavailable")
 
 
 def history_storage_available(path):
@@ -198,8 +256,9 @@ def history_events(path, address, hours, now):
 
 class HistoryWriter:
     """A bounded nonblocking producer and a single optional background writer."""
-    def __init__(self, path, retention, validate, log):
+    def __init__(self, path, retention, validate, log, *, path_provider=None):
         self.path = path
+        self.path_provider = path_provider
         self.retention = retention
         self.validate = validate
         self.log = log
@@ -236,6 +295,7 @@ class HistoryWriter:
 
     def run(self):
         store = None
+        store_identity = None
         warned = False
         try:
             while not self.stopping.is_set() or not self.queue.empty():
@@ -244,8 +304,15 @@ class HistoryWriter:
                 except queue.Empty:
                     continue
                 try:
+                    path = self.path_provider() if self.path_provider else self.path
+                    parent = path.parent.stat()
+                    identity = (path, parent.st_dev, parent.st_ino)
+                    if store is not None and store_identity != identity:
+                        store.close()
+                        store = None
                     if store is None:
-                        store = HistoryStore(self.path)
+                        store = HistoryStore(path)
+                        store_identity = identity
                     store.append(rows, stamp, self.retention)
                     warned = False
                 except Exception:
