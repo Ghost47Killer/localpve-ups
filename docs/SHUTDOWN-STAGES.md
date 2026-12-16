@@ -63,14 +63,27 @@ Example: UPS initially estimates 60 minutes of runtime.
 
 These thresholds are illustrative, not existing stage settings or recommended production values. Estimated runtime changes with load and battery condition. A future design would need to preserve node/UPS dependency policies, redundant power logic, emergency behavior, persistent incident state, bounded retries, recovery/re-arm rules, and the restricted SSH architecture. It should define safe behavior for stale readings, threshold crossings, runtime changes, recovery during a staged incident, and controller shutdown. Require regression tests and physical acceptance before production use. No change to the application is authorized by this proposal.
 
-## Live cluster shutdown — operator evidence
+## Live manual cluster shutdown — virtual lab evidence
 
-**Date reported:** December 16, 2026  
-**Result:** Successful cluster shutdown, as reported by the operator.
+**Event:** December 16, 2026, 06:24:33 UTC (01:24:33 EST).  
+**Cluster:** Main.  
+**Verdict:** PASS for observed manual cluster shutdown in the virtual lab (3/3 accepted requests; three Proxmox test VMs shown stopped; controller shown running).
 
-The operator supplied two screenshots in the development conversation as supporting evidence of the cluster shutdown. The original image files were not accessible to the repository-writing session, so the screenshots are not yet archived in GitHub and their detailed contents have not been independently verified.
+The operator supplied two screenshots. The first shows UPS Control's "Actual cluster shutdown: Main — Review per-node delivery" receipt:
 
-Evidence status: operator-reported success; screenshot artifacts pending attachment. This is a record of the reported live result, not a substitute for complete physical acceptance. Do not infer exact node counts, guest shutdown completion, timing, power-off state, trigger method, or tested software revision from this record alone. Preserve the existing release and safety acceptance gates.
+| Node | Address | Receiver result |
+| --- | --- | --- |
+| Test 01 | 192.168.3.4 | SENT — ACCEPTED — physical poweroff unverified |
+| Test 02 | 192.168.3.5 | SENT — ACCEPTED — physical poweroff unverified |
+| Test 03 | 192.168.3.6 | SENT — ACCEPTED — physical poweroff unverified |
+
+All three nodes are displayed as Parallel and Verified for shutdown, assigned to Main and the same Eaton UPS (192.168.3.13). Global thresholds shown are 30% / 10 min; automatic protection is Off in the screenshot.
+
+The second screenshot shows the independent hypervisor inventory: 40001 (UPSController) has a green running indicator; 40002 (Proxmox01), 40003 (Proxmox02) and 40004 (Proxmox03) show gray stopped indicators. Together, the screenshots support successful manual shutdown of the three virtual Proxmox hosts, with the controller remaining online. The screenshot does not independently establish a one-to-one IP-to-VM-ID mapping.
+
+Remaining result verification: inspect host/guest shutdown logs if graceful guest completion needs to be established, and retain the exact installed build identity and independent hypervisor state with the acceptance record. This test does not establish automatic battery-trigger behavior, physical bare-metal power-off, or multistage sequencing. No production acceptance gate is waived.
+
+The screenshots were visually inspected in the conversation; original binary attachments are not yet archived in this repository because the available repository interface cannot transfer the local attachments directly. The text above transcribes the relevant evidence without claiming binary archival.
 
 ## Implementation references
 
