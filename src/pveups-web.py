@@ -1822,16 +1822,18 @@ def gh_admit(d):
 
 def request_github_update(d, f):
     apply = f.get("operation") == "install"
-    fields = {"operation", "revision", "current"}
+    fields = {"operation", "revision"}
     if apply:
-        fields.update(("commit", "confirm"))
+        fields.update(("commit", "confirm", "current"))
     if (set(f) != fields or f["operation"] not in ("check", "install")
-            or not d.get("revision") or f["revision"] != d["revision"]
-            or not check_password(f["current"], auth_record())):
-        fail("Refresh Settings and enter the current administrator password.")
+            or not d.get("revision") or f["revision"] != d["revision"]):
+        fail("Refresh Settings and retry.")
+    if apply and not check_password(f["current"], auth_record()):
+        fail("Enter the current administrator password.")
     old = gh_guard()
     gh_unit()
-    gh_admit(d)
+    if apply:
+        gh_admit(d)
     last = gh_receipt()
     if last["state"] in GH_PENDING:
         fail("Update busy. Inspect the service at the console if interrupted.")
@@ -1841,8 +1843,11 @@ def request_github_update(d, f):
                 or last["commit"] != f["commit"] or last["old"] != old or f["confirm"] != "yes"):
             fail("Check GitHub again before installing.")
         expected = last
-    d["revision"] = secrets.token_hex(16)
-    write_config(d)
+    # A release lookup is not a configuration change or a maintenance grant.
+    # Keep the active monitor's revision and authorization entirely intact.
+    if apply:
+        d["revision"] = secrets.token_hex(16)
+        write_config(d)
     gh_record("queued", expected=expected, revision=d["revision"], old=old,
               auth=hashlib.sha256(json.dumps(credential_identity(auth_record())).encode()).hexdigest())
     try:
@@ -1897,7 +1902,8 @@ def run_github_update():
                 if (d["revision"] != queued["revision"] or auth != queued["auth"]
                         or gh_guard() != queued["old"] or not 0 <= time.time()-queued["at"] < 300):
                     fail("Update authorization changed or expired.")
-                gh_admit(d)
+                if queued["expected"] is not None:
+                    gh_admit(d)
 
             if not 0 <= time.time()-queued["at"] < 90:
                 fail("Expired update request.")
@@ -1932,28 +1938,30 @@ def github_update_panel(csrf, s):
     state = data.get("state")
     if state in (None, "signed"):
         return ""
-    out = '<section class="update-card"><h3>GitHub application update</h3>'
+    out = '<section class="update-card" data-gh-state="' + esc(state) + '"><h3>GitHub application update</h3><p class="muted">Installed: v' + esc(core().VERSION) + ' · Production</p>'
     if state == "unavailable":
         out += '<p>Enable standard GitHub updates once from the trusted VM console with protection off.</p><pre>sudo python3 -I /usr/local/libexec/pveups-web.py provision-github-update</pre>'
     elif state in GH_PENDING:
-        out += '<p>Maintenance in progress. Refresh Settings shortly. If interrupted, inspect the console.</p>'
-    elif s.get("protection"):
-        out += '<p>Disable automatic protection before checking for updates.</p>'
+        out += '<p role="status">Checking approved release or installing. If interrupted, inspect the console.</p>'
     else:
         ready = state == "ready"
         if ready:
-            out += '<p>Version ' + esc(data["version"]) + ' · ' + esc(data["commit"]) + '</p>'
+            out += '<p class="good">Update available: v' + esc(data["version"]) + '</p>'
         else:
-            out += '<p>' + {"current":"No newer approved release at last check.",
+            out += '<p>' + {"current":"Latest version",
                             "failed":"Update failed. Inspect the service journal before retrying.",
-                            "applied":"Installation completed. Review receivers before rearming."}.get(state, "Check the approved release on GitHub.") + '</p>'
-        inputs = hidden("revision", s["revision"]) + hidden("operation", "install" if ready else "check")
-        if ready:
-            inputs += hidden("commit", data["commit"]) + hidden("confirm", "yes")
-            out += '<p>Installation restarts monitoring and leaves protection off.</p>'
+                            "applied":"Installation completed. Review receiver readiness."}.get(state, "Check the approved release on GitHub.") + '</p>'
         out += '<p class="muted">Standard updates trust GitHub and repository maintainers. No independent owner signature.</p>'
-        out += form(csrf, "github_update", inputs + field("current", "Administrator password", "", "password"),
-                    "Confirm and update" if ready else "Check GitHub", "primary")
+        if ready:
+            if s.get("protection"):
+                out += '<p>Installation requires authorized maintenance; checking does not interrupt protection.</p>'
+            else:
+                inputs = hidden("revision", s["revision"]) + hidden("operation", "install")
+                inputs += hidden("commit", data["commit"]) + hidden("confirm", "yes")
+                out += '<p>Installation restarts monitoring and leaves protection off.</p>'
+                out += form(csrf, "github_update", inputs + field("current", "Administrator password", "", "password"), "Update", "primary")
+        out += form(csrf, "github_update", hidden("revision", s["revision"]) + hidden("operation", "check"), "Check GitHub", "secondary").replace('<form ', '<form data-gh-check ', 1)
+    out += '<p class="muted" data-gh-message role="status"></p>'
     return out + '</section>'
 # END MODULE github_update.py
 
@@ -2510,6 +2518,10 @@ def perform(action, f):
     d = draft()
     if c.receiver_maintenance_active() is True and action not in ("status", "telemetry", "history", "history_events", "incident_detail"):
         fail("Receiver maintenance active; configuration and power actions blocked.")
+    if action == "github_update_status":
+        if f:
+            fail("Unexpected update status fields.")
+        return dict(github_update=gh_status(), revision=d["revision"], protection=d.get("protection") is True)
     if action == "status":
         out = sanitized(d)
         out["receiver_maintenance"] = c.receiver_maintenance_active() is True
@@ -5032,7 +5044,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out += (
         '<div data-page="dashboard" id="dashboard"><div class="toolbar"><h1>Dashboard</h1><div class="actions">'
         + '<button type="button" data-dialog="monitoring-control" id="monitor-button" class="status-action ' + ("good" if s["monitor"] else "critical") + '">' + ui_icon("events") + 'Monitoring <strong id="monitor-mode" hidden>' + ("Active" if s["monitor"] else "Stopped") + '</strong></button>'
-        + '<a href="#policy" id="protection-button" class="status-action ' + ("good" if enabled else "critical") + '">' + ui_icon("protection") + 'Protection <strong id="protection-button-state" hidden>' + ("Enabled" if enabled else "Off") + '</strong></a>'
+        + '<button type="button" id="protection-button" data-protection-toggle class="status-action ' + ("good" if enabled else "critical") + '">' + ui_icon("protection") + 'Protection <strong id="protection-button-state" hidden>' + ("Enabled" if enabled else "Off") + '</strong></button>'
         + "</div></div>"
         + ui_details("monitoring-control", "Monitoring", '<p>Start or stop live UPS monitoring. Stopping monitoring disarms automatic protection.</p>'
             + local_control(csrf, "start_ups", "", "Start UPS monitoring", "", True, not s["ups"] or s["monitor"])
@@ -5260,8 +5272,8 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         out += ui_button("Disable protection", "protection-review")
         review = '<p class="warn">Disabling protection leaves servers without automatic UPS shutdown.</p>' + form(csrf, "disable_protection", hidden("revision", s.get("revision", "")) + field("current", "Current administrator password", "", "password"), "Disable protection", "danger")
     else:
-        out += ui_button("Enable protection", "protection-review", True)
         if issues:
+            out += ui_button("Enable protection", "protection-review", True)
             review = '<p class="warn">Protection cannot be enabled until these requirements are resolved.</p><div class="readiness-list">'
             for issue in issues:
                 target = next((n for n in ui_protection_targets(s) if issue.startswith(n["name"] + " — ")), None)
@@ -5278,7 +5290,8 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
                 review += '<div class="settingsrow"><span>' + esc(issue) + '</span>' + action + '</div>'
             review += '</div><p class="muted">Refresh after resolving the listed items. The server independently checks readiness before enabling.</p>'
         else:
-            review = form(csrf, "enable_protection", protection_confirmation(s, "I authorize real graceful shutdown according to the configured node and cluster policies."), "Confirm enable protection", "danger")
+            out += form(csrf, "enable_protection", hidden("revision", s.get("revision", "")) + hidden("confirm", "yes"), "Enable protection", "primary", True)
+            review = '<p>Click Enable protection to authorize real graceful shutdown according to the configured policy.</p>'
     out += '</section>' + ui_details("protection-review", "Review automatic protection", review)
     out += '<section><h2>Shutdown policy</h2><p>Charge or runtime at or below threshold requires consecutive samples. Low or depleted battery alarms act immediately on battery. A nonzero loss timeout applies after two battery samples. Individual UPS dependencies and cluster policies also apply.</p>' + ui_policy(csrf, s) + '<p class="muted">Saving inventory, UPS assignments or shutdown policy resets automatic protection to off. Review and enable protection again.</p></section></div></div>'
     out += (
@@ -5894,7 +5907,45 @@ function route(){
 window.addEventListener('hashchange',route);route();
 const dismiss=document.getElementById('ui-dismiss-result');if(dismiss)dismiss.addEventListener('click',()=>{const result=document.getElementById('ui-action-result');if(result)result.remove();});
 const modal=document.getElementById('ui-dialog'),slot=document.getElementById('ui-dialog-slot'),title=document.getElementById('ui-dialog-title');
+document.querySelector('[data-protection-toggle]')?.addEventListener('click',()=>{
+ const review=document.querySelector('#policy [data-dialog=protection-review]');
+ if(review){review.click();return;}
+ const enable=document.querySelector('#policy input[name=action][value=enable_protection]')?.form;
+ if(enable)enable.requestSubmit();
+});
 let moved=null,placeholder=null,trigger=null;
+let ghChecking=false;
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function refreshGithub(form=null){
+ if(ghChecking)return;
+ ghChecking=true;
+ let card=document.querySelector('#software-update [data-gh-state]');
+ try{
+  if(form){
+   if(!card)return;
+   for(const button of card.querySelectorAll('button'))button.disabled=true;
+   const message=card.querySelector('[data-gh-message]');if(message)message.textContent='Checking approved release…';
+   const response=await fetch('/action',{method:'POST',credentials:'same-origin',headers:{'Accept':'text/plain'},body:new URLSearchParams(new FormData(form)),signal:AbortSignal.timeout(15000)});
+   if(!response.ok)throw Error(await response.text());
+  }
+  for(let i=0;i<60;i++){
+   if(!modal?.open||moved?.id!=='software-update')return;
+   const response=await fetch('/pveups-update-status',{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(5000)});
+   if(response.redirected){window.location.replace('/login');return;}
+   if(response.ok){
+    const incoming=new DOMParser().parseFromString(await response.text(),'text/html').querySelector('[data-gh-state]');
+    card=document.querySelector('#software-update [data-gh-state]');
+    if(!incoming||!card)throw Error('Update status unavailable');
+    card.replaceWith(incoming);card=incoming;
+    if(!['queued','checking','installing'].includes(card.dataset.ghState))return;
+   }
+   await pause(2000);
+  }
+  throw Error('Check still pending. Reopen Update to review its status.');
+ }catch(error){card=document.querySelector('#software-update [data-gh-state]');if(card){const message=card.querySelector('[data-gh-message]');if(message)message.textContent=error.message||'Update check unavailable';}}
+ finally{ghChecking=false;if(card)for(const button of card.querySelectorAll('button'))button.disabled=false;}
+}
+document.addEventListener('submit',e=>{if(e.target.matches('form[data-gh-check]')&&modal?.open){e.preventDefault();refreshGithub(e.target);}});
 function close(){if(!modal)return;if(modal.open)modal.close();restore();}
 function restore(){if(moved&&placeholder){placeholder.replaceWith(moved);moved.open=false;for(const input of moved.querySelectorAll('input[type=password]'))input.value='';for(const result of moved.querySelectorAll('.local-probe-result')){result.textContent='';result.hidden=true;}}moved=null;placeholder=null;slot.replaceChildren();if(trigger&&trigger.isConnected)trigger.focus();trigger=null}
 if(modal){modal.addEventListener('close',restore);document.getElementById('ui-dialog-close').addEventListener('click',close);}
@@ -5913,6 +5964,7 @@ document.addEventListener('click',e=>{
  e.preventDefault();
  if(modal.open)return;
  placeholder=document.createComment('dialog position');d.before(placeholder);moved=d;trigger=b;title.textContent=d.querySelector('summary').textContent;slot.appendChild(d);d.open=true;modal.showModal();
+ if(d.id==='software-update'){const card=d.querySelector('[data-gh-state]');if(card){const form=card.querySelector('form[data-gh-check]');if(form)refreshGithub(form);else if(['queued','checking','installing'].includes(card.dataset.ghState))refreshGithub();}}
 });
 // Reopen the same dialog after a successful update POST/refresh. The
 // marker is only a presentation preference and never authorizes an action.
@@ -6439,6 +6491,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send("Password change required", 403)
         if path == "/ui-theme-update-status" and self.path == path:
             return self.send(json.dumps(ui_update_status()), json_body=True)
+        if path == "/pveups-update-status" and self.path == path:
+            try:
+                state = ui_rpc("github_update_status", {})
+                return self.send(github_update_panel(csrf, state))
+            except (ValueError, OSError, KeyError):
+                return self.send("Update status temporarily unavailable", 503, plain=True)
         if path in ("/pveups-history", "/pveups-history-view", "/pveups-history-events"):
             try:
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=3, strict_parsing=True)
@@ -6594,6 +6652,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 name = "pveups-enroll-" + str(ipaddress.IPv4Address(result["ip"])) + ".sh"
                 return self.send(result["script"], attachment=name)
             result = ui_rpc(action, f)
+            if action == "github_update" and f.get("operation") == "check" and self.headers.get("Accept") == "text/plain":
+                return self.send(str(result), plain=True)
             if action == "password":
                 self.server.sessions.clear()
                 return self.send(login_page("Password updated. Sign in again."), cookie=self.cookie(""))
@@ -6609,6 +6669,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             )
             if initial:
                 return self.send(initial_password_page(csrf, message), 422)
+            if action == "github_update" and f.get("operation") == "check" and self.headers.get("Accept") == "text/plain":
+                return self.send(message, 422, plain=True)
             if action == "manual_shutdown":
                 message += " Check the host independently before sending another request."
                 key=self.server.sessions.remember_manual_result(token,self.ui_result_page,message,True)

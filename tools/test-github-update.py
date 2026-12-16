@@ -190,6 +190,36 @@ class GitHubTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 w["request_github_update"](d,f)
 
+    def test_check_while_armed_does_not_mutate_configuration(self):
+        d=dict(revision="r",protection=True,authorization="authorized",ups=[])
+        original=dict(d)
+        with patch.dict(w,gh_guard=lambda:old,gh_unit=Mock(),gh_receipt=lambda:dict(state="idle"),
+                        gh_admit=Mock(),write_config=Mock(),gh_record=Mock(),check_password=Mock(),
+                        auth_record=Mock(),credential_identity=lambda rec:"fixture",cmd=Mock()):
+            w["request_github_update"](d,dict(operation="check",revision="r"))
+            self.assertEqual(d,original)
+            for name in ("write_config","gh_admit","check_password"):
+                w[name].assert_not_called()
+            self.assertIsNone(w["gh_record"].call_args.kwargs["expected"])
+            self.assertEqual(w["gh_record"].call_args.kwargs["revision"],"r")
+
+    def test_worker_check_never_installs_or_demands_disarm(self):
+        q=dict(state="queued",revision="r",old=old,expected=None,at=time.time(),
+               auth=hashlib.sha256(json.dumps("fixture").encode()).hexdigest())
+        c=SimpleNamespace(VERSION="1.0.5",root=Mock())
+        with patch.dict(os.environ,INVOCATION_ID="test"), patch.dict(w,core=lambda:c,
+                    ui_update_lock=lambda *a,**k:contextlib.nullcontext(),gh_receipt=lambda:q,
+                    draft=lambda:dict(revision="r",protection=True),credential_identity=lambda rec:"fixture",
+                    auth_record=Mock(),gh_guard=lambda:old,gh_admit=Mock(),gh_unit=Mock(),
+                    ui_update_open_egress=Mock(),ui_update_nft=Mock(),ui_update_addresses=lambda user:{},
+                    gh_download=lambda user,addr,k,n:self.fetch(k,n),ui_update_cleanup_rules=Mock(),
+                    gh_apply=Mock(),gh_record=Mock()):
+            w["run_github_update"]()
+            w["gh_admit"].assert_not_called()
+            w["gh_apply"].assert_not_called()
+            w["ui_update_cleanup_rules"].assert_called_once()
+            self.assertEqual(w["gh_record"].call_args.args[0],"ready")
+
     def test_worker_closes_egress_and_rechecks(self):
         calls=[]
         q=dict(state="queued",revision="r",old=old,expected=self.ready,at=time.time(),
