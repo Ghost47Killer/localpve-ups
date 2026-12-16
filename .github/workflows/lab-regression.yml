@@ -98,6 +98,7 @@ jobs:
         run: |
           python3 tools/test-auto-publish.py
           python3 tools/prepare-release.py --self-test
+          python3 tools/test-bootstrap-docs.py
       - name: Verify release updater launcher
         if: ${{ steps.scope.outputs.scope == 'full' }}
         run: |
