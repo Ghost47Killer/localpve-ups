@@ -242,7 +242,7 @@ class Controller(unittest.TestCase):
         ]:
             self.enterContext(patch.object(mod, name, value))
         self.n = release["node"].copy()
-        self.d = dict(w.default_config(), nodes=[self.n], protection=True, authorization="old")
+        self.d = dict(w.default_config(), nodes=[self.n])
         w.write_config(self.d)
         self.p = c.keypath(a)
         self.p.parent.mkdir()
@@ -254,6 +254,17 @@ class Controller(unittest.TestCase):
 
     def remove(self):
         return w.perform("remove_node", dict(ip=a, confirm="yes"))
+
+    def test_armed_removal_preserves_receiver(self):
+        self.d.update(protection=True, authorization="old")
+        w.write_config(self.d)
+        with self.assertRaisesRegex(ValueError, "administrator password"):
+            self.remove()
+        self.assertTrue(w.draft()["protection"])
+        self.assertEqual(w.draft()["authorization"], "old")
+        self.assertEqual(w.draft()["nodes"], [self.n])
+        self.assertTrue(self.p.exists() and self.pub.exists())
+        c.firewall_apply_config.assert_not_called()
 
     def check_removed(self):
         self.assertEqual(w.draft()["nodes"], [])
@@ -290,6 +301,8 @@ class Controller(unittest.TestCase):
         self.check_removed()
 
     def test_inflight(self):
+        self.d.update(protection=True, authorization="old")
+        w.write_config(self.d)
         started = threading.Event()
 
         def send(n, command):
@@ -307,6 +320,8 @@ class Controller(unittest.TestCase):
         thread = threading.Thread(target=c.guarded_power, args=(self.n, "old"))
         thread.start()
         self.assertTrue(started.wait(2))
+        w.disarm(self.d)
+        w.write_config(self.d)
         self.assertIn("in flight", self.remove())
         thread.join()
         self.check_removed()
