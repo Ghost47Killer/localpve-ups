@@ -2520,6 +2520,33 @@ def incident_storage_health(nodes):
                 required_inodes=minimum_inodes)
 
 
+def incident_disk_usage():
+    """Advisory filesystem utilization, separate from dispatch admission.
+
+    Use occupied blocks plus blocks available to the unprivileged monitor;
+    root-only reserved blocks are not usable headroom. Match df's convention.
+    """
+    unknown = dict(status="unknown", used_percent=None, used_bytes=None, usable_bytes=None)
+    try:
+        v = os.statvfs(STATE)
+        fields = (v.f_blocks, v.f_bfree, v.f_bavail, v.f_frsize)
+        if (any(type(n) is not int for n in fields)
+                or not 0 <= v.f_bavail <= v.f_bfree <= v.f_blocks
+                or v.f_frsize <= 0):
+            return unknown
+        used = v.f_blocks - v.f_bfree
+        usable = used + v.f_bavail
+        if usable <= 0:
+            return unknown
+        # Exact threshold classification; rounded-down whole percent display.
+        percent = used * 100 // usable
+        level = "critical" if percent >= 95 else "high" if percent >= 85 else "warning" if percent >= 75 else "normal"
+        return dict(status=level, used_percent=percent, used_bytes=used*v.f_frsize,
+                    usable_bytes=usable*v.f_frsize)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return unknown
+
+
 # Disposable allocation, never an evidence file. Linux fallocate is required;
 # sparse or partially allocated files do not count as a ready reserve.
 INCIDENT_RESERVE_BYTES = 256 * 1024 * 1024
@@ -5235,6 +5262,7 @@ def local_telemetry():
         data = {}
     data["incident_storage"] = incident_storage_health(config.get("nodes", []))
     data["incident_storage"]["emergency_reserve"] = incident_reserve_status()
+    data["incident_storage"]["disk_usage"] = incident_disk_usage()
     p = STATE / "metrics.json"
     if p.is_file():
         extra = json.loads(p.read_text())
