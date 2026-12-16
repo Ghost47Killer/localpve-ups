@@ -75,7 +75,9 @@ Use [NEXT-AUDIT-CHECKPOINT.md](NEXT-AUDIT-CHECKPOINT.md) for the finding-by-find
 
 Do not count fixture success as installed acceptance. Record exact commit, environment, measured result, evidence location and PASS/FAIL/NOT RUN for each gate. Use disposable isolated VMs and stubbed power dispatch unless the owner explicitly authorizes a physical shutdown test. Keep production protection, release channel and keys untouched during review.
 
-| Gate | Required evidence before release |
+For v1.0.4 the [owner decision](RELEASE.md#v104-decision) leaves real UPS telemetry and outage tests, physical guest and host shutdown, power restoration and hardware soak **NOT RUN — owner deferred**. Keep the checkboxes open. The [release policy](RELEASE.md#owner-deferral-of-physical-testing) governs publication. Complete the applicable physical checks before enabling automatic protection.
+
+| Gate | Evidence to record |
 | --- | --- |
 | Build and provenance | Exact-head push and PR regression, deterministic bundles, all SHA-256 pins, clean source, installer/updater version agreement. |
 | Fresh installation and migration | Debian 13 controller from normal sudo administrator; old v0.5.4 and v1.0.2 migration; reboot, retained TLS/pins/credentials/explicit history, disarmed state, no unmanaged egress. |
@@ -85,6 +87,6 @@ Do not count fixture success as installed acceptance. Record exact commit, envir
 | Updates | Initial trust setup interruption/resume, signed staging and expiry, exact CI receipt, wrong key/sequence rejection, interrupted migration/boot recovery, firewall and service readback. |
 | Recovery | Redacted policy export, apply, rollback via same review flow, current trust preserved, stale digest/changed inventory refused, monitor remains stopped, reverify and explicitly rearm only after approval. |
 | Security | Effective systemd, SSH, sudo, TLS, nftables, account and path checks, negative privilege tests, no credential leaks. |
-| Release | Independent Codex finding-by-finding acceptance, owner physical/scale acceptance, reviewed exact main CI, owner-controlled signature and separate production promotion approval. |
+| Release | Independent Codex finding-by-finding acceptance, scale acceptance, physical results or a documented owner deferral, reviewed exact main CI, owner-controlled signature and separate production promotion approval. |
 
 No actual installed or 14-day wall-clock soak result is recorded. Synthetic datasets demonstrate capacity, not uninterrupted production operation. Record poll/write/query latency, queue drops, WAL and DB bytes, RSS, evidence growth and per-device coverage; investigate every missed critical poll or unexpected dispatch. Do not relax deadline or evidence safeguards to obtain a pass.

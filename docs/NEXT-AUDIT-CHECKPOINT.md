@@ -17,7 +17,7 @@ Use an isolated appliance and fake telemetry/transport with no production networ
 
 ## Release gates
 
-No release until independent P0 acceptance, full exact-head CI, real installed acceptance R-03/R-04/R-05, representative scale/soak, and owner approval. No HA, Ceph, quorum override, ntfy or production signing key generation. Existing production remains unchanged.
+Publication requires independent P0 acceptance, full exact-head CI, installed R-03/R-04/R-05 checks, representative scale and soak evidence, and owner approval. Apply the [physical testing exception](RELEASE.md#owner-deferral-of-physical-testing) only to the specified hardware checks. No HA, Ceph, quorum override, ntfy or production signing key generation. Existing production remains unchanged.
 
 ## Recorded decision evidence
 
@@ -28,7 +28,7 @@ New automatic incidents retain a bounded, allowlisted decision-time observation 
 - Exercise 20 UPS devices, 10 Proxmox nodes and the full 14-day history target, with separate 32-node maximum-inventory stress coverage. Include transition-heavy data, per-device retention, bounded simulation forms, duplicate fields, inventory changes, CSV pagination and resource pressure.
 - Check the read-only monitoring API for token scope, stale data suppression, password-change revocation and rate limits. Compare vendor profile units, status mappings and failure indications with isolated hardware.
 - Exercise interrupted optional service removal, notification queue retention, receiver retirement competing with migration, trust provisioning, dual-signed rotation and restart recovery.
-- Record passed, failed, partial or unexecuted results against the [deployment readiness matrix](VALIDATION.md). Obtain independent review, measured installed and physical acceptance, resolution of release blockers and explicit owner approval before promotion.
+- Record passed, failed, partial or unexecuted results against the [deployment readiness matrix](VALIDATION.md). Obtain independent review, measured installed acceptance and either physical results or a documented owner deferral, resolution of release blockers and explicit owner approval before promotion.
 
 This checklist does not authorize production changes, live power commands or production key generation.
 
