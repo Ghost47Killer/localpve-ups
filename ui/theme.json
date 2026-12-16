@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "palette": "default",
+  "sidebar_width": 224,
+  "panel_gap": 14,
+  "panel_padding": 16,
+  "tile_radius": 10,
+  "content_padding": 28,
+  "heading_size": 26,
+  "metric_size": 29,
+  "ups_column_percent": 53
+}

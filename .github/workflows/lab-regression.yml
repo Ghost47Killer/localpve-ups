@@ -1,6 +1,10 @@
 name: PVEUPS regression checks
 on:
   push:
+    branches: [main]
+    paths-ignore:
+      - 'ui/theme.json'
+      - 'ui/theme.sha256'
   pull_request:
   workflow_dispatch:
 permissions:
@@ -11,15 +15,45 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0, Node 24
+        with:
+          fetch-depth: 0
+      - name: Select fail-closed regression scope
+        id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          scope=full
+          if [[ "$EVENT" == pull_request ]]; then
+            scope=$(python3 tools/ci-scope.py "$BASE_SHA" "$(git rev-parse HEAD)")
+          fi
+          echo "scope=$scope" >> "$GITHUB_OUTPUT"
+          python3 tools/test-ci-scope.py
       - name: Verify installer and source checksums
         run: sha256sum -c SHA256SUMS
+      - name: Validate declarative UI theme
+        if: ${{ steps.scope.outputs.scope == 'full' || steps.scope.outputs.scope == 'theme' }}
+        run: python3 tools/test-ui-theme.py
+      - name: Verify standalone NUT protocol if present
+        if: ${{ steps.scope.outputs.scope == 'full' || steps.scope.outputs.scope == 'nut' }}
+        run: |
+          if [[ -f tools/test-nut-transport.py ]]; then python3 tools/test-nut-transport.py; elif [[ "${{ steps.scope.outputs.scope }}" == nut ]]; then exit 1; fi
+      - name: Verify standalone receiver lifecycle additions
+        if: ${{ steps.scope.outputs.scope == 'full' || steps.scope.outputs.scope == 'receiver' }}
+        run: |
+          python3 tools/test-removal.py
+          for test in tools/test-retired-receiver-privileges.py tools/test-retired-receiver-account.py tools/test-receiver-v2-reenrollment-stage.py; do
+            if [[ -f "$test" ]]; then python3 "$test"; fi
+          done
       - name: Verify notification queue and TLS transport contracts
+        if: ${{ steps.scope.outputs.scope == 'full' }}
         run: |
           python3 tools/test-notifications.py
           python3 tools/test-notification-worker.py
           python3 tools/test-notification-agent.py
           python3 tools/test-optional-provision.py
       - name: Verify candidate receiver expiry and deduplication
+        if: ${{ steps.scope.outputs.scope == 'full' || steps.scope.outputs.scope == 'receiver' }}
         run: |
           python3 tools/test-receiver-protocol.py
           python3 tools/test-archive-receiver-ledger.py
@@ -37,11 +71,13 @@ jobs:
           python3 tools/test-deadline-diagnostics.py
           python3 tools/test-runtime-clock.py
       - name: Verify bounded historical telemetry storage
+        if: ${{ steps.scope.outputs.scope == 'full' || steps.scope.outputs.scope == 'history' }}
         run: |
           python3 tools/test-history.py
           python3 tools/test-history-export.py
           python3 tools/test-monitoring-api.py
       - name: Verify owner-signed release primitives
+        if: ${{ steps.scope.outputs.scope == 'full' }}
         run: |
           python3 tools/test-signed-release.py
           python3 tools/test-signing-rotation.py
@@ -50,11 +86,13 @@ jobs:
           python3 tools/test-signed-update-recovery.py
           python3 tools/test-controller-effective.py
       - name: Verify release updater launcher
+        if: ${{ steps.scope.outputs.scope == 'full' }}
         run: |
           bash -n pveups-update.sh
           bash pveups-update.sh --self-test
           python3 -m json.tool release-channel.json >/dev/null
       - name: Build v1.0.0 and check archived v0.5.4 without privileges
+        if: ${{ steps.scope.outputs.scope == 'full' }}
         run: |
           bash -n pveups-install.sh
           bash pveups-install.sh --self-test
@@ -64,6 +102,7 @@ jobs:
           bash -n tools/pveups-host-cleanup.sh
           python3 tools/test-removal.py
       - name: Check generated firewall in a disposable network namespace
+        if: ${{ steps.scope.outputs.scope == 'full' }}
         run: |
           if ! command -v nft >/dev/null; then
             sudo apt-get update -qq
@@ -79,6 +118,7 @@ jobs:
           PY
           sudo unshare --net nft -c -f "$RUNNER_TEMP/guard.nft"
       - name: Re-run baseline and web candidate tests without sudo
+        if: ${{ steps.scope.outputs.scope == 'full' }}
         run: |
           for v in 0.2.2 0.2.3 0.3.0 0.3.1; do
             file="archive/installers/pveups-installer-v${v}.sh"
@@ -86,11 +126,13 @@ jobs:
             bash "$file" self-test
           done
       - name: Verify candidate launcher refuses internal and root installation commands
+        if: ${{ steps.scope.outputs.scope == 'full' }}
         run: |
           if bash archive/installers/pveups-installer-v0.3.1.sh monitor; then exit 1; fi
           if sudo -n bash archive/installers/pveups-installer-v0.3.1.sh install; then exit 1; fi
           bash archive/installers/pveups-installer-v0.3.1.sh help
       - name: Verify embedded web source matches maintained source
+        if: ${{ steps.scope.outputs.scope == 'full' }}
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -103,6 +145,7 @@ jobs:
           print('Both embedded web sources match exactly.')
           PY
       - name: Check local appliance updater syntax
+        if: ${{ steps.scope.outputs.scope == 'full' }}
         run: |
           bash -n updates/pveups-local-update-v0.3.3.sh
           python3 - <<'PY'
@@ -113,6 +156,7 @@ jobs:
           print('Local updater Python syntax passed.')
           PY
       - name: Test local legacy SNMP migration
+        if: ${{ steps.scope.outputs.scope == 'full' }}
         run: |
           bash -n updates/pveups-local-update-v0.3.4.sh
           python3 - <<'PY'
@@ -139,6 +183,7 @@ jobs:
           PY
 
       - name: Verify dedicated browser probe migration
+        if: ${{ steps.scope.outputs.scope == 'full' }}
         run: |
           bash -n updates/pveups-local-update-v0.3.5.sh
           python3 - <<'PY'
@@ -158,8 +203,10 @@ jobs:
           PY
 
       - name: Install browser integration test dependency
+        if: ${{ steps.scope.outputs.scope == 'full' }}
         run: python3 -m pip install playwright==1.51.0
       - name: Verify v0.4.0 UI migration and both themes
+        if: ${{ steps.scope.outputs.scope == 'full' }}
         run: |
           bash -n updates/pveups-local-update-v0.4.0.sh
           bash -n updates/pveups-local-update-v0.4.1.sh
@@ -566,4 +613,5 @@ jobs:
           PY
 
       - name: Exercise production dashboard and authorization forms over loopback HTTPS
+        if: ${{ steps.scope.outputs.scope == 'full' }}
         run: python3 tools/test-telemetry-browser.py
