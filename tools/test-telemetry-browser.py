@@ -58,10 +58,11 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                 assert fields in (dict(ip='192.0.2.20',revision='revision',review='yes',confirm='yes'),dict(ip='cluster:fixture',revision='revision',review='yes',confirm='yes'))
                 return 'SYNTHETIC — ACCEPTED'
             if production and action=='history':
-                assert fields==dict(ip=address,hours='24'),fields
+                assert fields['ip']==address and fields['hours'] in ('24','6'),fields
                 return dict(address=address,start=0,end=360,bucket_seconds=60,rows=[
                     [1,'utility',100,55,11,119],[60,'battery',80,40,11,0],
-                    [120,'unknown',None,None,None,None],[180,'battery',40,20,11,0]])
+                    [120,'unknown',None,None,None,None],[180,'battery',40,20,11,0]],
+                    output_voltage=[[1,119],[60,118],[120,None],[180,117]])
             if production and action=='topology_simulation':
                 assert fields['feed0_'+address]=='utility',fields
                 assert fields['feed1_'+address]=='battery',fields
@@ -131,7 +132,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(ups_card.locator('[data-mini-metric="charge"] svg')).to_be_visible(timeout=15000)
                         expect(ups_card.locator('[data-mini-metric="charge"] svg polyline')).to_have_count(1)
                         expect(ups_card.locator('[data-mini-metric="watts"]')).to_contain_text('No recorded samples')
-                        expect(ups_card.locator('[data-mini-metric="output"]')).to_contain_text('live-only')
+                        expect(ups_card.locator('[data-mini-metric="output"] svg polyline')).to_have_count(1)
                         before=calls.count('telemetry')
                         page.locator('#ups-refresh').click()
                         expect(page.locator('#ups-refresh-status')).to_contain_text('Latest monitor readings loaded')
@@ -151,6 +152,15 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(page.locator('#event-log')).to_contain_text('Fixture firewall log')
                         page.locator('nav a[data-nav=history]').click()
                         expect(page.locator('#history')).to_be_visible()
+                        compare=page.locator('#history .history-compare-card')
+                        expect(compare).to_have_count(1)
+                        expect(compare.locator('[data-compare-stats="charge"]')).to_contain_text('Last 40%')
+                        expect(compare.locator('[data-compare-stats="charge"]')).to_contain_text('Avg 73.3%')
+                        page.locator('#history-compare-range').select_option('6')
+                        expect(compare.get_by_role('link',name='6 hours',exact=True)).to_be_visible()
+                        page.locator('#history-compare-range').select_option('24')
+                        expect(compare.get_by_role('link',name='24 hours',exact=True)).to_be_visible()
+                        expect(page.locator('#history-compare-status')).to_contain_text('1 / 1 devices loaded')
                         page.locator('#history').get_by_role('link',name='24 hours',exact=True).click()
                         expect(page.get_by_role('heading',name='Battery charge (%)')).to_be_visible()
                         expect(page.locator('nav a[data-nav=history]')).to_have_attribute('aria-current','page')

@@ -2,7 +2,7 @@
 
 ## 1.0.9 — candidate (publication pending)
 
-- Replace the UPS inventory table with responsive measurement tiles, 24-hour recorded history previews, configured cluster/node assignments, and grouped UPS details. Output voltage remains live-only until retained voltage history is implemented.
+- Replace the UPS inventory table with responsive measurement tiles, 24-hour recorded history previews, configured cluster/node assignments, and grouped UPS details. Retain actual output voltage in a separate rollback-compatible table, with missing legacy samples shown as gaps. Add wide history comparison rows, shared duration/scales and filters.
 - Restore post-update receiver verification with the restricted monitor account; add batch refresh and current node evidence in the dashboard.
 - Illuminate dependency nodes independently; align dashboard tiles and simplify status controls.
 

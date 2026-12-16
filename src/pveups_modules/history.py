@@ -50,6 +50,19 @@ def history_power_fields(row, metrics, context):
     return watts, observed, session
 
 
+def history_voltage_fields(row, metrics, context):
+    # Only fresh independently observed electrical telemetry is retained.
+    if row[2] == "unknown" or not isinstance(metrics, dict) or context is None:
+        return (None, None, None)
+    observed, session = context
+    voltage = metrics.get("output_voltage")
+    if (type(voltage) is not int or not 0 <= voltage <= 1000
+            or type(observed) is not int or not 0 <= row[0] - observed <= 90
+            or not isinstance(session, str) or not re.fullmatch(r"[0-9a-f]{32}", session)):
+        return (None, None, None)
+    return voltage, observed, session
+
+
 def history_power_stream(rows, start, end, deadline):
     """Deduplicate reused metric snapshots; break missing/session intervals."""
     last, prior_value, prior_session = -1, None, None
@@ -135,6 +148,15 @@ class HistoryStore:
                 BEGIN DELETE FROM power_samples WHERE address=OLD.address AND at=OLD.at; END""")
             self.db.execute("""CREATE TRIGGER IF NOT EXISTS power_samples_update AFTER UPDATE ON samples
                 BEGIN DELETE FROM power_samples WHERE address=OLD.address AND at=OLD.at; END""")
+            self.db.execute("""CREATE TABLE IF NOT EXISTS voltage_samples (
+                address TEXT NOT NULL, at INTEGER NOT NULL, voltage INTEGER NOT NULL
+                CHECK(voltage>=0 AND voltage<=1000), observed INTEGER NOT NULL,
+                session TEXT NOT NULL, PRIMARY KEY(address,at)) WITHOUT ROWID""")
+            # Separate triggers survive rollback to the old seven-column writer.
+            self.db.execute("""CREATE TRIGGER IF NOT EXISTS voltage_samples_delete AFTER DELETE ON samples
+                BEGIN DELETE FROM voltage_samples WHERE address=OLD.address AND at=OLD.at; END""")
+            self.db.execute("""CREATE TRIGGER IF NOT EXISTS voltage_samples_update AFTER UPDATE ON samples
+                BEGIN DELETE FROM voltage_samples WHERE address=OLD.address AND at=OLD.at; END""")
             self.db.execute("""CREATE TABLE IF NOT EXISTS history_count (
                 id INTEGER PRIMARY KEY CHECK(id=1),
                 rows INTEGER NOT NULL CHECK(rows>=0))""")
@@ -164,16 +186,26 @@ class HistoryStore:
                     load=excluded.load,voltage=excluded.voltage""", (row[:7] for row in batch))
                 # Last entry wins within a batch, including a missing value.
                 electrical={}
+                voltage={}
                 for row in batch:
-                    if len(row) not in (7,10):
+                    if len(row) not in (7,10,13):
                         raise ValueError("Invalid history sample.")
                     key=(row[1],row[0])
-                    if len(row)==10 and row[7] is not None:
-                        electrical[key]=(*key,*row[7:])
+                    if len(row)>=10 and row[7] is not None:
+                        electrical[key]=(*key,*row[7:10])
                     else:
                         electrical.pop(key,None)
+                    if len(row)==13 and row[10] is not None:
+                        reading, observed, session = row[10:13]
+                        if history_voltage_fields(row, {"output_voltage":reading}, (observed,session)) != (reading,observed,session):
+                            raise ValueError("Invalid output voltage sample.")
+                        voltage[key]=(*key,reading,observed,session)
+                    else:
+                        voltage.pop(key,None)
                 self.db.executemany("INSERT INTO power_samples VALUES (?,?,?,?,?)",
                                     electrical.values())
+                self.db.executemany("INSERT INTO voltage_samples VALUES (?,?,?,?,?)",
+                                    voltage.values())
             self.db.execute("DELETE FROM samples WHERE at < ?", (int(now)-retention*86400,))
             # At 20 UPS and the minimum five-second poll, even a transition on
             # every poll fits a 14-day window (4,838,420 inclusive samples).
@@ -243,6 +275,21 @@ def history_read(path, address, hours, now, retention=None, dropped=None):
             total_rows=total,max_rows=HISTORY_MAX_ROWS,oldest=oldest,newest=newest,
             address_oldest=first,address_newest=last,estimated_days=estimate,
             configured_days=retention,dropped_session=dropped))
+        # Aligned with selected actual samples; old/unavailable values remain
+        # null. Avoid modifying the legacy CSV or six-column history contract.
+        try:
+            if rows and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='voltage_samples'").fetchone():
+                stamps = [row[0] for row in rows]
+                placeholders = ",".join("?" for _ in stamps)
+                records = db.execute("SELECT at,voltage,observed,session FROM voltage_samples WHERE address=? AND at IN (" + placeholders + ")", (address,*stamps)).fetchall()
+                values = {at: voltage for at,voltage,observed,session in records
+                          if type(voltage) is int and 0<=voltage<=1000
+                          and type(observed) is int and 0<=at-observed<=90
+                          and isinstance(session,str) and re.fullmatch(r"[0-9a-f]{32}",session)}
+                if values:
+                    result["output_voltage"] = [[row[0],values.get(row[0]) if row[1]!="unknown" else None] for row in rows]
+        except (sqlite3.Error, ValueError):
+            pass
         # Optional electrical work is isolated from ordinary retained history.
         try:
             power = history_power_read(db,address,start,end)
@@ -311,7 +358,8 @@ class HistoryWriter:
             row = history_sample(address, reading, stamp, self.validate, metrics.get(address))
             previous = self.last.get(address)
             if not previous or row[0]-previous[0] >= HISTORY_INTERVAL or row[2] != previous[1] or row[0] < previous[0]:
-                rows.append(row + history_power_fields(row,metrics.get(address),power_context))
+                rows.append(row + history_power_fields(row,metrics.get(address),power_context)
+                            + history_voltage_fields(row,metrics.get(address),power_context))
                 pending[address] = (row[0], row[2])
         if not rows:
             return

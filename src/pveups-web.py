@@ -2137,6 +2137,16 @@ def checked_history(data, address):
                 or diag["estimated_days"] is not None and (type(diag["estimated_days"]) not in (int,float) or not 0<=diag["estimated_days"]<=250000)):
             raise ValueError("Invalid history diagnostics.")
         result["diagnostics"]=diag
+    if "output_voltage" in data:
+        voltage = data["output_voltage"]
+        if not isinstance(voltage,list) or len(voltage)!=len(clean):
+            raise ValueError("Invalid output voltage history.")
+        for row,point in zip(clean,voltage):
+            if (not isinstance(point,list) or len(point)!=2 or type(point[0]) is not int
+                    or point[0]!=row[0] or point[1] is not None and
+                    (type(point[1]) is not int or not 0<=point[1]<=1000 or row[1]=="unknown")):
+                raise ValueError("Invalid output voltage sample.")
+        result["output_voltage"]=voltage
     if "power" in data:
         result["power"] = checked_power_history(data["power"],start,end)
     return result
@@ -3930,6 +3940,21 @@ body:not(.workspace) .login p:last-child{margin:14px 0 0}
 .workspace .power-map [data-map-node].critical{color:var(--danger)}
 .workspace .power-map [data-map-node] .map-node{stroke:currentColor;stroke-width:1.8;fill:color-mix(in srgb,var(--field) 88%,currentColor)}
 .workspace .power-map [data-map-node].good .map-node{filter:drop-shadow(0 0 2px currentColor)}
+/* History comparison keeps rows wide and the metric scales shared. */
+.workspace .history-compare-controls{display:flex;gap:8px;align-items:end;flex-wrap:wrap;margin:10px 0}
+.workspace .history-compare-controls label{min-width:110px;max-width:200px;flex:1}
+.workspace .history-compare-grid{display:grid;gap:8px}
+.workspace .history-compare-card{display:grid;grid-template-columns:minmax(140px,1fr) minmax(0,6fr);gap:10px;border:1px solid var(--line);border-radius:8px;padding:9px;background:var(--panel);min-width:0}
+.workspace .history-compare-card[hidden]{display:none}
+.workspace .history-compare-identity{min-width:0;overflow-wrap:anywhere}
+.workspace .history-compare-identity h3{margin:0 0 4px;font-size:15px}
+.workspace .history-compare-identity small{display:block;font-size:11px}
+.workspace .history-compare-identity .history-open{display:inline-block;margin-top:5px;font-size:12px}
+.workspace .history-compare-metrics{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:5px}
+.workspace .history-compare-metrics .ups-management-metric{padding:5px}
+.workspace .history-compare-metrics [data-compare-stats]{font-size:10px;line-height:1.3}
+@media(max-width:1200px){.workspace .history-compare-metrics{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:650px){.workspace .history-compare-card{grid-template-columns:minmax(0,1fr)}.workspace .history-compare-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
 /* UPS management: live values, bounded recorded graphs and configured dependencies. */
 .workspace .ups-management-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,660px),1fr));gap:14px}
 .workspace .ups-management-card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;min-width:0}
@@ -5060,7 +5085,7 @@ def ups_management_card(csrf, s, u):
            '<div class="ups-management-body"><div><div class="panelhead"><h3>Measurements</h3>'
            '<small>Last 24 hours</small></div><div class="ups-management-metrics">')
     for key, label in UPS_TILE_METRICS:
-        initial = "Output voltage is live-only" if key == "output" else ("Loading recorded samples…" if recorded else "History disabled")
+        initial = "Loading recorded samples…" if recorded else "History disabled"
         out += ('<div class="ups-management-metric"><small>' + label + '</small><strong data-reading="'
                 + key + '">—</strong><div class="ups-mini-chart" data-mini-metric="' + key + '">'
                 '<small class="muted">' + initial + '</small></div></div>')
@@ -5101,16 +5126,28 @@ def history_panel(s):
     days = s.get("policy", {}).get("history_days", 0)
     if not days:
         return out + '<section class="history-empty"><h2>History recording is disabled</h2><p>Set history retention in Monitoring preferences to begin collecting samples.</p><a href="#settings">Open settings</a></section></div>'
-    out += '<section><div class="panelhead"><h2>Select a UPS</h2><small>Retention: ' + esc(str(days)) + ' days</small></div>'
-    out += '<div class="history-card-grid">'
-    for u in s.get("ups", []):
+    out += '<section class="history-comparison"><div class="panelhead"><h2>Compare UPS devices</h2><small>Retention: ' + esc(str(days)) + ' days</small></div>'
+    clusters = sorted({n.get("cluster") or "Standalone" for n in s.get("nodes",[])})
+    locations = sorted({u.get("location") or "Not set" for u in s.get("ups",[])})
+    out += '<div class="history-compare-controls"><label>Range<select id="history-compare-range">' + ''.join('<option value="' + str(hours) + '"' + (' selected' if hours==24 else '') + '>' + label + '</option>' for hours,label in HISTORY_RANGE_OPTIONS if hours<=336) + '</select></label>'
+    out += '<label>Sort<select id="history-compare-sort"><option value="name">Name</option><option value="location">Location</option><option value="cluster">Cluster</option></select></label>'
+    for ident,label,options in (("location","Location",locations),("cluster","Cluster",clusters)):
+        out += '<label>' + label + '<select id="history-compare-' + ident + '"><option value="">All</option>' + ''.join('<option>' + esc(option) + '</option>' for option in options) + '</select></label>'
+    out += '<button type="button" id="history-compare-refresh" class="secondary">Refresh</button></div><p class="muted small" id="history-compare-status" role="status">Recorded samples · common scales · missing values are gaps.</p><div class="history-compare-grid" id="history-compare-grid">'
+    for u in sorted(s.get("ups",[]),key=lambda x:x["name"].casefold()):
         query = urllib.parse.urlencode(dict(ip=u["ip"],hours=24))
-        out += '<article class="tile history-device-card"><div class="history-device-heading">' + ui_icon("ups") + '<div><h3>' + esc(u["name"]) + '</h3><small>' + esc(u["ip"]) + '</small></div></div>'
-        out += '<a class="history-open" href="/pveups-history-view?' + esc(query) + '">24 hours</a>'
-        out += '<p class="muted small">Open graphs, change the time range, view recorded power events or export CSV.</p></article>'
+        assigned = sorted({n.get("cluster") or "Standalone" for n in s.get("nodes",[]) if u["ip"] in {feed["ip"] for feed in topology_feeds(s,n)}})
+        out += ('<article class="history-compare-card" data-compare-ip="' + esc(u["ip"])
+                + '" data-name="' + esc(u["name"]) + '" data-location="' + esc(u.get("location") or "Not set")
+                + '" data-clusters="' + esc(json.dumps(assigned)) + '"><div class="history-compare-identity"><h3>' + esc(u["name"])
+                + '</h3><small>' + esc(u["ip"]) + '</small><small>' + esc(u.get("location") or "Not set") + '</small><small>'
+                + esc(", ".join(assigned) or "No assigned nodes") + '</small><a class="history-open" href="/pveups-history-view?' + esc(query) + '">24 hours</a></div><div class="history-compare-metrics">')
+        for key,label in UPS_TILE_METRICS:
+            out += '<div class="ups-management-metric"><small>' + label + '</small><div class="ups-mini-chart" data-mini-metric="' + key + '"><small class="muted">Loading recorded samples…</small></div><small data-compare-stats="' + key + '">—</small></div>'
+        out += '</div></article>'
     if not s.get("ups"):
         out += '<p class="muted">No UPS devices configured. <a href="#ups">Add a UPS</a>.</p>'
-    return out + "</div></section></div>"
+    return out + '</div></section></div>'
 
 
 
@@ -5618,7 +5655,7 @@ function miniGraph(host, points, start, end, gap, label, unit, bounds=null){
  const low=bounds?bounds[0]:0,high=Math.max(low+1,bounds?bounds[1]:0,...valid.map(p=>p[1]));
  const x=t=>2+96*(t-start)/Math.max(1,end-start),y=v=>30-27*(v-low)/(high-low);
  const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg');
- svg.setAttribute('viewBox','0 0 100 32');svg.setAttribute('role','img');svg.setAttribute('aria-label',label+' recorded samples, last 24 hours');
+ svg.setAttribute('viewBox','0 0 100 32');svg.setAttribute('role','img');svg.setAttribute('aria-label',label+' recorded samples');
  const segments=[];let line=[],prior=null;
  for(const [at,v,connect] of points){
   if(!Number.isFinite(v)||prior!==null&&(at-prior>gap||connect===false)){if(line.length)segments.push(line);line=[];}
@@ -5635,15 +5672,75 @@ function miniGraph(host, points, start, end, gap, label, unit, bounds=null){
  const values=valid.map(p=>p[1]),fmt=n=>Number(n.toFixed(1))+unit;
  add(host,'small',fmt(Math.min(...values))+' – '+fmt(Math.max(...values)),'muted');
 }
-function paintHistoryPreview(card,data){
- const definitions={charge:[2,'Battery charge','%',[0,100]],runtime:[3,'Runtime',' min',null],load:[4,'Load','%',[0,100]],input:[5,'Input voltage',' V',null]};
- for(const [key,[index,label,unit,bounds]] of Object.entries(definitions)){
-  const host=card.querySelector('[data-mini-metric="'+key+'"]');
-  if(host)miniGraph(host,data.rows.map(row=>[row[0],row[index],true]),data.start,data.end,Math.max(120,2*data.bucket_seconds),label,unit,bounds);
- }
- const power=card.querySelector('[data-mini-metric="watts"]');
- if(power)miniGraph(power,(data.power?.points||[]).map(row=>[(row[0]+row[1])/2,row[3],row[9]===true]),data.start,data.end,Math.max(120,2*data.bucket_seconds),'Measured average output power',' W');
+function previewSeries(data){
+ return {
+  charge:[data.rows.map(r=>[r[0],r[2],true]),'Battery charge','%'],
+  runtime:[data.rows.map(r=>[r[0],r[3],true]),'Runtime',' min'],
+  load:[data.rows.map(r=>[r[0],r[4],true]),'Load','%'],
+  input:[data.rows.map(r=>[r[0],r[5],true]),'Input voltage',' V'],
+  output:[(data.output_voltage||[]).map(r=>[r[0],r[1],true]),'Output voltage',' V'],
+  watts:[(data.power?.points||[]).map(r=>[(r[0]+r[1])/2,r[3],r[9]===true]),'Measured average output power',' W']
+ };
 }
+function paintHistoryPreview(card,data,scales=null){
+ for(const [key,[points,label,unit]] of Object.entries(previewSeries(data))){
+  const host=card.querySelector('[data-mini-metric="'+key+'"]');
+  const bounds=scales?[0,scales[key]]:key==='charge'||key==='load'?[0,100]:null;
+  if(host)miniGraph(host,points,data.start,data.end,Math.max(120,2*data.bucket_seconds),label,unit,bounds);
+  const stats=card.querySelector('[data-compare-stats="'+key+'"]');
+  if(stats){
+   const values=points.filter(p=>Number.isFinite(p[1])).map(p=>p[1]);
+   const fmt=n=>Number(n.toFixed(1))+unit;
+   stats.textContent=values.length?'Last '+fmt(values.at(-1))+' · Min '+fmt(Math.min(...values))+' · Avg '+fmt(values.reduce((a,b)=>a+b,0)/values.length)+' · Max '+fmt(Math.max(...values)):'No recorded samples';
+  }
+ }
+}
+let compareBusy=false,comparePending=false;
+function compareCards(){
+ const grid=document.getElementById('history-compare-grid');if(!grid)return [];
+ const sort=document.getElementById('history-compare-sort').value,loc=document.getElementById('history-compare-location').value,cluster=document.getElementById('history-compare-cluster').value;
+ const cards=Array.from(grid.querySelectorAll('[data-compare-ip]'));
+ const key=c=>sort==='cluster'?JSON.parse(c.dataset.clusters).join(', '):c.dataset[sort];
+ cards.sort((a,b)=>key(a).localeCompare(key(b))||a.dataset.name.localeCompare(b.dataset.name));
+ for(const card of cards){grid.appendChild(card);card.hidden=!!(loc&&card.dataset.location!==loc||cluster&&!JSON.parse(card.dataset.clusters).includes(cluster));}
+ return cards.filter(c=>!c.hidden);
+}
+async function loadComparison(force=false){
+ const area=document.getElementById('history'),range=document.getElementById('history-compare-range');
+ if(!area||area.hidden||!range||document.hidden)return;
+ if(compareBusy){comparePending=true;return;}
+ compareBusy=true;
+ const hours=range.value,status=document.getElementById('history-compare-status'),cards=compareCards(),loaded=[];
+ const scales={charge:100,runtime:1,load:100,input:1,output:1,watts:1};
+ try{
+  status.textContent='Loading recorded samples…';
+  for(const card of cards){
+   if(area.hidden||range.value!==hours||comparePending||document.hidden)break;
+   const ip=card.dataset.compareIp,key=ip+'|'+hours,cached=historyPreviewCache.get(key);
+   const link=card.querySelector('.history-open');link.href='/pveups-history-view?'+new URLSearchParams({ip,hours});link.textContent=range.selectedOptions[0].textContent;
+   try{
+    let data;
+    if(!force&&cached&&performance.now()-cached.at<60000)data=cached.data;
+    else{
+     const response=await fetch('/pveups-history-preview?'+new URLSearchParams({ip,hours}),{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(12000)});
+     if(response.redirected||response.status===401){window.location.replace('/login');return;}
+     if(!response.ok)throw Error('History unavailable');
+     data=await response.json();historyPreviewCache.set(key,{at:performance.now(),data});
+    }
+    loaded.push([card,data]);
+    for(const [metric,[points]] of Object.entries(previewSeries(data)))for(const point of points)if(Number.isFinite(point[1]))scales[metric]=Math.max(scales[metric],point[1]);
+   }catch{for(const host of card.querySelectorAll('[data-mini-metric]')){host.replaceChildren();add(host,'small','History unavailable · retry','muted');}for(const stat of card.querySelectorAll('[data-compare-stats]'))stat.textContent='—';}
+  }
+  if(!comparePending&&range.value===hours&&!area.hidden){
+   for(const [card,data] of loaded)paintHistoryPreview(card,data,scales);
+   status.textContent=loaded.length+' / '+cards.length+' devices loaded · common scales · last/min/average/max of plotted samples (power: bucket averages).';
+  }
+ }finally{compareBusy=false;if(comparePending){comparePending=false;loadComparison();}}
+}
+for(const id of ['history-compare-range','history-compare-sort','history-compare-location','history-compare-cluster'])document.getElementById(id)?.addEventListener('change',()=>loadComparison());
+document.getElementById('history-compare-refresh')?.addEventListener('click',()=>loadComparison(true));
+document.addEventListener('ups-control-history-open',()=>loadComparison());
+
 async function loadHistoryPreviews(force=false){
  const area=document.getElementById('ups');
  if(!area||area.hidden||historyPreviewBusy||document.hidden)return;
@@ -5660,7 +5757,7 @@ async function loadHistoryPreviews(force=false){
     if(!response.ok)throw Error('History unavailable');
     const data=await response.json();
     historyPreviewCache.set(ip,{at:performance.now(),data});paintHistoryPreview(card,data);
-   }catch{for(const host of card.querySelectorAll('[data-mini-metric]:not([data-mini-metric="output"])')){host.replaceChildren();add(host,'small','History unavailable · retry','muted');}}
+   }catch{for(const host of card.querySelectorAll('[data-mini-metric]')){host.replaceChildren();add(host,'small','History unavailable · retry','muted');}}
   }
  }finally{historyPreviewBusy=false;}
 }
@@ -5852,6 +5949,7 @@ if(live)refresh();
 document.addEventListener('ups-control-ups-open',()=>loadHistoryPreviews());
 window.addEventListener('hashchange',()=>{if(!location.hash||['#dashboard','#ups'].includes(location.hash))refresh();if(location.hash==='#ups')setTimeout(()=>loadHistoryPreviews(),0)});
 if(document.getElementById('ups')&&!document.getElementById('ups').hidden&&location.hash==='#ups')setTimeout(()=>loadHistoryPreviews(),0);
+if(location.hash==='#history')setTimeout(()=>loadComparison(),0);
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&last)render({...last,telemetry:{}});else if(!document.hidden)refresh()});
 for(const button of document.querySelectorAll('button[data-local-probe]')){
  const form=button.form;if(!form)continue;
@@ -6014,6 +6112,7 @@ function route(){
  try{sessionStorage.setItem('pveups-page',target)}catch{}
  if(page==='events')document.dispatchEvent(new Event('ups-control-events-open'));
  if(page==='ups')document.dispatchEvent(new Event('ups-control-ups-open'));
+ if(page==='history')document.dispatchEvent(new Event('ups-control-history-open'));
 }
 window.addEventListener('hashchange',route);route();
 const dismiss=document.getElementById('ui-dismiss-result');if(dismiss)dismiss.addEventListener('click',()=>{const result=document.getElementById('ui-action-result');if(result)result.remove();});
@@ -6611,10 +6710,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/pveups-history-preview":
             try:
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=2, strict_parsing=True)
-                if set(query) != {"ip","hours"} or query.get("hours") != ["24"] or len(query["ip"]) != 1:
+                if set(query) != {"ip","hours"} or len(query["hours"]) != 1 or query["hours"][0] not in {"1","6","24","168","336"} or len(query["ip"]) != 1:
                     return self.send("Invalid history preview", 400, plain=True)
                 address = addr(query["ip"][0])
-                data = checked_history(ui_rpc("history", {"ip":address,"hours":"24"}), address)
+                data = checked_history(ui_rpc("history", {"ip":address,"hours":query["hours"][0]}), address)
                 return self.send(json.dumps(data, allow_nan=False), json_body=True)
             except (ValueError, OSError, KeyError, TypeError):
                 return self.send("History preview unavailable", 503, plain=True)
