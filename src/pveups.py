@@ -3529,10 +3529,16 @@ def operation_reconcile(path):
     retained; all other unfinished targets become explicitly uncertain.
     """
     record=operation_read(path)
-    if record.get("status")!="running" or operation_active(record):
-        return record
     identity=record.get("id")
     operation_owner_path(identity)
+    # Bind an archived journal to its filename before consulting its owner
+    # lease or rewriting any evidence, including terminal records.
+    if path.name not in ("manual-operation.json",
+                         "manual-operation-"+identity+".json",
+                         "automatic-operation-"+identity+".json"):
+        fail("Operation journal identity differs; evidence preserved.")
+    if record.get("status")!="running" or operation_active(record):
+        return record
     nodes=record.get("nodes")
     if not isinstance(nodes,dict) or not nodes or any(not isinstance(n,dict) for n in nodes.values()):
         fail("Invalid orphan operation inventory.")
