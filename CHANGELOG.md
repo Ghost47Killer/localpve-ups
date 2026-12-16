@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.9 — candidate (publication pending)
+
+- Restore post-update receiver verification with the restricted monitor account; add batch refresh and current node evidence in the dashboard.
+- Illuminate dependency nodes independently; align dashboard tiles and simplify status controls.
+
 ## 1.0.8 — candidate (publication pending)
 
 - Separate the full application update guard from the v1.0.5 theme-only guard; retain all maintenance and firewall checks.

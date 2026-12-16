@@ -1,4 +1,4 @@
-# UPS Control v1.0.8
+# UPS Control v1.0.9
 
 PVEUPS monitors network UPS devices from a dedicated Debian 13 controller and requests graceful shutdown of standalone or clustered Proxmox hosts over restricted, pinned SSH. The website is called UPS Control.
 

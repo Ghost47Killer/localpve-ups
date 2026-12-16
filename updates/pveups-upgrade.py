@@ -627,7 +627,16 @@ def upgrade(previous, target, *, signed_release=None, github=None):
             if not w.active("pveups-web.service") or running and not w.active("pveups.service"):
                 recover()
             raise
-    print("Upgrade complete. Protection is off. Verify receivers before enabling it.")
+    # Refresh evidence only after the application transaction and signed
+    # recovery inventory are finalized. Never rearm on connectivity failure.
+    if d["nodes"]:
+        try:
+            statuses = w.refresh_receiver_statuses(w.draft())
+            print("Post-update receiver verification: %d/%d ready." %
+                  (sum(v == "live" for v in statuses.values()), len(statuses)))
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, sp.SubprocessError):
+            print("Receiver verification incomplete; use Refresh all nodes in Proxmox management.")
+    print("Upgrade complete. Protection is off. Review readiness before enabling it.")
 
 
 if __name__ == "__main__":

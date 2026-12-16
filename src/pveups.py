@@ -59,7 +59,7 @@ def runtime_sleep(seconds):
 # END MODULE runtime_clock.py
 
 
-VERSION = "1.0.8"
+VERSION = "1.0.9"
 APP = Path("/usr/local/libexec/pveups.py")
 CFG = Path("/etc/pveups")
 STATE = Path("/var/lib/pveups")
@@ -7603,6 +7603,17 @@ def main():
         if len(raw) > 8192:
             fail("UPS probe too large.")
         local_probe_ups(json.loads(raw))
+    elif cmd == "web-test-all-nodes":
+        if args or os.getuid() != pwd.getpwnam(MON).pw_uid:
+            fail("Run receiver diagnostics as the isolated monitor account.")
+        nodes = load()["nodes"]
+        statuses = parallel(nodes, verify_node)
+        retry = [i for i, n in enumerate(nodes) if n.get("hostkey") and statuses[i] == "unverified"]
+        if retry:
+            runtime_sleep(2)
+            for i, status in zip(retry, parallel([nodes[i] for i in retry], verify_node)):
+                statuses[i] = status
+        say(json.dumps({n["ip"]: status for n, status in zip(nodes, statuses)}))
     elif cmd == "web-test-node":
         web_test_node(args[0])
     elif cmd in ("web-history","web-history-events"):

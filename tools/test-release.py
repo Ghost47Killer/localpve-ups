@@ -1053,6 +1053,39 @@ class Release(unittest.TestCase):
         with patch("time.monotonic", return_value=float("inf")):
             self.assertIsNone(sessions.get(token))
 
+    def test_refresh_receiver_statuses_disarmed(self):
+        self.d["nodes"][0].pop("receiver")
+        original = copy.deepcopy(self.d)
+        w.monitor_command.return_value = json.dumps({node["ip"]: "live"})
+        self.assertEqual(w.refresh_receiver_statuses(copy.deepcopy(self.d)), {node["ip"]: "live"})
+        self.assertEqual(self.d["nodes"][0]["receiver"], "live")
+        self.assertFalse(self.d["protection"])
+        self.assertEqual(self.d["nodes"][0]["hostkey"], original["nodes"][0]["hostkey"])
+        self.assertNotEqual(self.d["revision"], original["revision"])
+        self.assertEqual(self.d.get("generation"), original.get("generation"))
+        c.firewall_apply_config.assert_not_called()
+        w.cmd.assert_not_called()
+
+    def test_refresh_receiver_statuses_armed_read_only(self):
+        self.d.update(protection=True, authorization="a"*32)
+        original = copy.deepcopy(self.d)
+        w.monitor_command.return_value = json.dumps({node["ip"]: "unverified"})
+        self.assertEqual(w.refresh_receiver_statuses(copy.deepcopy(self.d)), {node["ip"]: "unverified"})
+        self.assertEqual(self.d, original)
+        w.write_config.assert_not_called()
+
+    def test_refresh_receiver_statuses_rejects_unbound_results(self):
+        d = copy.deepcopy(self.d)
+        for result in ({}, {"192.0.2.99":"live"}, {node["ip"]:"unknown"}):
+            w.monitor_command.return_value = json.dumps(result)
+            with self.assertRaises(ValueError):
+                w.refresh_receiver_statuses(d)
+        w.monitor_command.return_value = json.dumps({node["ip"]:"live"})
+        self.d["revision"] = "changed"
+        with self.assertRaisesRegex(ValueError, "Configuration changed"):
+            w.refresh_receiver_statuses(d)
+        w.write_config.assert_not_called()
+
     def test_version_independent_migration_contract(self):
         for source, target in (("0.5.4-local-lab-web", "1.0.8"), ("1.0.6", "1.0.19"),
                                ("1.0.7", "1.0.8"), ("1.0.19", "1.0.19"), ("1.0.1", "1.0.79")):

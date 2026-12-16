@@ -517,6 +517,29 @@ def authorize_protection_enable(d, f):
         fail("Restore the managed firewall first.")
 
 
+def refresh_receiver_statuses(d):
+    """Reverify existing enrollments. Caller holds the management lock."""
+    if not d["nodes"]:
+        return {}
+    statuses = json.loads(monitor_command("web-test-all-nodes", timeout=85))
+    if (not isinstance(statuses, dict) or set(statuses) != {n["ip"] for n in d["nodes"]}
+            or any(v not in ("live", "legacy", "unverified") for v in statuses.values())
+            or any(not n.get("hostkey") and statuses[n["ip"]] != "unverified" for n in d["nodes"])):
+        fail("Invalid receiver verification results.")
+    current = draft()
+    if current != d:
+        fail("Configuration changed during receiver verification. Refresh and retry.")
+    if d.get("protection") is not False or d.get("authorization"):
+        return statuses
+    if any(n.get("receiver", "unverified") != statuses[n["ip"]] for n in d["nodes"]):
+        for n in current["nodes"]:
+            n["receiver"] = statuses[n["ip"]]
+        current["revision"] = secrets.token_hex(16)
+        validate_draft(current)
+        write_config(current)
+    return statuses
+
+
 def verify_receiver(d, n):
     if not n.get("hostkey"):
         fail("Pin the host key first.")
@@ -526,9 +549,11 @@ def verify_receiver(d, n):
         status = "unverified"
     if status not in ("legacy", "live"):
         status = "unverified"
-    if n.get("receiver") != status:
+    if n.get("receiver") != status and d.get("protection") is False and not d.get("authorization"):
         n["receiver"] = status
-        save_config(d)
+        d["revision"] = secrets.token_hex(16)
+        validate_draft(d)
+        write_config(d)
     if status == "unverified":
         return "Host key pinned. Restricted SSH or receiver verification failed. Shutdown unavailable."
     capability = (
@@ -765,6 +790,7 @@ def local_telemetry(d):
         t = {}
     return {
         "ups": sanitized(d)["ups"],
+        "nodes": [{"ip": n["ip"], "pinned": bool(n.get("hostkey")), "receiver": n.get("receiver", "unverified")} for n in d["nodes"]],
         "telemetry": t,
         "manual_job": manual_job_status() if manual_worker_available() else {"state":"disabled"},
         "monitor": active("pveups.service"),
@@ -2564,7 +2590,7 @@ def perform(action, f):
             fail("Incident storage headroom is insufficient or unknown. Preserve evidence and free space before enabling protection.")
         statuses = json.loads(monitor_command("verify-all", timeout=45))
         if not targets or statuses != ["live"] * len(targets):
-            fail("Receiver verification failed. Recheck nodes in Testing.")
+            fail("Receiver verification failed. Refresh nodes in Proxmox management.")
         if any(c.cluster_mode(d, n.get("cluster", "")) == "coordinated" for n in targets):
             checks = json.loads(monitor_command("verify-clusters", timeout=45))
             if not checks or not all(checks.values()):
@@ -2779,6 +2805,16 @@ def perform(action, f):
         a = addr(f["ip"])
         find(d["ups"], a)
         return monitor_command("web-test-ups", a, timeout=75)
+    if action == "refresh_nodes":
+        if f:
+            fail("Unexpected receiver refresh fields.")
+        statuses = refresh_receiver_statuses(d)
+        if not statuses:
+            return "No Proxmox nodes configured."
+        return "Receiver verification: %d ready, %d legacy, %d need attention.%s" % (
+            sum(v == "live" for v in statuses.values()), sum(v == "legacy" for v in statuses.values()),
+            sum(v == "unverified" for v in statuses.values()),
+            " Protection unchanged; see live receiver health." if d.get("protection") else "")
     if action == "test_node":
         a = addr(f["ip"])
         n = find(d["nodes"], a)
@@ -3864,6 +3900,24 @@ body:not(.workspace) .login p:last-child{margin:14px 0 0}
 @media(max-width:720px){.workspace>header nav a{font-size:12px;gap:5px;padding:8px 5px}.workspace>header nav a .nav-icon{width:18px;height:18px}.workspace .status-action{padding:8px}.workspace .dependency-row{grid-template-columns:1fr;gap:4px}.workspace .dashboard-primary .ups-card .stats strong,.workspace .dashboard-primary .ups-card:only-child .stats strong{font-size:16px}.workspace #power-topology .power-map{max-height:none}}
 
 
+/* UI-09: operations dashboard alignment and independent node indicators. */
+.workspace #dashboard .toolbar .actions{display:flex;gap:8px;flex-wrap:wrap}
+.workspace #dashboard .status-action{min-width:115px;justify-content:center;padding:7px 10px;box-shadow:inset 0 0 10px color-mix(in srgb,currentColor 12%,transparent)}
+.workspace #dashboard .status-action strong[hidden]{display:none!important}
+.workspace .dashboard-primary{align-items:stretch}
+.workspace .dashboard-primary>div{display:flex;flex-direction:column}
+.workspace .dashboard-primary #local-live-telemetry,.workspace .dashboard-primary #dashboard-nodes{flex:1}
+.workspace .dashboard-primary #dashboard-nodes{display:flex;flex-direction:column}
+.workspace .dashboard-primary #dashboard-nodes .dashboard-group:last-child{flex:1;margin-bottom:0}
+.workspace .dashboard-primary #local-live-telemetry>.ups-card:only-child{height:100%;box-sizing:border-box}
+.workspace .dashboard-sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.workspace .node-mini-actions button:not(.power-icon),.workspace #ups td .actions button:not(.danger){min-width:64px;padding-inline:9px}
+.workspace .power-map [data-map-node].good{color:var(--accent)}
+.workspace .power-map [data-map-node].warn{color:var(--warning)}
+.workspace .power-map [data-map-node].muted{color:var(--mut)}
+.workspace .power-map [data-map-node].critical{color:var(--danger)}
+.workspace .power-map [data-map-node] .map-node{stroke:currentColor;stroke-width:1.8;fill:color-mix(in srgb,var(--field) 88%,currentColor)}
+.workspace .power-map [data-map-node].good .map-node{filter:drop-shadow(0 0 2px currentColor)}
 /* UI-07: responsive infrastructure management, original form contracts. */
 .workspace #protection .toolbar{align-items:center}
 .workspace #protection .protection-page-title{margin:0}
@@ -4177,7 +4231,7 @@ def wrap(body, title="UPS Control", csrf=None):
         + CSS
         + (installed_ui_theme_css() if csrf else "")
         + '</style><script src="/appearance.js"></script></head><body' + (' class="workspace"' if csrf else '') + '><header>'
-        + ('<strong class="brand"><img src="/favicon.svg" alt=""><span>UPS Control <small>v1.0.8 · Workspace</small></span></strong><button type="button" class="secondary sidebar-toggle" id="sidebar-toggle" aria-label="Collapse sidebar" aria-expanded="true">☰</button>' if csrf else '<strong>◈ UPS Control <small>v1.0.8</small></strong>')
+        + ('<strong class="brand"><img src="/favicon.svg" alt=""><span>UPS Control <small>v1.0.9 · Workspace</small></span></strong><button type="button" class="secondary sidebar-toggle" id="sidebar-toggle" aria-label="Collapse sidebar" aria-expanded="true">☰</button>' if csrf else '<strong>◈ UPS Control <small>v1.0.9</small></strong>')
         + nav
         + right
         + "</header><main>"
@@ -4405,6 +4459,7 @@ def ui_action_route(action, requested=""):
         "test_ups_all": ("ups",),
         "test_ups": ("ups",),
         "test_node": ("nodes",),
+        "refresh_nodes": ("nodes",),
         "policy": ("policy", "settings"),
     }
     if action in allowed:
@@ -4604,7 +4659,7 @@ def dashboard_nodes(s):
                     + '</span><div class="node-mini-actions">' + ui_button("Manage", "node-" + n["ip"])
                     + dashboard_shutdown_button(n["ip"], "Shutdown", bool(s.get("firewall") and ready(n))) + "</div></div>")
         out += '</div></div>'
-    return out + '<small class="muted">Status reflects secure receiver verification, not physical power.</small></section>'
+    return out + '</section>'
 
 
 def power_map(s):
@@ -4656,7 +4711,8 @@ def power_map(s):
         label = (node.get("cluster") or "Standalone") + " · " + feed_label
         if node.get("local"):
             label += " · Controller"
-        out += ('<g><title>' + esc(node["name"] + " · " + label) + '</title>'
+        status, tone = node_display_status(node)
+        out += ('<g data-map-node="' + esc(node["ip"]) + '" class="' + tone + '" data-enrolled="' + ("yes" if node.get("pinned") else "no") + '" data-receiver="' + esc(node.get("receiver","unverified")) + '"><title>' + esc(node["name"] + " · " + label + " · " + status + " (receiver verification)") + '</title>'
                 '<rect class="map-node" x="482" y="' + str(center-21) + '" width="262" height="42" rx="6"/>'
                 '<text x="492" y="' + str(center-3) + '">' + short(node["name"]) + '</text>'
                 '<text class="map-caption" x="492" y="' + str(center+13) + '">' + short(label) + '</text></g>')
@@ -4781,7 +4837,7 @@ def browser_update_panel(csrf, s):
     update = s.get("browser_update", {})
     state = update.get("state")
     out = ('<section class="update-card"><div class="update-card-head"><div><h3>Application update (signed)</h3>'
-           '<small class="muted">Installed: v1.0.8</small></div>')
+           '<small class="muted">Installed: v1.0.9</small></div>')
     if state == "ready" and not s.get("protection"):
         out += '</div><p>Version ' + esc(update["version"]) + ' ready to install.</p>'
         out += '<details class="update-auth"><summary>Update application</summary><p>Install the verified release? Monitoring may restart. Automatic protection stays off; review and re-enable after maintenance.</p>' + form(csrf, "browser_update", hidden("revision", s.get("revision", "")) + hidden("candidate", update["candidate"])
@@ -4975,8 +5031,8 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out = ""
     out += (
         '<div data-page="dashboard" id="dashboard"><div class="toolbar"><h1>Dashboard</h1><div class="actions">'
-        + '<button type="button" data-dialog="monitoring-control" id="monitor-button" class="status-action ' + ("good" if s["monitor"] else "warn") + '">' + ui_icon("events") + 'Monitoring <strong id="monitor-mode">' + ("Active" if s["monitor"] else "Stopped") + '</strong></button>'
-        + '<a href="#policy" id="protection-button" class="status-action ' + ("good" if enabled else "warn") + '">' + ui_icon("protection") + 'Protection <strong id="protection-button-state">' + ("Enabled" if enabled else "Off") + '</strong></a>'
+        + '<button type="button" data-dialog="monitoring-control" id="monitor-button" class="status-action ' + ("good" if s["monitor"] else "critical") + '">' + ui_icon("events") + 'Monitoring <strong id="monitor-mode" hidden>' + ("Active" if s["monitor"] else "Stopped") + '</strong></button>'
+        + '<a href="#policy" id="protection-button" class="status-action ' + ("good" if enabled else "critical") + '">' + ui_icon("protection") + 'Protection <strong id="protection-button-state" hidden>' + ("Enabled" if enabled else "Off") + '</strong></a>'
         + "</div></div>"
         + ui_details("monitoring-control", "Monitoring", '<p>Start or stop live UPS monitoring. Stopping monitoring disarms automatic protection.</p>'
             + local_control(csrf, "start_ups", "", "Start UPS monitoring", "", True, not s["ups"] or s["monitor"])
@@ -4996,7 +5052,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out += (
         '<div class="power-alert muted" id="power-alert" role="status"><strong id="power-alert-title">Waiting for power readings</strong><small id="power-alert-detail">No fresh observations yet.</small></div>'
         '<div class="dashboard-primary"><div><div class="panelhead"><h2>UPS devices</h2><div class="section-links">' + ui_button("ADD", "add-ups") + '<span class="separator" aria-hidden="true">|</span><a href="#ups">View All</a></div></div>'
-        '<div class="grid ups-grid" id="local-live-telemetry" aria-live="polite"></div><p class="muted small" id="local-telemetry-note">Loading live readings…</p></div><div>'
+        '<div class="grid ups-grid" id="local-live-telemetry" aria-live="polite"></div><p class="muted small dashboard-sr-only" id="local-telemetry-note" role="status">Loading live readings…</p></div><div>'
     )
     out += dashboard_nodes(s) + '</div></div>'
     out += '<div class="dashboard-secondary">' + power_topology(s)
@@ -5115,7 +5171,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     )
     out += (
         '<div data-subpage="nodes" id="nodes"><div class="inventory-layout"><section class="node-inventory"><div class="panelhead inventory-toolbar"><div><h2>Proxmox management</h2><small>Manage secure connections and UPS assignments.</small></div>'
-        + '<div class="actions">' + ui_button("Add cluster ID", "add-cluster") + ui_button("Add node", "add-node", True) + '</div>'
+        + '<div class="actions">' + local_control(csrf, "refresh_nodes", "", "Refresh all nodes", "secondary", True, not s["nodes"]) + ui_button("Add cluster ID", "add-cluster") + ui_button("Add node", "add-node", True) + '</div>'
         + '</div><datalist id="cluster-suggestions">' + "".join('<option value="' + esc(k) + '"></option>' for k in cluster_order(s)) + '</datalist>'
         + '<div id="assignment-table">'
     )
@@ -5319,7 +5375,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     )
     out += notification_panel(csrf, s)
     out += (
-        '<div data-settings-tile="updates" id="updates"><section><h2>Updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.8</strong></div>'
+        '<div data-settings-tile="updates" id="updates"><section><h2>Updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.9</strong></div>'
         + '<details id="software-update" open><summary>Update UPS Control</summary>' + (github_update_panel(csrf, s) or browser_update_panel(csrf, s)) + '</details></section></div>'
         + '<div data-settings-tile="backups" id="backups"><section><h2>Backups</h2>'
         + '<div class="maintenance-block" id="local-backups"><h3>Private local backups</h3><p class="settings-note">Root-only backups contain private configuration. Export and reviewed policy restore require the trusted VM console. Never restore power authorization from a backup.</p>'
@@ -5542,7 +5598,7 @@ function render(d){
   set('dashboard-firewall',d.firewall?'Active':'Inactive');
   document.getElementById('dashboard-firewall').className='metric '+(d.firewall?'good':'critical');
   set('dashboard-protection',d.protection?(d.monitor&&d.firewall?(t.incident_storage?.status==='critical'||t.incident_storage?.status==='unknown'?'Storage blocked':!t.incident_storage?'Status unknown':'Enabled'):'Unavailable'):'Off');
-  const protectionText=document.getElementById('dashboard-protection').textContent;set('dashboard-protection-summary',protectionText);set('protection-button-state',protectionText);const pb=document.getElementById('protection-button');if(pb)pb.className='status-action '+(protectionText==='Enabled'?'good':protectionText==='Off'||protectionText==='Status unknown'?'warn':'critical');
+  const protectionText=document.getElementById('dashboard-protection').textContent;set('dashboard-protection-summary',protectionText);set('protection-button-state',protectionText);const pb=document.getElementById('protection-button');if(pb){pb.className='status-action '+(protectionText==='Enabled'?'good':protectionText==='Off'?'critical':'warn');pb.title='Protection: '+protectionText;}
  }
  const storage=t.incident_storage,storageEl=document.getElementById('incident-storage-health');
  if(storageEl){
@@ -5570,7 +5626,17 @@ function render(d){
  const healthValid=d.monitor&&health&&Number.isFinite(healthAge)&&healthAge>=0;
  set('receiver-health',!healthValid?'Receiver checks: awaiting verification':health.ok?'Receiver checks: ready':'Receiver checks: attention');
  set('receiver-health-detail',healthValid?Object.entries(health.nodes||{}).map(([a,v])=>a+': '+v).join(', ')+' · '+timeText(health.at):'No current scheduled verification result.');
- for(const el of document.querySelectorAll('[data-node-status]')){const observed=healthValid?health.nodes?.[el.dataset.nodeStatus]:null;const pinned=el.dataset.enrolled==='yes';const ready=pinned&&el.dataset.receiver==='live'&&(!healthValid||observed==='live');const label=!pinned?'Not connected':ready?'Ready':'Attention';el.textContent=label;el.className='node-status '+(!pinned?'critical':ready?'good':'warn');}
+ const nodeData=new Map((Array.isArray(d.nodes)?d.nodes:[]).map(n=>[n.ip,n]));
+ for(const el of document.querySelectorAll('[data-node-status],[data-map-node]')){
+  const ip=el.dataset.nodeStatus||el.dataset.mapNode,n=nodeData.get(ip);
+  const observed=healthValid?health.nodes?.[ip]:null,pinned=n?n.pinned:el.dataset.enrolled==='yes',stored=n?n.receiver:el.dataset.receiver;
+  const ready=pinned&&stored==='live'&&(!healthValid||observed==='live');
+  const label=!pinned?'Not connected':ready?'Ready':observed==='legacy'||stored==='legacy'?'Legacy receiver':'Attention';
+  const tone=!pinned?'muted':ready?'good':'warn';
+  const detail=label+' · Secure receiver verification, not host power'+(healthValid&&observed?' · Checked '+timeText(health.at):'');
+  if(el.hasAttribute('data-map-node')){el.setAttribute('class',tone);const title=el.querySelector('title');if(title)title.textContent=detail;}
+  else{el.textContent=label;el.className='node-status '+tone;el.title=detail;}
+ }
  const timing=document.getElementById('deadline-diagnostics');
  if(timing){
   timing.replaceChildren();const info=t.deadline_diagnostics;
@@ -5625,7 +5691,7 @@ function render(d){
   }
   if(!ops.children.length)add(ops,'p','No recent shutdown activity.','muted');
  }
- set('online-count',online+' / '+d.ups.length);set('monitor-mode',d.monitor?'Active':'Stopped');const mb=document.getElementById('monitor-button');if(mb)mb.className='status-action '+(d.monitor?'good':'warn');
+ set('online-count',online+' / '+d.ups.length);set('monitor-mode',d.monitor?'Active':'Stopped');const mb=document.getElementById('monitor-button');if(mb){mb.className='status-action '+(d.monitor?'good':'critical');mb.title=d.monitor?'Monitoring active':'Monitoring stopped';}
  note.textContent=d.monitor?'Poll interval '+d.poll+' s · Dashboard refresh 5 s · Last poll '+(fresh?timeText(t.at):Number.isFinite(age)?'stale / clock anomaly ('+age.toFixed(1)+' s)':'waiting for valid telemetry'):'Monitoring stopped. Start UPS monitoring to see live data.';
 }
 async function refresh(force=false){
@@ -5646,7 +5712,7 @@ async function refresh(force=false){
   refreshPending=fetch('/pveups-local-telemetry',{signal:AbortSignal.timeout(10000),cache:'no-store',credentials:'same-origin'}).then(async response=>{if(response.status===401){window.location.replace('/login');throw Error('Session expired')}if(!response.ok)throw Error('HTTP '+response.status);return response.json()});
   render(await refreshPending);
   if(force&&refreshStatus)refreshStatus.textContent='Latest monitor readings loaded';
- }catch{if(force&&refreshStatus)refreshStatus.textContent='Refresh failed';if(last)render({...last,telemetry:{}});for(const id of ['dashboard-firewall','dashboard-protection','dashboard-protection-summary','protection-button-state','monitor-mode'])set(id,'Unknown');for(const id of ['monitor-button','protection-button']){const el=document.getElementById(id);if(el)el.className='status-action warn'}for(const el of document.querySelectorAll('[data-node-status]')){if(el.dataset.enrolled==='yes'){el.textContent='Attention';el.className='node-status warn'}}if(note)note.textContent='Live refresh unavailable; retrying. Readings hidden.';set('online-count','—');if(live)for(const card of live.querySelectorAll('.ups-card')){card.className='tile ups-card muted';const state=card.querySelector('.state');if(state)state.textContent='Refresh unavailable — stale';}for(const cell of document.querySelectorAll('[data-reading="state"]')){cell.textContent='Refresh unavailable — stale';cell.className='state muted';}for(const cell of document.querySelectorAll('[id^="detail-"][id$="-state"]'))cell.textContent='Refresh unavailable — stale';}
+ }catch{if(force&&refreshStatus)refreshStatus.textContent='Refresh failed';if(last)render({...last,telemetry:{}});for(const id of ['dashboard-firewall','dashboard-protection','dashboard-protection-summary','protection-button-state','monitor-mode'])set(id,'Unknown');for(const id of ['monitor-button','protection-button']){const el=document.getElementById(id);if(el)el.className='status-action warn'}for(const el of document.querySelectorAll('[data-node-status],[data-map-node]')){if(el.hasAttribute('data-map-node')){el.setAttribute('class','warn');const title=el.querySelector('title');if(title)title.textContent='Receiver status unavailable';}else if(el.dataset.enrolled==='yes'){el.textContent='Attention';el.className='node-status warn'}}if(note)note.textContent='Live refresh unavailable; retrying. Readings hidden.';set('online-count','—');if(live)for(const card of live.querySelectorAll('.ups-card')){card.className='tile ups-card muted';const state=card.querySelector('.state');if(state)state.textContent='Refresh unavailable — stale';}for(const cell of document.querySelectorAll('[data-reading="state"]')){cell.textContent='Refresh unavailable — stale';cell.className='state muted';}for(const cell of document.querySelectorAll('[id^="detail-"][id$="-state"]'))cell.textContent='Refresh unavailable — stale';}
  finally{refreshPending=null;if(refreshButton)refreshButton.disabled=false;if(live)refreshTimer=setTimeout(refresh,5000);}
 }
 document.addEventListener('click',e=>{
