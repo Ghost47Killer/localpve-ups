@@ -172,7 +172,7 @@ def check_idle(state, web, update, monitor_owner, root_owner, cfg=None, core=Non
 
 
 def inspect_snapshot(cfg, state, web, update, revision, enrollment, identity, core, *,
-                     monitor_owner, root_owner=0, clock=time.time, expected_fence=None):
+                     monitor_owner, root_owner=0, clock=time.time, expected_fence=None, absent_target=None):
     core["maintenance_record"](revision, enrollment, identity)
     safe_directory(cfg, root_owner)
     safe_directory(state, monitor_owner, private=True)
@@ -194,7 +194,12 @@ def inspect_snapshot(cfg, state, web, update, revision, enrollment, identity, co
     if not isinstance(nodes, list) or any(not isinstance(n, dict) for n in nodes):
         raise ReviewRefused("Invalid node inventory.")
     matched = [n for n in nodes if n.get("enrollment_id") == enrollment]
-    if (len(matched) != 1 or matched[0].get("receiver") != "live" or not matched[0].get("hostkey")
+    if absent_target is not None:
+        if core["ip"](absent_target) != absent_target or matched or any(n.get("ip") == absent_target for n in nodes):
+            raise ReviewRefused("Fresh enrollment requires a removed target and unused enrollment identity.")
+        if any(u.get("ip") == absent_target for u in data.get("ups", [])):
+            raise ReviewRefused("Fresh enrollment overlaps a UPS endpoint.")
+    elif (len(matched) != 1 or matched[0].get("receiver") != "live" or not matched[0].get("hostkey")
             or type(matched[0].get("receiver_protocol", 1)) is not int
             or matched[0].get("receiver_protocol", 1) not in (1, 2)):
         raise ReviewRefused("Reviewed enrollment is missing, ambiguous or unverified.")
