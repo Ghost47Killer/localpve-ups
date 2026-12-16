@@ -77,8 +77,9 @@ jobs:
         run: |
           python3 tools/test-history.py
           python3 tools/test-history-export.py
+          python3 tools/test-historical-replay.py
+          python3 tools/test-electrical-telemetry.py
           python3 tools/test-monitoring-api.py
-          if [[ -f tools/test-electrical-telemetry.py ]]; then python3 tools/test-electrical-telemetry.py; fi
       - name: Verify owner-signed release primitives
         if: ${{ steps.scope.outputs.scope == 'full' }}
         run: |

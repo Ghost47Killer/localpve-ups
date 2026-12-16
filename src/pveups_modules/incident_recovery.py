@@ -4,7 +4,13 @@ def coordinator_recover(config, readings, clock, epoch, sample_started=None, blo
     This releases same-outage suppression, not unresolved evidence. Enrollment
     and both old/current feed dependencies must still match or recover.
     """
-    by_address=dict(readings)
+    # Both armed and disarmed monitor paths use this recovery authority.
+    # A delayed collection must break continuity, not establish utility
+    # recovery merely because its final response was successful.
+    fresh = (sample_started is None or
+             (type(sample_started) in (int, float) and math.isfinite(sample_started)
+              and 0 <= clock - sample_started <= max(25, config.get("poll", 5) * 3 + 10)))
+    by_address = dict(readings) if fresh else {}
     boot=coordinator_boot()
     for n in config.get("nodes",[]):
         r=coordinator_read(n["ip"])
@@ -29,7 +35,7 @@ def coordinator_recover(config, readings, clock, epoch, sample_started=None, blo
                 # A sample that began before orphan classification is not recovery evidence.
                 if sample_started is not None:
                     continue
-            if sample_started is not None and r["boot_id"]==boot and sample_started <= r["completed_mono"]:
+            if fresh and sample_started is not None and r["boot_id"]==boot and sample_started <= r["completed_mono"]:
                 continue
             # A crash after intent is ambiguous, but verified fresh utility
             # establishes a new outage boundary; its evidence remains on disk.

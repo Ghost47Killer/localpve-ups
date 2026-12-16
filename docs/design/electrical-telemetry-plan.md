@@ -1,6 +1,6 @@
 # Electrical telemetry and power history — deferred design
 
-**Status: owner requested development of draft PR #21; no merge or deployment approval.** Standalone candidate primitives and tests only; no installed runtime changes.
+**Status: standalone candidate retained for subsequent integration.** Owner authorized merging the repository work; this does not enable these primitives on an installed controller or approve physical deployment. Live polling, graphs and outlet groups remain unimplemented.
 
 Open [electrical-telemetry-preview.html](electrical-telemetry-preview.html) locally in a browser to see the proposed compact UPS tile, outlet-group load display and power history graph. All data is illustrative.
 

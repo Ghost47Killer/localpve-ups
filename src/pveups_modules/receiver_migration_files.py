@@ -193,10 +193,15 @@ class FixtureHostFiles:
         self._require_backup()
         self._require_revoked()
         self._parents(self.ledger)
-        if not os.path.lexists(self.ledger):
-            self.ledger.mkdir(mode=0o700)
-            sync_directory(self.ledger.parent)
+        # The verified v1 preimage has no v2 directory. Only the fresh
+        # staging transaction may establish an empty ledger. Never infer
+        # an empty ledger from a previously existing directory.
+        if os.path.lexists(self.ledger):
+            raise FileMigrationRefused("Existing receiver ledger directory; explicit recovery required.")
+        self.ledger.mkdir(mode=0o700)
+        sync_directory(self.ledger.parent)
         self._directory(self.ledger, private=True)
+        self._atomic(self.ledger / "requests.json", 0o600, b"{}", (None,))
         self._replace("helper", self.new["helper"], (None, self.new["helper"]))
         self._replace("rule", self.new["rule"], (self.old["rule"], self.new["rule"]))
         self._replace("shell", self.new["shell"], (self.old["shell"], self.new["shell"]))
@@ -212,6 +217,10 @@ class FixtureHostFiles:
             raise FileMigrationRefused("Enrollment marker changed.")
         if protocol == 2:
             self._directory(self.ledger, private=True)
+            # Both verification calls precede access restoration on this
+            # fresh migration. No request can legitimately exist yet.
+            if self._read(self.ledger / "requests.json", 0o600) != b"{}":
+                raise FileMigrationRefused("Fresh receiver ledger differs.")
         elif self._get("helper", missing=True) is not None:
             raise FileMigrationRefused("Unexpected v2 helper.")
         if self.verify_callback(protocol) is not True:

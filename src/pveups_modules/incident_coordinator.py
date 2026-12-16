@@ -73,11 +73,13 @@ def prune_automatic_journals(state, worker):
 
 
 def launch_automatic(state, record, targets, mark, dispatch, worker=None, *, config, busy=()):
+    release_incident_reserve(targets)
     if not incident_capacity_available(targets):
         LOG.error("Incident storage headroom exhausted; automatic shutdown deferred before intent. Administrative action required.")
         return
     planned = len(targets)
-    targets, locks = acquire_automatic_batch(config, targets, busy, worker)
+    admission_capture = {} if isinstance(record.get("observation"), dict) else None
+    targets, locks = acquire_automatic_batch(config, targets, busy, worker, replay_capture=admission_capture)
     if len(targets) != planned:
         LOG.warning("Automatic shutdown: %s admitted, %s deferred by lease or stage",
                     len(targets), planned-len(targets))
@@ -89,6 +91,10 @@ def launch_automatic(state, record, targets, mark, dispatch, worker=None, *, con
         import secrets
         record["attempts"] = {n["ip"]:record.get("attempts",{}).get(n["ip"],1) for n in targets}
         record["incident_id"] = secrets.token_hex(16)
+        try:
+            attach_admission_replay(record.get("observation"), admission_capture)
+        except Exception:
+            LOG.warning("Admission replay evidence unavailable")
         locks.append(operation_owner_acquire(record["incident_id"]))
         pending_begin("automatic", record["incident_id"])
         record["owner_instance"] = state.get("coordinator_epoch") or secrets.token_hex(16)
@@ -141,6 +147,9 @@ def run_manual_operation(config, nodes, kind, execute):
     # A single fixed manual journal is protected by the existing target leases
     # and a separate exclusive manual lock; never overwrite an active journal.
     import fcntl
+    release_incident_reserve(nodes)
+    if not incident_capacity_available(nodes):
+        fail("Insufficient incident storage headroom; no shutdown sent. Preserve evidence and free space.")
     with open(STATE / "manual-operation.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         reconcile_manual_history()
@@ -216,6 +225,7 @@ def recent_incident_detail(state, identity):
             return dict(incident_id=identity, at=record.get("at"),
                         reasons=record.get("reasons", []),
                         observation=record.get("observation"),
+                        delivery_replay=delivery_replay_evidence(record),
                         delivery={a: {k: item.get(k) for k in ("state", "attempt")}
                                   for a, item in record.get("delivery", {}).items()})
     fail("Incident is no longer in the recent history.")
@@ -229,11 +239,16 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
         # Stale collection intervals cannot establish fresh outage evidence.
         readings = [(address, None) for address, _ in readings]
     coordinator_recover(c, readings, clock, state.get("coordinator_epoch", "legacy"), sample_started, recovery_blocked)
-    targets, reasons, attempts, selected_groups, readings = scoped_plan(c, state, readings, clock, recovery_blocked)
+    replay_capture, planner_capture = {}, {}
+    targets, reasons, attempts, selected_groups, readings = scoped_plan(
+        c, state, readings, clock, recovery_blocked, replay_capture=replay_capture, planner_capture=planner_capture)
     scopes, cluster_scopes = state["node_scopes"], state["cluster_scopes"]
-    retained = retain_battery_cutoffs(c, state, readings, clock, sample_started, recovery_blocked)
+    battery_capture, clock_capture = {}, {}
+    retained = retain_battery_cutoffs(c, state, readings, clock, sample_started, recovery_blocked,
+                                      replay_capture=battery_capture, clock_capture=clock_capture)
     targets = coordinator_available(c, targets)
-    retained_stages = retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts)
+    stage_capture = {}
+    retained_stages = retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts, replay_capture=stage_capture)
     # Persist both limits before admission, even if every target is deferred.
     if sample_started is not None:
         save_state(state)
@@ -249,6 +264,11 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
                   decision_at=clock, clock_boot_id=state.get("clock_boot_id"), attempts=attempts)
     try:
         record["observation"] = incident_observation(c, readings, targets, clock, sample_started, retained, retained_stages)
+        attach_planner_trace(record["observation"], planner_capture, targets)
+        attach_stage_trace(record["observation"], stage_capture, targets)
+        attach_battery_replay(record["observation"], battery_capture, targets)
+        attach_clock_replay(record["observation"], clock_capture)
+        attach_decision_replay(record["observation"], targets, replay_capture)
     except Exception:
         # Diagnostic capture must not block otherwise authorized protection.
         LOG.warning("Decision observation unavailable; continuing with durable intent")
@@ -273,7 +293,7 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
 
 
 def automatic_step(c, state, readings, now, worker=None, clock=None, sample_started=None):
-    if c.get("protection") is not True or not c.get("authorization"):
+    if c.get("protection") is not True or not c.get("authorization") or has_nut_endpoints(c):
         return
     # Use one per-node incident path even for global threshold configurations.
     return scoped_automatic_step(c, state, readings, now, worker, clock, sample_started)

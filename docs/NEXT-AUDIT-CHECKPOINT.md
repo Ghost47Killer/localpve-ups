@@ -25,9 +25,27 @@ New automatic incidents retain a bounded, allowlisted decision-time observation 
 
 ## Coverage added since the third audit
 
-- Exercise 20 UPS devices, 32 nodes and the full 14-day history target. Include transition-heavy data, per-device retention, bounded simulation forms, duplicate fields, inventory changes, CSV pagination and resource pressure.
+- Exercise 20 UPS devices, 10 Proxmox nodes and the full 14-day history target, with separate 32-node maximum-inventory stress coverage. Include transition-heavy data, per-device retention, bounded simulation forms, duplicate fields, inventory changes, CSV pagination and resource pressure.
 - Check the read-only monitoring API for token scope, stale data suppression, password-change revocation and rate limits. Compare vendor profile units, status mappings and failure indications with isolated hardware.
 - Exercise interrupted optional service removal, notification queue retention, receiver retirement competing with migration, trust provisioning, dual-signed rotation and restart recovery.
 - Record passed, failed, partial or unexecuted results against the [deployment readiness matrix](VALIDATION.md). Obtain independent review, measured installed and physical acceptance, resolution of release blockers and explicit owner approval before promotion.
 
 This checklist does not authorize production changes, live power commands or production key generation.
+
+## MS-06 integration handoff — December 15, 2026
+
+The four active development PRs are #12 (NUT), #21 (electrical telemetry), #28 (reliability, single-disk storage and historical replay), and #29 (receiver lifecycle, expiry and mandatory ledger). The updater #27 is on main at `2af413eb2cc41006e46f38b64a78d506e9ac44f7`, including A-06 from #26. Previous exact heads of #28 (`a4364fc76c6600e3da887f353237976fdc69ae9d`, run [49702918599](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49702918599)) and #29 (`691ae89f9907810a325fbac2f10bf38bdca4ad43`, run [49702950110](https://github.com/Ghost47Killer/localpve-ups/actions/runs/49702950110)) passed full regression. PRs #16, #17, #18, #19, #22, #23 were superseded by #28; #10, #24, #25 by #29. All original branches retained. Subsequent commits require fresh verification; these historic runs are not approval of a new head or main.
+
+### Automated capacity evidence and remaining measurements
+
+- `python3 tools/test-history.py` exercises real synthetic SQLite datasets of 403,220 nominal samples and 4,838,420 five-second transition samples (20 UPS / 14 days), including retention boundaries and pruning. This is not a 14-day wall-clock soak.
+- `python3 tools/test-pending-operation-index.py` exercises bounded restart and negative-cache invalidation. The opt-in unprivileged Linux benchmark `python3 tools/benchmark-incident-evidence.py` measures 1k/10k/50k definite journals across 1/16/32 targets, cold/warm/invalidation read counts, wall duration and cumulative process peak RSS. Smoke: `python3 tools/benchmark-incident-evidence.py --journals 100 --targets 1 10 32`. Run `--dense` separately only with sufficient lab memory and disk; every journal then covers every selected inventory member. Outputs use synthetic addresses, no real host transport or state; fail if uncertain evidence is lost or warm read count is nonzero. No benchmark result is claimed until run. Record hardware, OS, filesystem, revision, measurements and limits; include real installed startup, disk/inode pressure and 20 UPS / 10 nodes plus separate 32-node software scenarios.
+- Review the group-wide nonrenewable final cutoff with independent sequential and concurrent fixtures, including rebound and missing telemetry, and preserve hold/native fallback semantics. Review reserve provisioning/release under pressure, errors and restart; never delete durable incident evidence. Review receiver ledger deletion, expired requests, restart, reenrollment and older snapshot ambiguity. Verify exact signed recovery behavior on disposable VMs only.
+
+### Codex final review instructions
+
+After the four PRs are integrated serially, pin exact main SHA and full push CI run; freeze feature scope. Independently reproduce earlier High/P0 and new findings, inspect source changes and generated modules, review each outstanding lifecycle and replay limitation, measure the capacity cases above, and report file/line evidence with status fixed/partial/open/not-tested. Treat offline receiver lifecycle helpers as candidates until operational wiring and installed acceptance are confirmed. Record remaining blockers, separate synthetic from real results, and do not sign/promote or issue real power commands without explicit owner authorization. No deploy GO based solely on individual PR regressions.
+
+## Single production channel rollout
+
+Owner requested eliminating the alternate development channel. The candidate launcher ignores legacy selection flags and saved preferences; ordinary updates use only the published, immutable approved main revision. Appearance-only updates still have their independent bounded exact-main UI checks. Signed application installations retain their independent signature and staging gates. Publish only an exact integrated main revision after the required approval and evidence; no installed acceptance or production promotion is asserted by this code change. Verify old flags, no preference on fresh install, no downgrade of a v1 installation, rejection of invalid CI/pins, and successful same-version repair after publication.
