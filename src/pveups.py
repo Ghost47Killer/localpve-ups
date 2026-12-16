@@ -2181,11 +2181,19 @@ def coordinated_dispatch(c, name, nodes, readings=()):
     if complete and auth is not None:
         # Final readiness can consume up to three SSH probes. A newer
         # group-wide battery estimate must still constrain the final send.
-        # Each bounded_delivery retains the tightest observed cutoff.
+        # The earliest observed group cutoff is shared across all parallel
+        # workers. An estimate rebound or missing sample cannot renew it.
         # Preserve the separate expressly authorized emergency fallback.
+        from threading import Lock
+        cutoff_lock = Lock()
+        minimum = power_end
         def refresh_poweroff_deadline():
-            cutoff = latest_battery_cutoff(c, nodes, reserve)
-            return power_end if cutoff is None else min(power_end, cutoff)
+            nonlocal minimum
+            with cutoff_lock:
+                cutoff = latest_battery_cutoff(c, nodes, reserve)
+                if cutoff is not None:
+                    minimum = min(minimum, cutoff)
+                return minimum
         final_config["_poweroff_refresh"] = refresh_poweroff_deadline
     results = live_dispatch(final_config)
     if not complete:

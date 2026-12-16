@@ -150,6 +150,37 @@ class Tests(unittest.TestCase):
         power.assert_not_called()
         self.assertEqual([c.delivery_status(r) for _, r in result], ["expired", "expired"])
 
+    def test_coordinated_final_cutoff_shared_across_members(self):
+        nodes = [node("192.0.2.2", cluster="lab"),
+                 node("192.0.2.3", cluster="lab")]
+        cfg = dict(nodes=nodes, authorization="test",
+                   clusters={"lab": dict(mode="coordinated", deadline=180,
+                                         reserve=60, fallback="hold", outside=True)})
+        for rebound in (500, None):
+            with self.subTest(rebound=rebound):
+                late = []
+                def cutoff(*args):
+                    if late:
+                        return late.pop(0)
+                    return rebound if ready_called[0] else 500
+                ready_called = [False]
+                def ready(*args, **kwargs):
+                    ready_called[0] = True
+                    late.append(106)
+                    return True
+                with patch.object(c, "runtime_monotonic", return_value=100), \
+                        patch.object(c, "latest_battery_cutoff", side_effect=cutoff), \
+                        patch.object(c, "parallel", side_effect=lambda items, fn: [fn(n) for n in items]), \
+                        patch.object(c, "cluster_preflight", return_value=True), \
+                        patch.object(c, "guarded_request", return_value=(0, "PVEUPS_GUEST_STOP_ACCEPTED_V1")), \
+                        patch.object(c, "guests_stopped", return_value=True), \
+                        patch.object(c, "receiver_ready", side_effect=ready) as check, \
+                        patch.object(c, "guarded_power") as power:
+                    result = c.coordinated_dispatch(cfg, "lab", nodes)
+                check.assert_called_once()
+                power.assert_not_called()
+                self.assertEqual([c.delivery_status(r) for _, r in result], ["expired", "expired"])
+
     def test_native_manual_uses_bounded_window(self):
         nodes=[node("192.0.2.2",cluster="lab")]
         with patch.object(c.time,"monotonic",return_value=100),patch.object(c,"live_dispatch",return_value=[]) as native:
