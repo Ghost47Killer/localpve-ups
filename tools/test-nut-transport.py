@@ -153,5 +153,42 @@ class NutTests(unittest.TestCase):
                 validate(dict(legacy,seconds=None))
 
 
+    def test_parallel_candidate_inventory_and_stale_batch(self):
+        first=dict(ip="192.168.50.20",driver="nut",nut_device="lab",nut_isolated_network=True)
+        second=dict(first,ip="192.168.50.21",port=3494)
+        calls=[]
+        def reader(a,n,p):
+            calls.append((a,n,p))
+            if a==second["ip"]:
+                raise error("stale")
+            return normalize(parse(response(),"lab"))
+        clock=iter([100,103]).__next__
+        result=m["nut_poll_inventory"]([first,second],reader=reader,clock=clock)
+        self.assertTrue(result["fresh"])
+        self.assertEqual(result["readings"][first["ip"]]["runtime_seconds"],119)
+        self.assertIsNone(result["readings"][second["ip"]])
+        self.assertCountEqual(calls,[(first["ip"],"lab",3493),(second["ip"],"lab",3494)])
+        self.assertFalse(m["nut_poll_inventory"]([first],reader=reader,clock=iter([100,106]).__next__)["fresh"])
+        self.assertEqual(len(calls),3)
+        with self.assertRaises(error):
+            m["nut_poll_inventory"]([first,dict(second,nut_isolated_network=False)],reader=reader)
+        with self.assertRaises(error):
+            m["nut_poll_inventory"]([first,first],reader=reader)
+        self.assertEqual(len(calls),3)
+
+    def test_exact_nut_firewall_candidates(self):
+        p=dict(ip="192.168.50.20",driver="nut",nut_device="lab",nut_isolated_network=True)
+        incoming,outgoing=m["nut_firewall_candidates"]([p,dict(p,ip="192.168.50.21",port=3494)])
+        self.assertEqual(incoming,["ip saddr 192.168.50.20 tcp sport 3493 ct state established accept",
+                                   "ip saddr 192.168.50.21 tcp sport 3494 ct state established accept"])
+        self.assertEqual(outgoing,['meta skuid "pveups-monitor" ip daddr 192.168.50.20 tcp dport 3493 ct state new,established accept',
+                                   'meta skuid "pveups-monitor" ip daddr 192.168.50.21 tcp dport 3494 ct state new,established accept'])
+        self.assertEqual(m["nut_firewall_candidates"]([]),([],[]))
+        with self.assertRaises(error):
+            m["nut_firewall_candidates"]([dict(p,ip="192.168.50.20 accept")])
+        with self.assertRaises(error):
+            m["nut_firewall_candidates"]([p,p])
+
+
 if __name__ == "__main__":
     unittest.main()

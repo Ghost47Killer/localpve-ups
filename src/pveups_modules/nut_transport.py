@@ -207,3 +207,48 @@ def read_nut_candidate(ups, *, reader=None):
     reader = read_observation if reader is None else reader
     return nut_controller_reading(reader(address, name, port))
 
+def nut_poll_inventory(profiles, *, reader=None, clock=None):
+    """Bounded parallel read-only candidate polling, never a dispatch loop.
+
+    Validate the entire inventory before opening any connection. One failed
+    or malformed endpoint is missing data, not a utility or zero reading.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    if not isinstance(profiles, list) or not 1 <= len(profiles) <= 20:
+        raise NutReadError("NUT candidate inventory must contain 1–20 endpoints.")
+    endpoints = [nut_candidate_endpoint(u) for u in profiles]
+    addresses = [a for a, _, _ in endpoints]
+    if len(set(addresses)) != len(addresses):
+        raise NutReadError("Duplicate NUT endpoint address.")
+    clock = time.monotonic if clock is None else clock
+    reader = read_observation if reader is None else reader
+    started = clock()
+    def poll(endpoint):
+        address, name, port = endpoint
+        try:
+            return address, nut_controller_reading(reader(address, name, port))
+        except (NutReadError, OSError, ValueError, TypeError, KeyError):
+            return address, None
+    with ThreadPoolExecutor(max_workers=len(endpoints)) as pool:
+        readings = dict(pool.map(poll, endpoints))
+    completed = clock()
+    # The actual transport has a 3-second absolute deadline. A stalled batch
+    # must never be considered fresh even if some endpoints returned values.
+    fresh = 0 <= completed-started <= 5
+    return dict(sample_started=started, sample_completed=completed,
+                readings=readings if fresh else dict.fromkeys(addresses),
+                fresh=fresh, diagnostic_only=True)
+
+
+def nut_firewall_candidates(profiles):
+    """Return exact nftables rule fragments; no firewall mutation."""
+    if not isinstance(profiles,list) or len(profiles)>20:
+        raise NutReadError("Invalid NUT firewall inventory.")
+    endpoints=[nut_candidate_endpoint(u) for u in profiles]
+    if len({a for a,_,_ in endpoints})!=len(endpoints):
+        raise NutReadError("Duplicate NUT firewall endpoint.")
+    incoming=[f"ip saddr {a} tcp sport {p} ct state established accept" for a,_,p in endpoints]
+    outgoing=[f'meta skuid "pveups-monitor" ip daddr {a} tcp dport {p} ct state new,established accept'
+              for a,_,p in endpoints]
+    return incoming,outgoing
+
