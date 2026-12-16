@@ -239,5 +239,57 @@ class Tests(unittest.TestCase):
         self.assertEqual(c["replay_battery_observation"](observation)["status"],"partial")
 
 
+    def test_clock_replay_reboot_and_unreliable_time(self):
+        from unittest.mock import patch
+        config=dict(self.p,nodes=[dict(ip=N)])
+        def fixture():
+            return dict(clock_boot_id="private-new-boot",battery_cutoff_boot="private-old-boot",
+                        coordinator_epoch="private-epoch",
+                        battery_cutoff_checkpoint=dict(boot="private-old-boot",mono=100,wall=1000,reliable=True),
+                        battery_cutoffs={N:dict(cutoff=200,positive_cutoff=200,stage_cutoff=160,
+                            retry_stage_cutoff=170,feeds=[A],recovery=1,recovery_since=95,recovery_last=100,
+                            recovery_epoch="private-epoch",feed_cutoffs={A:dict(cutoff=200,zero_only=False,
+                                recovery=1,recovery_since=95,recovery_last=100,recovery_epoch="private-epoch")})})
+        def run(state,wall,clock):
+            capture={}
+            with patch.dict(c["retain_battery_cutoffs"].__globals__,{"runtime_wall":lambda:wall}):
+                actual=c["retain_battery_cutoffs"](config,state,[(A,None),(B,None)],clock,None,(),
+                                                  clock_capture=capture)
+            observation={}
+            c["attach_clock_replay"](observation,capture)
+            self.assertNotIn("private-",json.dumps(observation))
+            result=c["replay_clock_observation"](observation)
+            self.assertEqual(result["status"],"matched")
+            return result,actual,observation
+        result,actual,obs=run(fixture(),1030,5)
+        self.assertTrue(result["reboot"])
+        self.assertEqual(actual[N],75)
+        self.assertEqual(result["cutoffs"][N]["stage_cutoff"],35)
+        bad=copy.deepcopy(obs)
+        bad["clock_replay"]["expected"]["battery_cutoffs"][N]["cutoff"]=999
+        self.assertEqual(c["replay_clock_observation"](bad)["status"],"mismatch")
+        result,actual,_=run(fixture(),900,5)
+        self.assertEqual(actual[N],5)
+        state=fixture()
+        state["clock_boot_id"]="private-old-boot"
+        result,actual,_=run(state,1200,105)
+        self.assertFalse(result["reboot"])
+        self.assertFalse(result["reliable"])
+        self.assertEqual(actual[N],200)
+        self.assertEqual(c["replay_clock_observation"]({})["status"],"unavailable")
+
+    def test_clock_capture_failure_never_changes_checkpoint(self):
+        from unittest.mock import patch
+        config=dict(self.p,nodes=[dict(ip=N)])
+        state=dict(clock_boot_id="boot",battery_cutoffs={})
+        capture={}
+        with patch.dict(c["retain_battery_cutoffs"].__globals__,{
+                "clock_replay_input":lambda *a: (_ for _ in ()).throw(ValueError("unavailable")),
+                "runtime_wall":lambda:1000}):
+            c["retain_battery_cutoffs"](config,state,[],100,None,(),clock_capture=capture)
+        self.assertEqual(capture,{})
+        self.assertEqual(state["battery_cutoff_checkpoint"]["mono"],100)
+
+
 if __name__=="__main__":
     unittest.main()

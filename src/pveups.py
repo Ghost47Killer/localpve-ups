@@ -1872,7 +1872,7 @@ def update_battery_record(c, rules, rec, assigned, feeds, by_address, clock, sam
     return rec
 
 
-def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked, replay_capture=None):
+def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked, replay_capture=None, clock_capture=None):
     """Keep per-feed estimates and a nonrenewable limit after eligibility.
 
     ALL-policy targets can use the last confirmed surviving battery path;
@@ -1882,7 +1882,21 @@ def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked, r
     boot = state.get("clock_boot_id")
     if not boot:
         return {}
-    checkpoint_battery_clock(c, state, boot, clock, runtime_wall())
+    wall = runtime_wall()
+    clock_snapshot = None
+    old_boot = state.get("battery_cutoff_boot")
+    if clock_capture is not None:
+        try:
+            clock_snapshot = clock_replay_input(c, state, boot, clock, wall)
+        except Exception:
+            pass
+    checkpoint_battery_clock(c, state, boot, clock, wall)
+    if clock_snapshot is not None:
+        try:
+            clock_capture.update(input=clock_snapshot,
+                expected=clock_state_projection(state, boot, old_boot, state.get("coordinator_epoch")))
+        except Exception:
+            clock_capture.clear()
     records = state["battery_cutoffs"]
     if (sample_started is None or not 0 <= sample_started <= clock
             or clock - sample_started > max(25, c["poll"] * 3 + 10)):
@@ -3270,9 +3284,9 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
     targets, reasons, attempts, selected_groups, readings = scoped_plan(
         c, state, readings, clock, recovery_blocked, replay_capture=replay_capture, planner_capture=planner_capture)
     scopes, cluster_scopes = state["node_scopes"], state["cluster_scopes"]
-    battery_capture = {}
+    battery_capture, clock_capture = {}, {}
     retained = retain_battery_cutoffs(c, state, readings, clock, sample_started, recovery_blocked,
-                                      replay_capture=battery_capture)
+                                      replay_capture=battery_capture, clock_capture=clock_capture)
     targets = coordinator_available(c, targets)
     stage_capture = {}
     retained_stages = retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts, replay_capture=stage_capture)
@@ -3294,6 +3308,7 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
         attach_planner_trace(record["observation"], planner_capture, targets)
         attach_stage_trace(record["observation"], stage_capture, targets)
         attach_battery_replay(record["observation"], battery_capture, targets)
+        attach_clock_replay(record["observation"], clock_capture)
         attach_decision_replay(record["observation"], targets, replay_capture)
     except Exception:
         # Diagnostic capture must not block otherwise authorized protection.
@@ -4227,9 +4242,10 @@ def replay_observation(observation):
     planner = replay_planner_observation(observation)
     stage = replay_stage_observation(observation)
     battery = replay_battery_observation(observation)
+    clock = replay_clock_observation(observation)
     block = observation.get("decision_replay")
     if block is None:
-        return dict(scope="node-trigger-only", status="unavailable", results={}, missing=[], planner=planner, stage=stage, battery=battery)
+        return dict(scope="node-trigger-only", status="unavailable", results={}, missing=[], planner=planner, stage=stage, battery=battery, clock=clock)
     if (not isinstance(block, dict) or set(block) != {"schema", "scope", "records", "missing"}
             or type(block["schema"]) is not int or block["schema"] != REPLAY_SCHEMA
             or block["scope"] != "node-trigger-only" or not isinstance(block["records"], dict)
@@ -4244,7 +4260,7 @@ def replay_observation(observation):
     results = {replay_address(a): replay_node_trigger(item) for a, item in block["records"].items()}
     status = ("mismatch" if any(not item["match"] for item in results.values()) else
               "partial" if missing else "matched")
-    return dict(scope="node-trigger-only", status=status, results=results, missing=missing, planner=planner, stage=stage, battery=battery)
+    return dict(scope="node-trigger-only", status=status, results=results, missing=missing, planner=planner, stage=stage, battery=battery, clock=clock)
 
 # Planner selection replay records exact inputs at the pure selection gates.
 # Runtime budget and readiness eligibility are observed inputs, not claims
@@ -4673,6 +4689,105 @@ def replay_battery_observation(observation):
     status = ("mismatch" if any(not r["match"] for r in results.values()) else
               "partial" if missing else "matched")
     return dict(scope=scope, status=status, results=results, missing=missing)
+
+# Checkpoint replay retains equality relationships rather than real boot IDs.
+CLOCK_REPLAY_BOOT = "current-boot"
+
+
+def clock_boot_alias(value, boot, old):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value or len(value) > 128:
+        raise ValueError("Invalid historical boot identity.")
+    if value == boot:
+        return CLOCK_REPLAY_BOOT
+    if value == old:
+        return "previous-boot"
+    return "other-boot"
+
+
+def clock_state_projection(state, boot, old, epoch):
+    if not isinstance(state, dict):
+        raise ValueError("Invalid clock checkpoint state.")
+    records = state.get("battery_cutoffs", {})
+    if not isinstance(records, dict) or len(records) > 32:
+        raise ValueError("Too many retained clock records.")
+    projected = dict(battery_cutoffs={replay_address(a): battery_record_projection(rec, epoch)
+                                    for a, rec in records.items()})
+    if any(rec is None for rec in projected["battery_cutoffs"].values()):
+        raise ValueError("Invalid retained clock record.")
+    if "battery_cutoff_boot" in state:
+        projected["battery_cutoff_boot"] = clock_boot_alias(state["battery_cutoff_boot"], boot, old)
+    if "battery_cutoff_checkpoint" in state:
+        prior = state["battery_cutoff_checkpoint"]
+        if not isinstance(prior, dict):
+            raise ValueError("Invalid prior clock checkpoint.")
+        item = {}
+        if "boot" in prior:
+            item["boot"] = clock_boot_alias(prior["boot"], boot, old)
+        for key in ("mono", "wall"):
+            if key in prior:
+                item[key] = stage_number(prior[key], optional=True)
+        if "reliable" in prior:
+            if type(prior["reliable"]) is not bool:
+                raise ValueError("Invalid clock reliability.")
+            item["reliable"] = prior["reliable"]
+        projected["battery_cutoff_checkpoint"] = item
+    return projected
+
+
+@functools.lru_cache(maxsize=1)
+def clock_replay_kernel_id():
+    return hashlib.sha256(inspect.getsource(checkpoint_battery_clock).encode()).hexdigest()
+
+
+def clock_replay_input(c, state, boot, clock, wall):
+    if not isinstance(boot, str) or not boot:
+        raise ValueError("Missing current boot identity.")
+    old = state.get("battery_cutoff_boot")
+    before = clock_state_projection(state, boot, old, state.get("coordinator_epoch"))
+    snapshot = dict(schema=1, kernel=clock_replay_kernel_id(),
+                    policy={"poll": replay_number(c["poll"], 5, 60)},
+                    clock=replay_time(clock), wall=stage_number(wall), before=before)
+    if len(replay_bytes(snapshot)) > REPLAY_INPUT_LIMIT:
+        raise ValueError("Clock replay input exceeds limit.")
+    return snapshot
+
+
+def attach_clock_replay(observation, captured):
+    if not captured:
+        return
+    observation["clock_replay"] = captured
+    if len(json.dumps(observation, allow_nan=False)) > REPLAY_OBSERVATION_LIMIT:
+        observation.pop("clock_replay", None)
+
+
+def replay_clock_observation(observation):
+    scope = "battery-clock-checkpoint"
+    block = observation.get("clock_replay")
+    if block is None:
+        return dict(scope=scope, status="unavailable")
+    if not isinstance(block, dict) or set(block) != {"input", "expected"}:
+        raise ValueError("Invalid historical clock envelope.")
+    d = json.loads(replay_bytes(block["input"]))
+    if not isinstance(d, dict) or d.get("schema") != 1 or d.get("kernel") != clock_replay_kernel_id():
+        raise ValueError("Historical checkpoint kernel differs or is unavailable.")
+    before = d["before"]
+    old = before.get("battery_cutoff_boot")
+    if old not in (None, CLOCK_REPLAY_BOOT, "previous-boot"):
+        raise ValueError("Invalid prior boot alias.")
+    state = dict(before, coordinator_epoch=BATTERY_REPLAY_EPOCH)
+    canonical = clock_replay_input(d["policy"], state, CLOCK_REPLAY_BOOT, d["clock"], d["wall"])
+    if replay_bytes(canonical) != replay_bytes(d):
+        raise ValueError("Invalid clock replay projection.")
+    checkpoint_battery_clock(d["policy"], state, CLOCK_REPLAY_BOOT, d["clock"], d["wall"])
+    actual = clock_state_projection(state, CLOCK_REPLAY_BOOT, old, BATTERY_REPLAY_EPOCH)
+    matched = replay_bytes(actual) == replay_bytes(block["expected"])
+    return dict(scope=scope, status="matched" if matched else "mismatch",
+                reboot=old not in (None, CLOCK_REPLAY_BOOT),
+                reliable=actual["battery_cutoff_checkpoint"]["reliable"],
+                cutoffs={a: {k: rec.get(k) for k in STAGE_RECORD_FIELDS}
+                         for a, rec in actual["battery_cutoffs"].items()})
 # END MODULE historical_replay.py
 
 

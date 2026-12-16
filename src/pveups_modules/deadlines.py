@@ -180,7 +180,7 @@ def update_battery_record(c, rules, rec, assigned, feeds, by_address, clock, sam
     return rec
 
 
-def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked, replay_capture=None):
+def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked, replay_capture=None, clock_capture=None):
     """Keep per-feed estimates and a nonrenewable limit after eligibility.
 
     ALL-policy targets can use the last confirmed surviving battery path;
@@ -190,7 +190,21 @@ def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked, r
     boot = state.get("clock_boot_id")
     if not boot:
         return {}
-    checkpoint_battery_clock(c, state, boot, clock, runtime_wall())
+    wall = runtime_wall()
+    clock_snapshot = None
+    old_boot = state.get("battery_cutoff_boot")
+    if clock_capture is not None:
+        try:
+            clock_snapshot = clock_replay_input(c, state, boot, clock, wall)
+        except Exception:
+            pass
+    checkpoint_battery_clock(c, state, boot, clock, wall)
+    if clock_snapshot is not None:
+        try:
+            clock_capture.update(input=clock_snapshot,
+                expected=clock_state_projection(state, boot, old_boot, state.get("coordinator_epoch")))
+        except Exception:
+            clock_capture.clear()
     records = state["battery_cutoffs"]
     if (sample_started is None or not 0 <= sample_started <= clock
             or clock - sample_started > max(25, c["poll"] * 3 + 10)):
