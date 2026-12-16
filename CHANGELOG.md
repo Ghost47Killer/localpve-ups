@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.6 — candidate (publication pending)
+
+- Consolidates PRs #37 and #39: responsive Proxmox management, History navigation, separated settings categories, protection readiness review, measured watts/voltage and a routine telemetry log filter.
+- Removes the separate UI updater from normal browser navigation; the legacy theme-only maintenance path remains limited to the v1.0.5 baseline. Full widescreen multi-UPS history, rear-panel catalog, automatic update checks and structured event storage are not included yet.
+- Supports migration from v1.0.5 and prior supported versions, plus v1.0.6 repair. The old SSH launcher needs a verified replacement; the existing standard dashboard updater supports the next published 1.0.x version.
+- No change to the production channel until exact-commit regression and publication requirements pass.
+
 ## 1.0.5 — standard release
 
 - Adds optional dashboard checks and confirmed updates from the approved GitHub production channel. Enable once from the trusted console. SSH remains available. No browser file upload is required.
