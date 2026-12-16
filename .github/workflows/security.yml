@@ -1,0 +1,36 @@
+name: PVEUPS security checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Verify exact source inventory
+        run: |
+          sha256sum -c SHA256SUMS
+          python3 tools/build-modules.py --check
+      - name: Targeted static and security regressions
+        run: |
+          python3 tools/test-security-hardening.py
+          python3 tools/test-controller-effective.py
+          python3 tools/test-receiver-v2-policy.py
+          python3 tools/test-receiver-protocol.py
+          python3 tools/test-signed-release.py
+          python3 tools/test-signing-rotation.py
+          python3 tools/test-fetch-published-release.py
+          python3 tools/test-browser-update.py
+          python3 tools/test-signed-update-recovery.py
+          python3 tools/test-monitoring-api.py
+          python3 tools/test-configuration-restore.py
+          python3 tools/test-notification-worker.py
+          bash -n pveups-install.sh
+          bash -n pveups-update.sh

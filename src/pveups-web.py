@@ -6430,14 +6430,24 @@ def serve():
         server.serve_forever()
 
 
-def backup_files():
-    b = Path("/var/backups/pveups")
-    if b.is_symlink():
-        fail("Unsafe backup directory.")
+def backup_files(b=Path("/var/backups/pveups")):
+    # Root-only local archives contain credentials. Refuse unsafe ancestors,
+    # directories, symlinks, hardlinks and broadened archive permissions.
+    for parent in (b.parent, *b.parent.parents):
+        st = parent.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+            fail("Unsafe backup parent directory.")
     b.mkdir(mode=0o700, exist_ok=True)
-    if b.stat().st_uid != 0 or b.stat().st_mode & 0o077:
-        fail("Unsafe backup permissions.")
-    return b, sorted(b.glob("pveups-*.tar.gz"))
+    st = b.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or stat.S_IMODE(st.st_mode) != 0o700:
+        fail("Unsafe backup directory or permissions.")
+    files = sorted(b.glob("pveups-*.tar.gz"))
+    for path in files:
+        st = path.lstat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_nlink != 1
+                or stat.S_IMODE(st.st_mode) != 0o600):
+            fail("Unsafe existing backup. Review permissions and links from the VM console.")
+    return b, files
 
 
 def backup():
@@ -6456,12 +6466,14 @@ def backup():
     fd, tmp = tempfile.mkstemp(dir=b, prefix=".backup-")
     try:
         with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), 0o600)
             with tarfile.open(fileobj=f, mode="w:gz") as archive:
                 for p in (core().CFG, WCFG):
                     archive.add(p, arcname=str(p).lstrip("/"))
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, b / name)
+        # Never replace an existing archive, even in the event of a collision.
+        os.link(tmp, b / name, follow_symlinks=False)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)

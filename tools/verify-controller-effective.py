@@ -198,6 +198,40 @@ def compare_firewall(expected):
             raise Refused("IP forwarding is enabled.")
 
 
+def backup_inventory(path):
+    """Inspect metadata only; do not open credential-bearing archives."""
+    if not os.path.lexists(path):
+        return 0
+    st = path.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid or stat.S_IMODE(st.st_mode) != 0o700:
+        raise Refused("Unsafe private backup directory.")
+    count = 0
+    for entry in path.glob("pveups-*.tar.gz"):
+        st = entry.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) != 0o600:
+            raise Refused("Unsafe private backup archive.")
+        count += 1
+    return count
+
+
+def tls_status(path, runner=subprocess.run):
+    """Expiry is a warning before 30 days; expired/invalid is a refusal."""
+    args = ["/usr/bin/openssl", "x509", "-in", str(path), "-noout", "-checkend"]
+    def check(seconds):
+        return runner(args + [str(seconds)], capture_output=True, timeout=15,
+                      env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+                      stdin=subprocess.DEVNULL).returncode
+    if check(0) != 0:
+        raise Refused("TLS certificate expired, invalid or unreadable.")
+    return "renew_within_30_days" if check(30 * 86400) != 0 else "valid_over_30_days"
+
+
+def legacy_snmp_count(config):
+    return sum(u.get("version") == "3" and
+               (u.get("auth") == "MD5" or u.get("privacy") == "DES")
+               for u in config["ups"])
+
+
 def verify():
     if os.geteuid()!=0:
         raise Refused("Run from a trusted sudo administrator console.")
@@ -229,13 +263,16 @@ def verify():
     web=verify_unprivileged("pveups-web.service","pveups-web","serve",("AF_UNIX","AF_INET"),True)
     policy=c.read_notification_policy()
     compare_firewall(c.firewall_text(config,settings,policy))
-    command(["/usr/bin/openssl","x509","-in",str(w.WCFG/"tls.crt"),"-noout","-checkend","0"])
+    tls = tls_status(w.WCFG/"tls.crt")
+    backups = backup_inventory(Path("/var/backups/pveups"))
     if (json.loads(private_bytes(c.CFG/"config.json"))!=config or w.settings()!=settings
             or c.read_notification_policy()!=policy):
         raise Refused("Configuration changed during inspection.")
     return dict(status="local_controller_policy_verified",monitor=monitor,web=web,
                 firewall="exact_kernel_normalized_table_match",broker_socket="verified",
-                tls="certificate_not_expired",physical_acceptance=False)
+                tls=tls, private_unencrypted_backups=backups,
+                legacy_snmp_v3_count=legacy_snmp_count(config),
+                physical_acceptance=False)
 
 
 def main():
