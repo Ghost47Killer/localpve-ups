@@ -17,7 +17,7 @@ class CandidateTests(unittest.TestCase):
     def setUp(self):
         self.current = dict(schema=1, channel="production", version="1.0.2", commit="a"*40, sequence=3)
         self.meta = dict(schema=1, directory="verified-abcdefgh", channel="production",
-                         commit="b"*40, run_id=123, sequence=4, version="1.0.4",
+                         commit="b"*40, run_id=123, sequence=4, version="1.0.5",
                          previous="1.0.2", previous_commit="a"*40, previous_sequence=3, staged_at=100, ci={})
 
     def test_preplan_abort_requires_exact_unchanged_baseline(self):

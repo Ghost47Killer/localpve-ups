@@ -1,8 +1,8 @@
-# UPS Control v1.0.4 (release candidate)
+# UPS Control v1.0.5
 
 PVEUPS monitors network UPS devices from a dedicated Debian 13 controller and requests graceful shutdown of standalone or clustered Proxmox hosts over restricted, pinned SSH. The website is called UPS Control.
 
-**This candidate can power off real hosts.** Automatic protection is off on a fresh installation and after shutdown-related configuration changes or migration. Monitoring starts after saving the first UPS unless explicitly stopped. Physical acceptance and independent Codex review remain open. The [approved production channel](release-channel.json) remains v0.5.4.
+**UPS Control can power off real hosts.** Automatic protection starts off and is disarmed after migration or shutdown-related configuration changes. Monitoring starts after saving the first UPS unless explicitly stopped. Complete [site validation](docs/VALIDATION.md) before enabling protection. See the [live production pin](release-channel.json).
 
 ## Getting started
 
@@ -38,7 +38,7 @@ NUT is monitoring-only. Configuring any NUT endpoint blocks automatic protection
 - [Physical acceptance checklist](docs/VALIDATION.md) · [Changelog](CHANGELOG.md)
 - [Current developer/Codex handoff](ai/ACTIVE-HANDOFF.md) · [GitHub Actions](https://github.com/Ghost47Killer/localpve-ups/actions)
 
-Use only the [approved production pin](release-channel.json) and exact main push regression for fresh installations and updates. The v1.0.4 instructions intentionally stop until publication. Earlier v1 launchers need the one-time verified bootstrap. See the [release policy](docs/RELEASE.md).
+Standard installations trust GitHub and the maintainers. The [installer](docs/INSTALL.md) checks the exact production commit, successful main regression and SHA-256. Existing v1.0.0–v1.0.4 installations need the [one-time bootstrap](docs/LOCAL-APPLIANCE.md#one-time-launcher-bootstrap-for-v100v104). Signed-only installations require verified signed staging and cannot use this standard release without a matching signature. See the [release policy](docs/RELEASE.md).
 
 ## Repository layout
 

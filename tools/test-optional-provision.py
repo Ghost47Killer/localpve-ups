@@ -58,7 +58,7 @@ class ProvisionTests(unittest.TestCase):
             files={cfg/".signed-release.json":(b"baseline",0o600),
                    cfg/"update-signing-public.pem":(b"public",0o600),
                    unit:(b"unit",0o644)}
-            baseline=p.trust_state("production","1.0.4","a"*40,3)
+            baseline=p.trust_state("production","1.0.5","a"*40,3)
             core=Mock()
             def put(path,value,mode):
                 path.write_text(value)
