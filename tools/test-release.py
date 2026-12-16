@@ -1457,6 +1457,37 @@ class Release(unittest.TestCase):
         self.assertFalse(c.incident_step(cfg, state, [("a", low), ("b", utility)], 2, "cluster"))
         self.assertEqual(len(c.incident_step(cfg, state, [("a", low), ("b", low)], 3, "cluster")), 2)
 
+    def test_disarmed_shared_recovery_requires_fresh_samples(self):
+        n = dict(node, enrollment_id="enrolled")
+        cfg = dict(self.d, protection=False, nodes=[n], poll=5,
+                   recovery_seconds=0)
+        record = dict(state="accepted", recovered=False, enrollment_id="enrolled",
+                      boot_id="boot", completed_mono=10, feeds=[ups["ip"]],
+                      recovery_seconds=0, recovery=0)
+        self.stub(c, "coordinator_read", return_value=record)
+        self.stub(c, "coordinator_boot", return_value="boot")
+        self.stub(c, "evidence_receipt", return_value=None)
+        self.stub(c, "acquire_targets", return_value=[])
+        self.stub(c, "release_targets")
+        self.stub(c, "persist_json")
+        readings = [(ups["ip"], utility)]
+        # A slow collection (30 seconds) may return after the outage but
+        # cannot count as the first fresh sample for a recovered latch.
+        c.coordinator_recover(cfg, readings, 100, "epoch", 70)
+        self.assertEqual(record["recovery"], 0)
+        self.assertFalse(record["recovered"])
+        c.coordinator_recover(cfg, readings, 105, "epoch", 104)
+        self.assertEqual(record["recovery"], 1)
+        self.assertFalse(record["recovered"])
+        # An invalid collection breaks the existing recovery streak.
+        c.coordinator_recover(cfg, readings, 110, "epoch", 111)
+        self.assertEqual(record["recovery"], 0)
+        self.assertFalse(record["recovered"])
+        c.coordinator_recover(cfg, readings, 115, "epoch", 114)
+        self.assertFalse(record["recovered"])
+        c.coordinator_recover(cfg, readings, 120, "epoch", 119)
+        self.assertTrue(record["recovered"])
+
     def test_stable_recovery_resets_on_unknown_and_gap(self):
         cfg = dict(self.d, recovery_seconds=10)
         state = dict(history={}, sent={"at": 1})
