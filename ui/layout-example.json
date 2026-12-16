@@ -1,0 +1,81 @@
+{
+  "menu": [
+    {
+      "id": "dashboard",
+      "label": "Dashboard"
+    },
+    {
+      "id": "ups",
+      "label": "UPS"
+    },
+    {
+      "id": "nodes",
+      "label": "Proxmox nodes"
+    },
+    {
+      "id": "protection",
+      "label": "Protection"
+    },
+    {
+      "id": "testing",
+      "label": "Testing"
+    },
+    {
+      "id": "events",
+      "label": "Events"
+    },
+    {
+      "id": "history",
+      "label": "History"
+    },
+    {
+      "id": "settings",
+      "label": "Settings"
+    }
+  ],
+  "protection_menu": [
+    {
+      "id": "nodes",
+      "label": "Proxmox nodes"
+    },
+    {
+      "id": "policy",
+      "label": "Shutdown policy"
+    }
+  ],
+  "settings_menu": [
+    {
+      "id": "network",
+      "label": "Network"
+    },
+    {
+      "id": "security",
+      "label": "Security"
+    },
+    {
+      "id": "monitoring",
+      "label": "Monitoring"
+    },
+    {
+      "id": "notifications",
+      "label": "Notifications"
+    },
+    {
+      "id": "backups",
+      "label": "Backup & updates"
+    }
+  ],
+  "shortcuts": {
+    "dashboard": [
+      "add-cluster",
+      "test-all-ups",
+      "open-history"
+    ],
+    "ups": [
+      "open-testing"
+    ],
+    "settings": [
+      "software-update"
+    ]
+  }
+}

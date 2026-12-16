@@ -2808,6 +2808,8 @@ main{padding:12px}
 .settings-grid .settings-caption{margin-bottom:8px}
 .settings-jump{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 12px}
 .settings-jump button{font-size:12px}
+.ui-shortcuts{margin:0 0 12px;flex-wrap:wrap}
+.ui-shortcut-link{display:inline-flex;align-items:center;padding:8px 12px;border:1px solid var(--line);border-radius:7px;text-decoration:none;font-weight:600}
 .settings-grid>div>section:focus{outline:2px solid var(--accent);outline-offset:2px}
 .settings-grid .settings-note{font-size:12px;color:var(--mut);margin:8px 0}
 .settings-grid .maintenance-block{border-top:1px solid var(--line);padding-top:10px;margin-top:10px}
@@ -3138,7 +3140,121 @@ FAVICON_SVG = (
 )
 
 
-# UI theme schema 1: declarative presentation data only, no raw CSS, HTML or JS.
+# BEGIN MODULE ui_layout_config.py
+# Fixed presentation registry. Layout cannot construct arbitrary requests.
+UI_PRIMARY_MENU = {"dashboard": ("Dashboard", "▦"), "ups": ("UPS", "▣"),
+                   "protection": ("Protection", "◇"), "testing": ("Testing", "✓"),
+                   "events": ("Events", "≡"), "history": ("History", "⌁"),
+                   "settings": ("Settings", "⚙"), "nodes": ("Proxmox nodes", "▤"),
+                   "policy": ("Shutdown policy", "◇")}
+UI_REQUIRED_MENU = tuple(list(UI_PRIMARY_MENU)[:7])
+UI_PROTECTION_MENU = {"nodes": "Proxmox nodes", "policy": "Shutdown policy"}
+UI_SETTINGS_MENU = {"network": "Network", "security": "Security", "monitoring": "Monitoring",
+                    "notifications": "Notifications", "backups": "Backup & updates"}
+# Canonical labels protect the meaning of controls. New shortcuts can only
+# navigate, open an existing reviewed form, or run an existing read-only test.
+UI_SHORTCUTS = {
+    "open-dashboard": ("page", "dashboard", "Dashboard"),
+    "open-ups": ("page", "ups", "UPS management"),
+    "open-nodes": ("page", "nodes", "Proxmox nodes"),
+    "open-policy": ("page", "policy", "Shutdown policy"),
+    "open-testing": ("page", "testing", "Testing & simulation"),
+    "open-events": ("page", "events", "Events & logs"),
+    "open-history": ("page", "history", "UPS history"),
+    "open-settings": ("page", "settings", "Settings"),
+    "add-ups": ("dialog", "add-ups", "Add UPS"),
+    "add-node": ("dialog", "add-node", "Add Proxmox"),
+    "add-cluster": ("dialog", "add-cluster", "Add cluster"),
+    "software-update": ("dialog", "software-update", "Update UPS Control"),
+    "edit-network": ("dialog", "edit-network", "Edit network"),
+    "edit-ssh": ("dialog", "edit-ssh", "SSH settings"),
+    "change-password": ("dialog", "change-password", "Change administrator password"),
+    "test-all-ups": ("test", "test_ups_all", "Test all UPS"),
+    "test-history": ("history", "testing_history", "View test history"),
+}
+
+
+def ui_menu_validate(items, allowed, required):
+    if not isinstance(items, list) or not len(required) <= len(items) <= len(allowed):
+        raise ValueError("Invalid menu length.")
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict) or set(item) != {"id", "label"}:
+            raise ValueError("Invalid menu entry.")
+        key, label = item["id"], item["label"]
+        if not isinstance(key, str) or key not in allowed or key in seen:
+            raise ValueError("Unknown or duplicate menu destination.")
+        if (not isinstance(label, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 &/().+_-]{0,35}", label)
+                or label != label.strip()):
+            raise ValueError("Invalid menu label.")
+        seen.add(key)
+    if not set(required) <= seen:
+        raise ValueError("Built-in menu destinations must remain accessible.")
+
+
+def ui_layout_validate(layout):
+    if not isinstance(layout, dict) or set(layout) != {"menu", "protection_menu", "settings_menu", "shortcuts"}:
+        raise ValueError("Invalid UI layout schema.")
+    ui_menu_validate(layout["menu"], UI_PRIMARY_MENU, UI_REQUIRED_MENU)
+    ui_menu_validate(layout["protection_menu"], UI_PROTECTION_MENU, UI_PROTECTION_MENU)
+    ui_menu_validate(layout["settings_menu"], UI_SETTINGS_MENU, UI_SETTINGS_MENU)
+    shortcuts = layout["shortcuts"]
+    if not isinstance(shortcuts, dict) or set(shortcuts) - set(UI_REQUIRED_MENU):
+        raise ValueError("Unknown shortcut placement.")
+    count = 0
+    for items in shortcuts.values():
+        if (not isinstance(items, list) or len(items) > 5
+                or any(not isinstance(k, str) or k not in UI_SHORTCUTS for k in items)
+                or len(set(items)) != len(items)):
+            raise ValueError("Invalid or duplicate shortcut.")
+        count += len(items)
+    if count > 18:
+        raise ValueError("Too many UI shortcuts.")
+
+
+def ui_layout_items(theme, section, defaults):
+    if theme.get("schema") == 2:
+        return [(item["id"], item["label"]) for item in theme["layout"][section]]
+    return list(defaults.items())
+
+
+def ui_primary_nav(theme):
+    return ('<nav aria-label="Primary navigation">' + "".join(
+        '<a href="#' + key + '" data-nav="' + key + '" aria-label="' + esc(label)
+        + '" title="' + esc(label) + '" data-icon="' + UI_PRIMARY_MENU[key][1]
+        + '"><span>' + esc(label) + '</span></a>'
+        for key, label in ui_layout_items(theme, "menu", {k: UI_PRIMARY_MENU[k][0] for k in UI_REQUIRED_MENU}))
+        + '</nav>')
+
+
+def ui_shortcut_bar(csrf, s, ids):
+    if not ids:
+        return ""
+    out = '<div class="actions ui-shortcuts" aria-label="Quick actions">'
+    for key in ids:
+        kind, target, label = UI_SHORTCUTS[key]
+        if kind == "page":
+            out += '<a class="ui-shortcut-link" href="#' + target + '">' + esc(label) + '</a>'
+        elif kind == "dialog":
+            out += ui_button(label, target)
+        elif kind == "test":
+            out += local_control(csrf, target, "", label, "secondary", True, not s["ups"])
+        elif kind == "history":
+            out += form(csrf, target, "", label, "secondary", True)
+    return out + '</div>'
+
+
+def ui_apply_shortcuts(body, csrf, s, theme):
+    if theme.get("schema") != 2:
+        return body
+    for page, ids in theme["layout"]["shortcuts"].items():
+        marker = '<div data-page="' + page + '" id="' + page + '">'
+        if body.count(marker) == 1:
+            body = body.replace(marker, marker + ui_shortcut_bar(csrf, s, ids), 1)
+    return body
+# END MODULE ui_layout_config.py
+
+# UI theme schema 1/2: declarative presentation data only, no raw CSS, HTML or JS.
 UI_THEME_RANGES = {"sidebar_width": (190, 280), "panel_gap": (8, 22),
                    "panel_padding": (12, 24), "tile_radius": (4, 16),
                    "content_padding": (16, 36), "heading_size": (22, 30),
@@ -3147,7 +3263,7 @@ UI_THEME_PALETTES = {"default": "", "blue": ":root{--primary:#2055a0;--blue:#8eb
                      "violet": ":root{--primary:#64409b;--blue:#c9b5ff}:root[data-theme=light]{--primary:#64409b;--blue:#563184}"}
 
 
-def ui_theme_css(raw):
+def ui_theme_parse(raw):
     if not isinstance(raw, bytes) or len(raw) > 4096:
         raise ValueError("Invalid UI theme size.")
     def unique(pairs):
@@ -3158,16 +3274,24 @@ def ui_theme_css(raw):
             result[key] = value
         return result
     d = json.loads(raw, object_pairs_hook=unique)
-    if (not isinstance(d, dict) or set(d) != set(UI_THEME_RANGES) | {"schema", "palette"}
-            or type(d["schema"]) is not int or d["schema"] != 1
+    if (not isinstance(d, dict) or type(d.get("schema")) is not int or d["schema"] not in (1, 2)
+            or set(d) != set(UI_THEME_RANGES) | {"schema", "palette"} | ({"layout"} if d["schema"] == 2 else set())
             or not isinstance(d["palette"], str) or d["palette"] not in UI_THEME_PALETTES):
         raise ValueError("Unsupported UI theme schema.")
     for key, (minimum, maximum) in UI_THEME_RANGES.items():
         if type(d[key]) is not int or not minimum <= d[key] <= maximum:
             raise ValueError("UI theme setting outside bounds: " + key)
-    # Fixed selectors and fixed property names; only bounded integers and
-    # reviewed palettes are interpolated. Never alter critical status colors,
-    # visibility, forms, authentication, button semantics or warning text.
+    if d["schema"] == 2:
+        ui_layout_validate(d["layout"])
+    return d
+
+
+def ui_theme_css(raw):
+    return ui_theme_render_css(ui_theme_parse(raw))
+
+
+def ui_theme_render_css(d):
+    # Fixed selectors, reviewed palettes and bounded integers only. No arbitrary CSS.
     return (UI_THEME_PALETTES[d["palette"]]
             + f'body.workspace{{--sidebar-width:{d["sidebar_width"]}px}}'
             + f'.workspace>main{{padding-inline:{d["content_padding"]}px}}'
@@ -3181,39 +3305,27 @@ def ui_theme_css(raw):
             + 'body.workspace.sidebar-collapsed{--sidebar-width:68px}')
 
 
-def installed_ui_theme_css(path=None):
+def installed_ui_theme(path=None):
     path = WCFG / "ui-theme.json" if path is None else path
     try:
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
             st = os.fstat(stream.fileno())
             if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) != 0o644:
-                return ""
-            return ui_theme_css(stream.read(4097))
+                return {}, ""
+            d = ui_theme_parse(stream.read(4097))
+            return d, ui_theme_render_css(d)
     except (OSError, ValueError, TypeError, UnicodeError):
-        # Invalid local cosmetic data cannot prevent the management page from
-        # rendering. The built-in reviewed presentation remains available.
-        return ""
+        # Fall back to the reviewed presentation if any local data is invalid.
+        return {}, ""
 
 
-def wrap(body, title="UPS Control", csrf=None):
-    nav = ""
-    if csrf:
-        nav = (
-            '<nav aria-label="Primary navigation">'
-            + "".join(
-                '<a href="#' + k + '" data-nav="' + k + '" aria-label="' + label + '" title="' + label + '" data-icon="' + {"dashboard":"▦","ups":"▣","protection":"◇","testing":"✓","events":"≡","history":"⌁","settings":"⚙"}[k] + '"><span>' + label + "</span></a>"
-                for k, label in [
-                    ("dashboard", "Dashboard"),
-                    ("ups", "UPS"),
-                    ("protection", "Protection"),
-                    ("testing", "Testing"),
-                    ("events", "Events"),
-                    ("history", "History"),
-                    ("settings", "Settings"),
-                ]
-            )
-            + "</nav>"
-        )
+def installed_ui_theme_css(path=None):
+    return installed_ui_theme(path)[1]
+
+
+def wrap(body, title="UPS Control", csrf=None, theme=None):
+    theme, css = (installed_ui_theme() if theme is None else theme) if csrf else ({}, "")
+    nav = ui_primary_nav(theme) if csrf else ""
     right = (
         '<div class="right"><button type="button" id="theme-toggle" class="theme-toggle" aria-label="Switch theme">☀ Light</button>'
         + (form(csrf, "logout", "", "Sign out", "secondary", True) if csrf else "")
@@ -3224,7 +3336,7 @@ def wrap(body, title="UPS Control", csrf=None):
         + esc(title)
         + '</title><link rel="icon" type="image/svg+xml" href="/favicon.svg"><style>'
         + CSS
-        + (installed_ui_theme_css() if csrf else "")
+        + css
         + '</style><script src="/appearance.js"></script></head><body' + (' class="workspace"' if csrf else '') + '><header>'
         + ('<strong class="brand"><img src="/favicon.svg" alt=""><span>UPS Control <small>v1.0.3 · Workspace</small></span></strong><button type="button" class="secondary sidebar-toggle" id="sidebar-toggle" aria-label="Collapse sidebar" aria-expanded="true">☰</button>' if csrf else '<strong>◈ UPS Control <small>v1.0.3</small></strong>')
         + nav
@@ -3872,6 +3984,7 @@ def history_panel(s):
 
 
 def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
+    theme = installed_ui_theme()
     enabled = s.get("protection", False) and s["monitor"] and s["firewall"]
     issues = missing(s)
     out = ""
@@ -4075,7 +4188,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         '<div data-page="protection" id="protection"><div class="toolbar"><h1>Shutdown protection</h1><span class="badge">'
         + ("Enabled" if enabled else "Off")
         + "</span></div>"
-        + ui_subnav([("nodes", "Proxmox nodes"), ("policy", "Shutdown policy")])
+        + ui_subnav(ui_layout_items(theme[0], "protection_menu", UI_PROTECTION_MENU))
     )
     out += (
         "<section><h2>Protection readiness</h2><p>"
@@ -4210,8 +4323,8 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out += history_panel(s)
     out += '<div data-page="settings" id="settings"><div class="toolbar"><h1>Settings</h1></div>'
     out += '<p class="muted">Local appliance configuration. Changes to monitoring preferences and inventory may disarm protection; review status after saving.</p><div class="settings-jump" aria-label="Settings sections">'
-    for target,label in (("network","Network"),("security","Security"),("monitoring","Monitoring"),("notifications","Notifications"),("backups","Backup &amp; updates")):
-        out += '<button type="button" class="secondary" data-settings-jump="' + target + '">' + label + '</button>'
+    for target,label in ui_layout_items(theme[0], "settings_menu", UI_SETTINGS_MENU):
+        out += '<button type="button" class="secondary" data-settings-jump="' + target + '">' + esc(label) + '</button>'
     out += '</div><div class="settings-grid">'
     out += '<div data-settings-tile="network">'
     st = s["settings"]
@@ -4317,8 +4430,9 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         )
         + "</dialog>"
     )
+    out = ui_apply_shortcuts(out, csrf, s, theme[0])
     out = ui_place_feedback(out, feedback, page)
-    return wrap(out, csrf=csrf).replace(
+    return wrap(out, csrf=csrf, theme=theme).replace(
         "</head>",
         '<script src="/layout.js" defer></script><script src="/events.js" defer></script><script src="/pveups-local.js" defer></script></head>',
         1,
@@ -4748,7 +4862,7 @@ function route(){
 
  for(const p of document.querySelectorAll('[data-page]'))p.hidden=p.dataset.page!==page;
  for(const p of document.querySelectorAll('[data-subpage]'))p.hidden=p.dataset.subpage!==tab;
- for(const a of document.querySelectorAll('nav a[data-nav]')){if(a.dataset.nav===page)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')}
+ for(const a of document.querySelectorAll('nav a[data-nav]')){if(a.dataset.nav===(tab||page)||(a.dataset.nav===page&&!document.querySelector('nav a[data-nav="'+(tab||page)+'"]')))a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')}
  for(const a of document.querySelectorAll('a[data-subnav]')){if(a.dataset.subnav===tab)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')}
  window.scrollTo(0,0);
  try{sessionStorage.setItem('pveups-page',target)}catch{}
