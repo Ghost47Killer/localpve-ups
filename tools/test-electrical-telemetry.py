@@ -70,61 +70,6 @@ class ElectricalTests(unittest.TestCase):
             agg(["a","b"],{"a":100})
 
 
-    def test_electrical_history_generation_gaps_and_retention(self):
-        import tempfile
-        from pathlib import Path
-        a="192.0.2.20"
-        g,h="a"*32,"b"*32
-        with tempfile.TemporaryDirectory() as tmp:
-            p=Path(tmp)/"electrical.sqlite3"
-            store=m["ElectricalHistory"](p)
-            try:
-                self.assertEqual(store.submit(100,g,{a:100}),1)
-                self.assertEqual(store.submit(101,g,{a:900}),0)
-                self.assertEqual(store.submit(130,g,{a:300}),1)
-                self.assertEqual(store.submit(160,h,{a:400}),1)
-                self.assertEqual(store.submit(190,g,{a:200}),1)
-                self.assertEqual(store.submit(220,g,{a:None}),1)
-                result=store.summary(a,g,100,220)
-                self.assertEqual(result["covered_seconds"],30)
-                self.assertAlmostEqual(result["output_kwh"],6000/3600000)
-                with self.assertRaises(ValueError):
-                    store.submit(219,g,{a:10})
-                with self.assertRaises(ValueError):
-                    store.submit(250,"unknown",{a:10})
-                later=220+m["ELECTRICAL_RETENTION"]+1
-                self.assertEqual(store.submit(later,g,{a:0}),1)
-                self.assertEqual(store.db.execute("SELECT COUNT(*) FROM electrical_samples").fetchone()[0],1)
-                self.assertIsNone(store.summary(a,g,100,220)["output_kwh"])
-            finally:
-                store.close()
-            reopened=m["ElectricalHistory"](p)
-            try:
-                self.assertEqual(reopened.db.execute("SELECT watts FROM electrical_samples").fetchone()[0],0)
-            finally:
-                reopened.close()
-
-    def test_electrical_history_refuses_symlink_and_oversized_inventory(self):
-        import tempfile
-        from pathlib import Path
-        with tempfile.TemporaryDirectory() as tmp:
-            p=Path(tmp)/"electrical.sqlite3"
-            target=Path(tmp)/"unrelated"
-            target.write_text("preserve")
-            p.symlink_to(target)
-            with self.assertRaises(ValueError):
-                m["ElectricalHistory"](p)
-            self.assertEqual(target.read_text(),"preserve")
-            p.unlink()
-            store=m["ElectricalHistory"](p)
-            try:
-                with self.assertRaises(ValueError):
-                    store.submit(100,"a"*32,{"192.0.2."+str(i):100 for i in range(1,22)})
-                self.assertEqual(store.db.execute("SELECT COUNT(*) FROM electrical_samples").fetchone()[0],0)
-            finally:
-                store.close()
-
-
     def test_graph_bucket_boundaries_and_missing_intervals(self):
         import csv
         import io
@@ -141,9 +86,7 @@ class ElectricalTests(unittest.TestCase):
         self.assertEqual(rows[1]["average_watts"],"")
         self.assertEqual(rows[0]["average_watts"],"200.0")
 
-    def test_graph_budget_and_generation_gaps(self):
-        import tempfile
-        from pathlib import Path
+    def test_graph_budget_and_explicit_generation_breaks(self):
         duration=m["ELECTRICAL_RETENTION"]
         graph=m["power_graph"]([],0,duration)
         self.assertLessEqual(len(graph["points"]),720)
@@ -151,20 +94,13 @@ class ElectricalTests(unittest.TestCase):
         self.assertTrue(all(not p["continuous"] for p in graph["points"]))
         with self.assertRaises(ValueError):
             m["power_graph"]([],0,duration,bucket_seconds=30)
-        a="192.0.2.20"
-        g,h="a"*32,"b"*32
-        with tempfile.TemporaryDirectory() as tmp:
-            store=m["ElectricalHistory"](Path(tmp)/"electrical.sqlite3")
-            try:
-                for at,gen,watts in [(0,g,100),(30,g,300),(60,h,200),(90,g,0),(120,g,0)]:
-                    store.submit(at,gen,{a:watts})
-                graph=store.graph(a,g,0,120,bucket_seconds=30)
-                self.assertEqual(graph["covered_seconds"],60)
-                self.assertEqual([p["average_watts"] for p in graph["points"]],[200,None,None,0])
-                summary=store.summary(a,g,0,120)
-                self.assertAlmostEqual(graph["output_kwh"],summary["output_kwh"])
-            finally:
-                store.close()
+        # The existing history integration must map foreign generations to
+        # explicit missing samples before using these pure graph helpers.
+        rows=[(0,100),(30,300),(60,None),(90,0),(120,0)]
+        graph=m["power_graph"](rows,0,120,bucket_seconds=30)
+        self.assertEqual(graph["covered_seconds"],60)
+        self.assertEqual([p["average_watts"] for p in graph["points"]],[200,None,None,0])
+        self.assertAlmostEqual(graph["output_kwh"],m["summarize_power"](rows,0,120)["output_kwh"])
 
 
 if __name__=="__main__":

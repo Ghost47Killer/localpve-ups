@@ -1,38 +1,29 @@
-# Electrical telemetry and power history — deferred design
+# Electrical telemetry — remaining scope after main comparison
 
-**Status: standalone candidate retained for subsequent integration.** Owner authorized merging the repository work; this does not enable these primitives on an installed controller or approve physical deployment. Live polling, graphs and outlet groups remain unimplemented.
+Baseline: `6b6995d6bc72f4fa46d898e285bd33f048730f38`. Draft only; do not merge or publish before owner scope approval. The preview is historical design material, not an installed dashboard.
 
-Open [electrical-telemetry-preview.html](electrical-telemetry-preview.html) locally in a browser to see the proposed compact UPS tile, outlet-group load display and power history graph. All data is illustrative.
+## Already implemented on main — excluded from remaining scope
 
-## Proposed scope
+- SNMP output true watts polling and dashboard Power field (`local_output_watts`, `local_read_metrics`, existing dashboard).
+- Input/output voltage, charge, runtime, load, optional metrics collection and stale/generation checks.
+- Existing HistoryStore/HistoryWriter, 14-day default retention, 20-UPS baseline, 6,000,000 rows and 1 GiB page budget, disk warnings and emergency reserve.
+- Existing authenticated history page, time ranges, zoom/pan, generic telemetry CSV and raw export.
+- Read-only NUT diagnostic transport. NUT optional electrical metrics are not yet implemented.
 
-- Read-only capability discovery during enrollment or an explicit administrator probe. Verify actual Eaton 5PX 1500 network card and firmware before enabling vendor-specific metrics.
-- Standard UPS-MIB first, verified vendor extensions second. Additional optional metrics: total output W, VA, A, power factor, frequency, battery voltage/temperature, alarms, energy counters and outlet-group status/load if exposed.
-- Compact card: battery, runtime, actual watts plus existing percentage, voltage and current. Detailed electrical information under Details.
-- History: output watts line chart, peak watts, measured daily energy and clearly labeled monthly projection; aggregate across registered UPS units where valid. Input energy must be distinguished from output energy and missing intervals from zero usage.
-- Outlet-group visualization only when group identities and measurement semantics are verified. Do not imply per-plug metering or physical feed/PSU failure detection from UPS-level readings. Independent server/PDU measurements required for those.
-- 20 UPS / 14-day retention baseline. Review bounded storage, migration, polling budget, stale-data handling and downsampled export before integration.
+Do not create a second history database, polling service, generic graph page, CSV subsystem, wattage tile or disk policy. The previous standalone electrical SQLite implementation and its tests have been removed from the active draft; they remain in Git history.
 
-## Acceptance gates before implementation/merge
+## Remaining work
 
-- Record supported OIDs, units, indexing, scale, counter rollover/reset and firmware compatibility from real read-only discovery (redact credentials and site identifiers).
-- Preserve existing shutdown engine, thresholds, SSH controls, configuration, and update gates; optional telemetry cannot authorize shutdown or switch outlets.
-- Unavailable/invalid/stale values render as unavailable, not zero. No extrapolation across long gaps; show measured coverage. Validate power factor and energy units; compare with UPS display.
-- Unit tests for decoding, unsupported/partial responses, stale values, integration and aggregation; storage/retention tests; browser tests for dark/light and responsive layout; isolated physical read-only acceptance.
-- No simulation controls or example data in production. Mockup is documentation only.
+1. Extend the existing optional metrics collector for verified per-output-line voltage/current/true power/load and output frequency, plus VA, power factor, battery temperature/voltage and energy counters only when supported and correctly scaled. Reuse the existing wattage field. The retained candidate decoder adds stable line count validation and complete bounded line measurements; integrate instead of running a second wattage query.
+2. Extend the existing history schema, migration, sample validation and writer with measured watts and optional electrical data. Respect configured retention, disabled history, current storage budgets, generation boundaries, actual observation time and missing samples. Preserve prior records and shutdown isolation.
+3. Extend existing UPS history rendering and CSV export with measured wattage, peak watts, bounded output-energy estimates (kWh), daily summaries and explicit sample coverage. Monthly projection only when clearly labeled and supported by adequate coverage. Reuse existing history navigation and chart controls. Do not equate output kWh with utility-billed input energy.
+4. Optional all-UPS aggregate only for aligned complete readings and verified independent measurement scope; warn about cascaded loads and double counting.
+5. Read-only device capability probe: validate actual Eaton 5PX 1500 network card/firmware, supported OIDs, scaling and counter semantics. Display outlet-group status/load only when the hardware exposes verified measurements; no inferred per-outlet metering or outlet switching. Optional NUT watts/current/etc require separate supported-variable validation.
 
-## Separate existing UI concerns (not changed here)
+## Retained offline candidate
 
-Live screenshots show the UPS card has excessive whitespace, its metric alignment is disproportionate, and the power dependency SVG scales too large and crops nodes inside a scrollable container. The production UI still needs a closer visual match to the approved preview. Fix these separately from electrical telemetry; do not fold unrelated dashboard redesign into this draft.
+Pure electrical decoding, energy integration, aligned aggregation, bounded graph bucket calculations and electrical-specific CSV formatting with inert unit tests. The standalone CSV formatter is a candidate for adapting the existing export route, not a new endpoint. No production runtime integration, migration, additional database or live hardware capability is asserted.
 
-## Candidate implementation: measurement and energy primitives
+## Acceptance
 
-Standard output line count, frequency, per-line voltage/current/true watts/load use the read-only RFC 1628 output table (https://www.rfc-editor.org/rfc/rfc1628). Aggregate output watts require every reported line and a stable line count. Current and frequency retain integer tenths; unsupported measurements remain null. Outlet groups remain unavailable until actual hardware exposes verified measurements. Energy is a bounded trapezoidal estimate from adjacent valid samples, clipped to the requested window, with missing or excessive gaps excluded and explicit covered seconds. A measured zero differs from no measurement. Simultaneous all-UPS totals require complete aligned data and do not establish facility consumption or avoid double-counted cascaded feeds. No monthly projection, storage schema, live polling, dashboard or control integration yet. Tests are inert and wired into historical regression. Real hardware discovery and separate approval remain required.
-
-## Candidate electrical history storage
-
-Optional separate `electrical.sqlite3` store uses exact UTC observed timestamps, one sample per 30-second slot per IP, explicit missing watts and a 32-hex inventory generation. A different generation is an explicit break in energy coverage. Retention is 14 days and the row budget is 806,420 (20 UPS at 30-second cadence including the boundary slot), with a 128 MiB SQLite main-database page limit, bounded checkpoint policy and 256 MiB filesystem headroom check. The 128 MiB is an additional optional budget, separate from the existing telemetry database; WAL and filesystem overhead are not included in the main-file limit. A pinned reader, exhausted row/page budget, backward wall clock or unsafe file layout pauses optional writes rather than truncating unexpired evidence. Reopened store retains records, and no production monitoring thread starts this database yet. Tests include retention, generation gaps, measured zero, duplicates, unsafe paths and restart persistence. Next: isolate optional collector failures, bounded graph query/export and real read-only hardware acceptance.
-
-## Candidate graph queries and export
-
-A bounded streaming graph query returns at most 720 buckets over up to 14 days, with adaptive 30-second-multiple default resolution. Each bucket carries observed sample min/max, covered seconds, coverage-aware average watts, estimated output kWh and explicit continuity. Missing values, oversized gaps and generation changes interrupt the line; real zero remains zero. Daily UTC windows can use 24-hour summaries; this is not utility-billed input energy. CSV exports only the bounded numeric graph records. The existing dashboard and API are unchanged; live collector integration, authenticated read-only access, graph rendering and projections remain pending.
+Retain the current restricted SSH and shutdown policies. Missing and stale readings remain unavailable, not zero. Cover configuration-generation changes, long gaps, genuine zero, retention/migration, 20-device load, storage pressure, read-only query bounds, authenticated dashboard access, responsive dark/light rendering and physical comparison with UPS display. Do not deploy or promote without exact integrated regression and separate installed acceptance.
