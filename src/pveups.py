@@ -1840,7 +1840,7 @@ def live_dispatch(c, deliver_one=deliver):
     def target(n):
         journal = c.get("_journal")
         deadline = c.get("_poweroff_deadline")
-        refresh = None
+        refresh = c.get("_poweroff_refresh")
         if c.get("_native_battery_limit") and deadline is not None:
             deadline, refresh = native_runtime_deadline(c, n, deadline)
         if deliver_one is not deliver:
@@ -2077,7 +2077,87 @@ def checkpoint_battery_clock(c, state, boot, clock, wall):
     state["battery_cutoff_checkpoint"] = dict(boot=boot, mono=clock, wall=wall, reliable=reliable)
 
 
-def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked):
+def update_battery_record(c, rules, rec, assigned, feeds, by_address, clock, sample_started, blocked, epoch):
+    """Pure per-node battery retention; caller has already rebased the clock."""
+    valid = {}
+    for feed in assigned:
+        try:
+            valid[feed] = validate_reading(by_address.get(feed))
+        except RuntimeError:
+            pass
+    battery = {feed: r for feed, r in valid.items() if r["source"] == 5}
+    if rec is None:
+        if not battery:
+            return None
+        rec = dict(cutoff=None, feeds=sorted(feeds), recovery=0)
+    previous = rec.get("cutoff")
+    eligible = "stage_cutoff" in rec
+    previous_positive = rec.get("positive_estimate") is not False or rec.get("positive_cutoff") is not None
+    # Old scalar records lack per-feed provenance. Keep an already
+    # allocated limit; before first ALL eligibility a scalar from a
+    # partial outage cannot establish the redundant target's cutoff.
+    legacy = "feed_cutoffs" not in rec
+    if legacy and eligible and previous is not None:
+        rec.setdefault("positive_cutoff", previous)
+    estimates = rec.setdefault("feed_cutoffs", {})
+    for feed in assigned:
+        estimate = estimates.get(feed)
+        r = battery.get(feed)
+        if r is not None:
+            cutoff = sample_started + r["runtime"] * 60
+            if estimate is None:
+                estimate = estimates[feed] = dict(cutoff=cutoff, recovery=0,
+                                                 zero_only=r["runtime"] == 0)
+            elif r["runtime"] > 0:
+                if estimate.get("zero_only") is True:
+                    # No positive authority existed; a quantized zero is
+                    # not a hard bound on the first positive observation.
+                    estimate.update(cutoff=cutoff, zero_only=False)
+                else:
+                    estimate["cutoff"] = min(estimate["cutoff"], cutoff)
+                    estimate["zero_only"] = False
+            # A later zero never erases or tightens an established
+            # positive deadline. Legacy records without provenance are
+            # conservatively treated as hard bounds.
+        if estimate is None:
+            continue
+        if estimate.get("recovery_epoch") != epoch:
+            estimate.update(recovery=0, recovery_since=None, recovery_last=None,
+                            recovery_epoch=epoch)
+        if recovery_step(c, estimate, utility_reading(valid.get(feed))
+                         and not blocked, clock):
+            del estimates[feed]
+    redundant = rules.get("ups_policy", "any") == "all"
+    utility = redundant and any(utility_reading(r) for r in valid.values())
+    selected_estimates = [estimates[feed] for feed in (battery if redundant else assigned)
+                          if feed in estimates]
+    hard = [e["cutoff"] for e in selected_estimates if e.get("zero_only") is not True]
+    zero = [e["cutoff"] for e in selected_estimates if e.get("zero_only") is True]
+    candidates = hard or zero
+    candidate = (max(candidates) if redundant else min(candidates)) if candidates and not utility else None
+    if not eligible and utility:
+        rec["cutoff"] = None
+    elif candidate is not None:
+        # An allocated stage is never renewed. A retained zero-only
+        # observation can be replaced by the first actual positive bound,
+        # but a previously established hard bound cannot be extended.
+        retain_previous = (eligible and previous_positive) or (legacy and not redundant)
+        rec["cutoff"] = min(previous, candidate) if previous is not None and retain_previous else candidate
+    positive = candidate is not None and bool(hard)
+    rec["positive_estimate"] = positive
+    if eligible and positive:
+        current = rec.get("positive_cutoff")
+        rec["positive_cutoff"] = candidate if current is None else min(current, candidate)
+    rec["feeds"] = sorted(feeds)
+    restored = bool(feeds) and all(utility_reading(by_address.get(feed)) for feed in feeds)
+    if rec.get("recovery_epoch") != epoch:
+        rec.update(recovery=0, recovery_since=None, recovery_last=None, recovery_epoch=epoch)
+    if recovery_step(c, rec, restored and not blocked, clock):
+        return None
+    return rec
+
+
+def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked, replay_capture=None, clock_capture=None):
     """Keep per-feed estimates and a nonrenewable limit after eligibility.
 
     ALL-policy targets can use the last confirmed surviving battery path;
@@ -2087,7 +2167,21 @@ def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked):
     boot = state.get("clock_boot_id")
     if not boot:
         return {}
-    checkpoint_battery_clock(c, state, boot, clock, runtime_wall())
+    wall = runtime_wall()
+    clock_snapshot = None
+    old_boot = state.get("battery_cutoff_boot")
+    if clock_capture is not None:
+        try:
+            clock_snapshot = clock_replay_input(c, state, boot, clock, wall)
+        except Exception:
+            pass
+    checkpoint_battery_clock(c, state, boot, clock, wall)
+    if clock_snapshot is not None:
+        try:
+            clock_capture.update(input=clock_snapshot,
+                expected=clock_state_projection(state, boot, old_boot, state.get("coordinator_epoch")))
+        except Exception:
+            clock_capture.clear()
     records = state["battery_cutoffs"]
     if (sample_started is None or not 0 <= sample_started <= clock
             or clock - sample_started > max(25, c["poll"] * 3 + 10)):
@@ -2107,88 +2201,41 @@ def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked):
         rec = records.get(address)
         if rec is not None:
             feeds.update(rec["feeds"])
-        valid = {}
-        for feed in assigned:
-            try:
-                valid[feed] = validate_reading(by_address.get(feed))
-            except RuntimeError:
-                pass
-        battery = {feed: r for feed, r in valid.items() if r["source"] == 5}
-        if rec is None:
-            if not battery:
-                continue
-            rec = records[address] = dict(cutoff=None, feeds=sorted(feeds), recovery=0)
-        previous = rec.get("cutoff")
-        eligible = "stage_cutoff" in rec
-        previous_positive = rec.get("positive_estimate") is not False or rec.get("positive_cutoff") is not None
-        # Old scalar records lack per-feed provenance. Keep an already
-        # allocated limit; before first ALL eligibility a scalar from a
-        # partial outage cannot establish the redundant target's cutoff.
-        legacy = "feed_cutoffs" not in rec
-        if legacy and eligible and previous is not None:
-            rec.setdefault("positive_cutoff", previous)
-        estimates = rec.setdefault("feed_cutoffs", {})
         epoch = state.get("coordinator_epoch")
-        for feed in assigned:
-            estimate = estimates.get(feed)
-            r = battery.get(feed)
-            if r is not None:
-                cutoff = sample_started + r["runtime"] * 60
-                if estimate is None:
-                    estimate = estimates[feed] = dict(cutoff=cutoff, recovery=0,
-                                                     zero_only=r["runtime"] == 0)
-                elif r["runtime"] > 0:
-                    if estimate.get("zero_only") is True:
-                        # No positive authority existed; a quantized zero is
-                        # not a hard bound on the first positive observation.
-                        estimate.update(cutoff=cutoff, zero_only=False)
-                    else:
-                        estimate["cutoff"] = min(estimate["cutoff"], cutoff)
-                        estimate["zero_only"] = False
-                # A later zero never erases or tightens an established
-                # positive deadline. Legacy records without provenance are
-                # conservatively treated as hard bounds.
-            if estimate is None:
-                continue
-            if estimate.get("recovery_epoch") != epoch:
-                estimate.update(recovery=0, recovery_since=None, recovery_last=None,
-                                recovery_epoch=epoch)
-            if recovery_step(c, estimate, utility_reading(valid.get(feed))
-                             and address not in blocked, clock):
-                del estimates[feed]
-        redundant = rules.get("ups_policy", "any") == "all"
-        utility = redundant and any(utility_reading(r) for r in valid.values())
-        selected_estimates = [estimates[feed] for feed in (battery if redundant else assigned)
-                              if feed in estimates]
-        hard = [e["cutoff"] for e in selected_estimates if e.get("zero_only") is not True]
-        zero = [e["cutoff"] for e in selected_estimates if e.get("zero_only") is True]
-        candidates = hard or zero
-        candidate = (max(candidates) if redundant else min(candidates)) if candidates and not utility else None
-        if not eligible and utility:
-            rec["cutoff"] = None
-        elif candidate is not None:
-            # An allocated stage is never renewed. A retained zero-only
-            # observation can be replaced by the first actual positive bound,
-            # but a previously established hard bound cannot be extended.
-            retain_previous = (eligible and previous_positive) or (legacy and not redundant)
-            rec["cutoff"] = min(previous, candidate) if previous is not None and retain_previous else candidate
-        positive = candidate is not None and bool(hard)
-        rec["positive_estimate"] = positive
-        if eligible and positive:
-            current = rec.get("positive_cutoff")
-            rec["positive_cutoff"] = candidate if current is None else min(current, candidate)
-        rec["feeds"] = sorted(feeds)
-        restored = bool(feeds) and all(utility_reading(by_address.get(feed)) for feed in feeds)
-        if rec.get("recovery_epoch") != epoch:
-            rec.update(recovery=0, recovery_since=None, recovery_last=None, recovery_epoch=epoch)
-        if recovery_step(c, rec, restored and address not in blocked, clock):
-            del records[address]
-        elif rec.get("cutoff") is not None:
-            result[address] = rec["cutoff"]
+        snapshot = None
+        if replay_capture is not None:
+            try:
+                snapshot = battery_replay_input(c, rules, rec, assigned, feeds, by_address,
+                                                clock, sample_started, address in blocked, epoch)
+            except Exception:
+                pass
+        rec = update_battery_record(c, rules, rec, assigned, feeds, by_address, clock,
+                                    sample_started, address in blocked, epoch)
+        if rec is None:
+            records.pop(address, None)
+        else:
+            records[address] = rec
+            if rec.get("cutoff") is not None:
+                result[address] = rec["cutoff"]
+        if snapshot is not None:
+            try:
+                replay_capture[address] = dict(input=snapshot, expected=battery_record_projection(rec, epoch))
+            except Exception:
+                pass
     return result
 
 
-def retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts=None):
+def allocate_stage_record(rec, clock, allocated, own_window, attempt):
+    """Pure allocation step shared by historical replay and the monitor."""
+    rec.setdefault("stage_cutoff", clock + allocated + own_window)
+    if rec.get("positive_estimate") and rec.get("cutoff") is not None:
+        rec.setdefault("positive_cutoff", rec["cutoff"])
+    if attempt == 2 and own_window == POWEROFF_WINDOW:
+        rec.setdefault("retry_stage_cutoff", clock + allocated + POWEROFF_WINDOW)
+    return rec.get("retry_stage_cutoff", rec["stage_cutoff"]) if attempt == 2 else rec["stage_cutoff"]
+
+
+def retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts=None, replay_capture=None):
     """Allocate once per eligible target/outage, before nonblocking admission.
 
     Stage windows are cumulative within the initial eligible batch. A later
@@ -2213,11 +2260,16 @@ def retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts=None
             # The initial stage allocation never renews. The planner may
             # separately authorize exactly one native readiness retry, with
             # matching enrollment, definite non-send and fresh battery evidence.
-            rec.setdefault("stage_cutoff", clock + allocated + own_window)
-            if rec.get("positive_estimate") and rec.get("cutoff") is not None:
-                rec.setdefault("positive_cutoff", rec["cutoff"])
-            if attempts.get(address) == 2 and own_window == POWEROFF_WINDOW:
-                rec.setdefault("retry_stage_cutoff", clock + allocated + POWEROFF_WINDOW)
+            before = None
+            if replay_capture is not None:
+                try:
+                    before = stage_record_projection(rec)
+                except Exception:
+                    replay_capture["invalid"] = True
+            result = allocate_stage_record(rec, clock, allocated, own_window, attempts.get(address, 1))
+            if before is not None:
+                record_stage_trace(replay_capture, address, stage, window, allocated, own_window,
+                                   attempts.get(address, 1), clock, before, rec, result)
         allocated += window
     return {n["ip"]: records[n["ip"]].get(
                 "retry_stage_cutoff", records[n["ip"]]["stage_cutoff"])
@@ -2410,7 +2462,25 @@ def coordinated_dispatch(c, name, nodes, readings=()):
     power_end = final_dispatch_deadline(start, end, runtime_monotonic(), emergency=not complete)
     if stage_end is not None:
         power_end = min(power_end, stage_end)
-    results = live_dispatch(dict(c, nodes=nodes, _poweroff_deadline=power_end))
+    final_config = dict(c, nodes=nodes, _poweroff_deadline=power_end)
+    if complete and auth is not None:
+        # Final readiness can consume up to three SSH probes. A newer
+        # group-wide battery estimate must still constrain the final send.
+        # The earliest observed group cutoff is shared across all parallel
+        # workers. An estimate rebound or missing sample cannot renew it.
+        # Preserve the separate expressly authorized emergency fallback.
+        from threading import Lock
+        cutoff_lock = Lock()
+        minimum = power_end
+        def refresh_poweroff_deadline():
+            nonlocal minimum
+            with cutoff_lock:
+                cutoff = latest_battery_cutoff(c, nodes, reserve)
+                if cutoff is not None:
+                    minimum = min(minimum, cutoff)
+                return minimum
+        final_config["_poweroff_refresh"] = refresh_poweroff_deadline
+    results = live_dispatch(final_config)
     if not complete:
         results = [(a, "NATIVE DEADLINE FALLBACK — " + result) for a, result in results]
     return results
@@ -2805,12 +2875,147 @@ def incident_storage_health(nodes):
                 required_inodes=minimum_inodes)
 
 
+def incident_disk_usage():
+    """Advisory filesystem utilization, separate from dispatch admission.
+
+    Use occupied blocks plus blocks available to the unprivileged monitor;
+    root-only reserved blocks are not usable headroom. Match df's convention.
+    """
+    unknown = dict(status="unknown", used_percent=None, used_bytes=None, usable_bytes=None)
+    try:
+        v = os.statvfs(STATE)
+        fields = (v.f_blocks, v.f_bfree, v.f_bavail, v.f_frsize)
+        if (any(type(n) is not int for n in fields)
+                or not 0 <= v.f_bavail <= v.f_bfree <= v.f_blocks
+                or v.f_frsize <= 0):
+            return unknown
+        used = v.f_blocks - v.f_bfree
+        usable = used + v.f_bavail
+        if usable <= 0:
+            return unknown
+        # Exact threshold classification; rounded-down whole percent display.
+        percent = used * 100 // usable
+        level = "critical" if percent >= 95 else "high" if percent >= 85 else "warning" if percent >= 75 else "normal"
+        return dict(status=level, used_percent=percent, used_bytes=used*v.f_frsize,
+                    usable_bytes=usable*v.f_frsize)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return unknown
+
+
+# Disposable allocation, never an evidence file. Linux fallocate is required;
+# sparse or partially allocated files do not count as a ready reserve.
+INCIDENT_RESERVE_BYTES = 256 * 1024 * 1024
+INCIDENT_RELEASE_MARGIN = 16 * 1024 * 1024
+INCIDENT_RESERVE_NAME = ".emergency-capacity.reserve"
+INCIDENT_RESERVE_LOCK = ".emergency-capacity.lock"
+
+
+def incident_reserve_safe(st):
+    return (stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid()
+            and st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == 0o600)
+
+
+def incident_reserve_status():
+    """Read-only diagnostic; blocks on the guest filesystem, not a host guarantee."""
+    try:
+        st = (STATE / INCIDENT_RESERVE_NAME).lstat()
+        if not incident_reserve_safe(st):
+            return dict(status="unsafe", allocated_bytes=0, target_bytes=INCIDENT_RESERVE_BYTES)
+        allocated = min(st.st_size, st.st_blocks * 512)
+        ready = st.st_size == INCIDENT_RESERVE_BYTES and allocated >= INCIDENT_RESERVE_BYTES
+        return dict(status="ready" if ready else "partial", allocated_bytes=allocated,
+                    target_bytes=INCIDENT_RESERVE_BYTES)
+    except FileNotFoundError:
+        return dict(status="missing", allocated_bytes=0, target_bytes=INCIDENT_RESERVE_BYTES)
+    except OSError:
+        return dict(status="unknown", allocated_bytes=0, target_bytes=INCIDENT_RESERVE_BYTES)
+
+
+def incident_reserve_lock(create=False):
+    import fcntl
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    if create:
+        flags |= os.O_CREAT
+    fd = os.open(STATE / INCIDENT_RESERVE_LOCK, flags, 0o600)
+    try:
+        if not incident_reserve_safe(os.fstat(fd)):
+            raise OSError("Unsafe emergency reserve lock.")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return os.fdopen(fd, "r+b")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def provision_incident_reserve(nodes):
+    """Optional maintenance: allocate only with abundant space; no dispatch."""
+    path = STATE / INCIDENT_RESERVE_NAME
+    try:
+        with incident_reserve_lock(create=True):
+            health = incident_storage_health(nodes)
+            status = incident_reserve_status()
+            if status["status"] == "ready":
+                return True
+            if (status["status"] not in ("missing", "partial")
+                    or health["status"] != "ready"
+                    or health["free_bytes"] < HISTORY_MIN_FREE_BYTES + INCIDENT_RESERVE_BYTES
+                    or (health["free_inodes"] is not None
+                        and health["free_inodes"] < HISTORY_MIN_FREE_INODES + 2)):
+                return False
+            if status["status"] == "partial":
+                path.unlink()
+                pending_sync(STATE)
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            try:
+                try:
+                    os.posix_fallocate(fd, 0, INCIDENT_RESERVE_BYTES)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                if incident_reserve_status()["status"] != "ready":
+                    raise OSError("Emergency reserve not fully allocated.")
+                pending_sync(STATE)
+                return True
+            except (OSError, AttributeError):
+                # A failed allocation is disposable, not a journal. The lock
+                # prevents concurrent legitimate reserve maintenance/release.
+                if incident_reserve_status()["status"] in ("partial", "ready"):
+                    path.unlink()
+                    pending_sync(STATE)
+                return False
+    except (OSError, ValueError):
+        return False
+
+
+def release_incident_reserve(nodes):
+    """Release only disposable capacity on byte pressure; never grant authority."""
+    health = incident_storage_health(nodes)
+    if (health["free_bytes"] is None
+            or health["free_bytes"] >= health["required_bytes"] + INCIDENT_RELEASE_MARGIN):
+        return False
+    try:
+        with incident_reserve_lock():
+            # Recheck under the cross-process nonblocking lock.
+            health = incident_storage_health(nodes)
+            if (health["free_bytes"] is None
+                    or health["free_bytes"] >= health["required_bytes"] + INCIDENT_RELEASE_MARGIN
+                    or incident_reserve_status()["status"] not in ("ready", "partial")):
+                return False
+            (STATE / INCIDENT_RESERVE_NAME).unlink()
+            pending_sync(STATE)
+        LOG.warning("Emergency incident capacity released; restore storage headroom before replenishment.")
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def incident_capacity_available(nodes):
     """Conservative pre-intent headroom check; never delete evidence or bypass."""
     return incident_storage_health(nodes)["status"] in ("ready", "low")
 
 
 def coordinator_reserve(config, nodes, operation_id, mode):
+    release_incident_reserve(nodes)
     if not incident_capacity_available(nodes):
         fail("Insufficient incident storage headroom; no shutdown sent. Preserve evidence and free space.")
     # Check all members under their target leases before publishing any intent.
@@ -2865,7 +3070,13 @@ def coordinator_recover(config, readings, clock, epoch, sample_started=None, blo
     This releases same-outage suppression, not unresolved evidence. Enrollment
     and both old/current feed dependencies must still match or recover.
     """
-    by_address=dict(readings)
+    # Both armed and disarmed monitor paths use this recovery authority.
+    # A delayed collection must break continuity, not establish utility
+    # recovery merely because its final response was successful.
+    fresh = (sample_started is None or
+             (type(sample_started) in (int, float) and math.isfinite(sample_started)
+              and 0 <= clock - sample_started <= max(25, config.get("poll", 5) * 3 + 10)))
+    by_address = dict(readings) if fresh else {}
     boot=coordinator_boot()
     for n in config.get("nodes",[]):
         r=coordinator_read(n["ip"])
@@ -2890,7 +3101,7 @@ def coordinator_recover(config, readings, clock, epoch, sample_started=None, blo
                 # A sample that began before orphan classification is not recovery evidence.
                 if sample_started is not None:
                     continue
-            if sample_started is not None and r["boot_id"]==boot and sample_started <= r["completed_mono"]:
+            if fresh and sample_started is not None and r["boot_id"]==boot and sample_started <= r["completed_mono"]:
                 continue
             # A crash after intent is ambiguous, but verified fresh utility
             # establishes a new outage boundary; its evidence remains on disk.
@@ -2946,7 +3157,7 @@ def automatic_units(config, members):
     return units
 
 
-def acquire_automatic_batch(config, targets, busy, worker=None):
+def acquire_automatic_batch(config, targets, busy, worker=None, replay_capture=None):
     """Lease every independent unit separately; preserve ordered stages.
 
     A busy peer cannot poison a same-stage independent unit. A deferred
@@ -2960,30 +3171,37 @@ def acquire_automatic_batch(config, targets, busy, worker=None):
     busy_stages = {effective_stage(config, n) for n in config["nodes"]
                    if n["ip"] in busy}
     remote_planned = any(not n.get("local") for n in targets)
+    admission_trace_start(replay_capture, config, targets, busy_stages, remote_planned)
     try:
         for stage, members in stage_batches(config, targets):
             if any(s < stage for s in busy_stages):
+                admission_trace_event(replay_capture, stage, [], "earlier-busy")
                 break
             if stage == 9 and (remote_planned or admitted):
+                admission_trace_event(replay_capture, stage, [], "controller-last")
                 break
             deferred = False
             for unit in automatic_units(config, members):
                 if (any(n["ip"] in busy for n in unit)
                         or (worker is not None and not worker.can_start(unit))):
+                    admission_trace_event(replay_capture, stage, unit, "busy-or-worker")
                     deferred = True
                     continue
                 acquired = acquire_targets(unit)
                 if acquired is None:
+                    admission_trace_event(replay_capture, stage, unit, "lease-unavailable")
                     deferred = True
                     continue
                 try:
                     coordinator_import_leased(config, unit)
                     if any(coordinator_blocked(n) for n in unit):
+                        admission_trace_event(replay_capture, stage, unit, "coordinator-held")
                         deferred = True
                         continue
                     locks.extend(acquired)
                     acquired = None
                     admitted.extend(unit)
+                    admission_trace_event(replay_capture, stage, unit, "admitted")
                 finally:
                     if acquired is not None:
                         release_targets(acquired)
@@ -2992,7 +3210,9 @@ def acquire_automatic_batch(config, targets, busy, worker=None):
                 # contended earlier stage. No intent written for deferred units.
                 break
         selected = {n["ip"] for n in admitted}
-        return [n for n in targets if n["ip"] in selected], locks
+        result = [n for n in targets if n["ip"] in selected]
+        admission_trace_finish(replay_capture, result)
+        return result, locks
     except BaseException:
         release_targets(locks)
         raise
@@ -3144,6 +3364,13 @@ def legacy_manual_candidates(addresses):
         result = scan_legacy_manual_candidates(addresses)
         if generation.fd is not None and generation.changed():
             fail("Legacy manual evidence changed during reconciliation; retry after it is stable.")
+    # Definite non-deliveries cannot seed a legacy latch. Treat a scan
+    # containing only those outcomes as negative, without discarding any
+    # accepted, uncertain, unknown or otherwise non-definite evidence.
+    # Reuse is still guarded by the same filesystem generation and leases.
+    result = {address: [item for item in entries
+                        if item[2].get("state") not in COORDINATOR_DEFINITE]
+              for address, entries in result.items()}
     if generation.fd is not None:
         if len(generation.clean) + len(result) > 64:
             generation.clean.clear()
@@ -3357,11 +3584,13 @@ def prune_automatic_journals(state, worker):
 
 
 def launch_automatic(state, record, targets, mark, dispatch, worker=None, *, config, busy=()):
+    release_incident_reserve(targets)
     if not incident_capacity_available(targets):
         LOG.error("Incident storage headroom exhausted; automatic shutdown deferred before intent. Administrative action required.")
         return
     planned = len(targets)
-    targets, locks = acquire_automatic_batch(config, targets, busy, worker)
+    admission_capture = {} if isinstance(record.get("observation"), dict) else None
+    targets, locks = acquire_automatic_batch(config, targets, busy, worker, replay_capture=admission_capture)
     if len(targets) != planned:
         LOG.warning("Automatic shutdown: %s admitted, %s deferred by lease or stage",
                     len(targets), planned-len(targets))
@@ -3373,6 +3602,10 @@ def launch_automatic(state, record, targets, mark, dispatch, worker=None, *, con
         import secrets
         record["attempts"] = {n["ip"]:record.get("attempts",{}).get(n["ip"],1) for n in targets}
         record["incident_id"] = secrets.token_hex(16)
+        try:
+            attach_admission_replay(record.get("observation"), admission_capture)
+        except Exception:
+            LOG.warning("Admission replay evidence unavailable")
         locks.append(operation_owner_acquire(record["incident_id"]))
         pending_begin("automatic", record["incident_id"])
         record["owner_instance"] = state.get("coordinator_epoch") or secrets.token_hex(16)
@@ -3425,6 +3658,9 @@ def run_manual_operation(config, nodes, kind, execute):
     # A single fixed manual journal is protected by the existing target leases
     # and a separate exclusive manual lock; never overwrite an active journal.
     import fcntl
+    release_incident_reserve(nodes)
+    if not incident_capacity_available(nodes):
+        fail("Insufficient incident storage headroom; no shutdown sent. Preserve evidence and free space.")
     with open(STATE / "manual-operation.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         reconcile_manual_history()
@@ -3500,6 +3736,7 @@ def recent_incident_detail(state, identity):
             return dict(incident_id=identity, at=record.get("at"),
                         reasons=record.get("reasons", []),
                         observation=record.get("observation"),
+                        delivery_replay=delivery_replay_evidence(record),
                         delivery={a: {k: item.get(k) for k in ("state", "attempt")}
                                   for a, item in record.get("delivery", {}).items()})
     fail("Incident is no longer in the recent history.")
@@ -3513,11 +3750,16 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
         # Stale collection intervals cannot establish fresh outage evidence.
         readings = [(address, None) for address, _ in readings]
     coordinator_recover(c, readings, clock, state.get("coordinator_epoch", "legacy"), sample_started, recovery_blocked)
-    targets, reasons, attempts, selected_groups, readings = scoped_plan(c, state, readings, clock, recovery_blocked)
+    replay_capture, planner_capture = {}, {}
+    targets, reasons, attempts, selected_groups, readings = scoped_plan(
+        c, state, readings, clock, recovery_blocked, replay_capture=replay_capture, planner_capture=planner_capture)
     scopes, cluster_scopes = state["node_scopes"], state["cluster_scopes"]
-    retained = retain_battery_cutoffs(c, state, readings, clock, sample_started, recovery_blocked)
+    battery_capture, clock_capture = {}, {}
+    retained = retain_battery_cutoffs(c, state, readings, clock, sample_started, recovery_blocked,
+                                      replay_capture=battery_capture, clock_capture=clock_capture)
     targets = coordinator_available(c, targets)
-    retained_stages = retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts)
+    stage_capture = {}
+    retained_stages = retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts, replay_capture=stage_capture)
     # Persist both limits before admission, even if every target is deferred.
     if sample_started is not None:
         save_state(state)
@@ -3533,6 +3775,11 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
                   decision_at=clock, clock_boot_id=state.get("clock_boot_id"), attempts=attempts)
     try:
         record["observation"] = incident_observation(c, readings, targets, clock, sample_started, retained, retained_stages)
+        attach_planner_trace(record["observation"], planner_capture, targets)
+        attach_stage_trace(record["observation"], stage_capture, targets)
+        attach_battery_replay(record["observation"], battery_capture, targets)
+        attach_clock_replay(record["observation"], clock_capture)
+        attach_decision_replay(record["observation"], targets, replay_capture)
     except Exception:
         # Diagnostic capture must not block otherwise authorized protection.
         LOG.warning("Decision observation unavailable; continuing with durable intent")
@@ -3814,10 +4061,16 @@ def operation_reconcile(path):
     retained; all other unfinished targets become explicitly uncertain.
     """
     record=operation_read(path)
-    if record.get("status")!="running" or operation_active(record):
-        return record
     identity=record.get("id")
     operation_owner_path(identity)
+    # Bind an archived journal to its filename before consulting its owner
+    # lease or rewriting any evidence, including terminal records.
+    if path.name not in ("manual-operation.json",
+                         "manual-operation-"+identity+".json",
+                         "automatic-operation-"+identity+".json"):
+        fail("Operation journal identity differs; evidence preserved.")
+    if record.get("status")!="running" or operation_active(record):
+        return record
     nodes=record.get("nodes")
     if not isinstance(nodes,dict) or not nodes or any(not isinstance(n,dict) for n in nodes.values()):
         fail("Invalid orphan operation inventory.")
@@ -4266,6 +4519,953 @@ def initialize_decision_clock(state, boot_id):
     state["clock_boot_id"] = boot_id
 # END MODULE decision.py
 
+# BEGIN MODULE historical_replay.py
+"""Bounded historical node-trigger replay, using the real decision kernel.
+
+Observations are evidence, never authorization. Do not reconstruct a dispatch,
+retry, cluster barrier, physical shutdown or deadline from these snapshots.
+"""
+import functools
+import hashlib
+import inspect
+import ipaddress
+import json
+import math
+
+REPLAY_SCHEMA = 1
+REPLAY_OBSERVATION_LIMIT = 24576
+REPLAY_INPUT_LIMIT = 16384
+REPLAY_POLICY_RANGES = {"poll": (5, 60), "charge": (1, 100), "runtime": (1, 120),
+                        "confirm": (2, 10), "loss_timeout": (0, 3600),
+                        "max_battery_seconds": (0, 86400), "recovery_seconds": (0, 3600)}
+REPLAY_HISTORY_FIELDS = ("battery_count", "threshold_count", "last_battery", "confirmed", "battery_since")
+REPLAY_READING_FIELDS = ("source", "battery_status", "seconds", "charge", "runtime")
+
+
+def replay_bytes(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+@functools.lru_cache(maxsize=1)
+def replay_kernel_id():
+    # Bound to the exact shared pure algorithm, not the application version.
+    functions = (validate_reading, evaluate, utility_reading, recovery_step, incident_step)
+    return hashlib.sha256("\n".join(inspect.getsource(fn) for fn in functions).encode()).hexdigest()
+
+
+def replay_address(address):
+    if not isinstance(address, str) or str(ipaddress.IPv4Address(address)) != address:
+        raise ValueError("Invalid replay IPv4 address.")
+    return address
+
+
+def replay_number(value, low, high):
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError("Invalid replay integer.")
+    return value
+
+
+def replay_time(value, optional=False):
+    if optional and value is None:
+        return None
+    if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 2**53:
+        raise ValueError("Invalid replay clock.")
+    return value
+
+
+def replay_scope_projection(state, addresses):
+    if not isinstance(state, dict) or not isinstance(state.get("history"), dict) or "sent" not in state:
+        raise ValueError("Invalid replay scope.")
+    # Only presence of a latch is consumed by incident_step. Never export the
+    # operation ID, authorization, enrollment ID or delivery metadata.
+    result = dict(history={}, sent=True if state["sent"] is not None else None)
+    for name in ("recovery_since", "recovery_last"):
+        if name in state:
+            result[name] = replay_time(state[name], optional=True)
+    if "recovery" in state:
+        result["recovery"] = replay_number(state["recovery"], 0, 2)
+    for address in addresses:
+        if address not in state["history"]:
+            continue
+        h = state["history"][address]
+        if not isinstance(h, dict):
+            raise ValueError("Invalid replay history.")
+        item = {}
+        for key in REPLAY_HISTORY_FIELDS:
+            if key not in h:
+                continue
+            val = h[key]
+            if key in ("battery_count", "threshold_count"):
+                item[key] = replay_number(val, 0, 2**53)
+            elif key == "confirmed":
+                if type(val) is not bool:
+                    raise ValueError("Invalid confirmed-outage marker.")
+                item[key] = val
+            else:
+                item[key] = replay_time(val, optional=True)
+        if not {"battery_count", "threshold_count", "last_battery", "confirmed"} <= set(item):
+            raise ValueError("Incomplete replay history.")
+        result["history"][address] = item
+    return result
+
+
+def capture_replay_input(policy, state, readings, clock, recovery_blocked):
+    if type(recovery_blocked) is not bool:
+        raise ValueError("Invalid replay recovery gate.")
+    clock = replay_time(clock)
+    if not isinstance(readings, list) or not 1 <= len(readings) <= 20:
+        raise ValueError("Invalid replay feed count.")
+    values, addresses = [], []
+    for address, reading in readings:
+        address = replay_address(address)
+        if address in addresses:
+            raise ValueError("Duplicate replay feed.")
+        addresses.append(address)
+        if reading is None:
+            data = None
+        else:
+            try:
+                validate_reading(reading)
+            except RuntimeError:
+                # A malformed non-null observation and a communication loss
+                # have different paths in evaluate; preserve the distinction
+                # without retaining arbitrary malformed input or credentials.
+                data = {}
+            else:
+                data = {k: reading[k] for k in REPLAY_READING_FIELDS}
+                replay_number(data["seconds"], 0, 2**53)
+        values.append([address, data])
+    p = {k: replay_number(policy.get(k, 0) if k in ("max_battery_seconds", "recovery_seconds") else policy[k], lo, hi)
+         for k, (lo, hi) in REPLAY_POLICY_RANGES.items()}
+    p["ups_policy"] = policy.get("ups_policy", "any")
+    if p["ups_policy"] not in ("any", "all"):
+        raise ValueError("Invalid replay dependency policy.")
+    p["_node_threshold_override"] = bool(policy.get("_node_threshold_override"))
+    overrides = {}
+    for item in policy.get("ups", []):
+        address = replay_address(item["ip"])
+        if address not in addresses:
+            continue
+        if address in overrides:
+            raise ValueError("Duplicate replay override.")
+        thresholds = item.get("thresholds", {})
+        if not isinstance(thresholds, dict):
+            raise ValueError("Invalid replay override.")
+        overrides[address] = {k: replay_number(v, *REPLAY_POLICY_RANGES[k])
+                              for k, v in thresholds.items() if k in ("charge", "runtime", "max_battery_seconds")}
+    p["ups"] = [{"ip": a, "thresholds": v} for a, v in overrides.items()]
+    data = dict(schema=REPLAY_SCHEMA, kernel=replay_kernel_id(), policy=p,
+                state=replay_scope_projection(state, addresses), readings=values,
+                clock=clock, recovery_blocked=recovery_blocked)
+    if len(replay_bytes(data)) > REPLAY_INPUT_LIMIT:
+        raise ValueError("Replay input exceeds limit.")
+    return data
+
+
+def capture_replay_result(snapshot, reasons, state):
+    if (not isinstance(reasons, list) or len(reasons) > 20
+            or any(not isinstance(x, str) or len(x) > 160 for x in reasons)):
+        raise ValueError("Invalid replay result.")
+    return dict(input=snapshot, expected=dict(reasons=list(reasons),
+        state=replay_scope_projection(state, [a for a, _ in snapshot["readings"]])))
+
+
+def replay_node_trigger(record):
+    # Clone through bounded JSON; caller input and historical evidence are
+    # never mutated. Replay accepts only the exact closed projection.
+    if len(replay_bytes(record)) > REPLAY_INPUT_LIMIT * 2:
+        raise ValueError("Replay record exceeds limit.")
+    if not isinstance(record, dict) or set(record) != {"input", "expected"}:
+        raise ValueError("Invalid replay record.")
+    data = json.loads(replay_bytes(record["input"]))
+    if not isinstance(data, dict) or data.get("schema") != REPLAY_SCHEMA or data.get("kernel") != replay_kernel_id():
+        raise ValueError("Historical decision kernel differs or is unavailable.")
+    normalized = capture_replay_input(data["policy"], data["state"], data["readings"],
+                                      data["clock"], data["recovery_blocked"])
+    if replay_bytes(normalized) != replay_bytes(data):
+        raise ValueError("Replay snapshot is not the closed historical projection.")
+    reasons = incident_step(data["policy"], data["state"], data["readings"], data["clock"],
+                            "cluster", data["recovery_blocked"], allow_latched=True)
+    actual = capture_replay_result(normalized, reasons, data["state"])["expected"]
+    return dict(match=replay_bytes(actual) == replay_bytes(record["expected"]),
+                reasons=actual["reasons"], recovery=actual["state"].get("recovery", 0),
+                latched=actual["state"]["sent"] is not None)
+
+
+def attach_decision_replay(observation, targets, captured):
+    # Prefer planned targets, and report omissions explicitly. Preserve the
+    # existing observation budget and never sacrifice the original evidence.
+    addresses = [n["ip"] for n in targets]
+    block = dict(schema=REPLAY_SCHEMA, scope="node-trigger-only", records={}, missing=list(addresses))
+    observation["decision_replay"] = block
+    if len(json.dumps(observation, allow_nan=False)) > REPLAY_OBSERVATION_LIMIT:
+        observation.pop("decision_replay", None)
+        return
+    for address in addresses:
+        if address not in captured:
+            continue
+        block["records"][address] = captured[address]
+        block["missing"].remove(address)
+        if len(json.dumps(observation, allow_nan=False)) > REPLAY_OBSERVATION_LIMIT:
+            del block["records"][address]
+            block["missing"].append(address)
+    block["missing"].sort()
+
+
+def replay_observation(observation):
+    if not isinstance(observation, dict) or len(json.dumps(observation, allow_nan=False)) > REPLAY_OBSERVATION_LIMIT:
+        raise ValueError("Invalid historical observation.")
+    planner = replay_planner_observation(observation)
+    stage = replay_stage_observation(observation)
+    battery = replay_battery_observation(observation)
+    clock = replay_clock_observation(observation)
+    admission = replay_admission_observation(observation)
+    block = observation.get("decision_replay")
+    if block is None:
+        return dict(scope="node-trigger-only", status="unavailable", results={}, missing=[], planner=planner, stage=stage, battery=battery, clock=clock, admission=admission)
+    if (not isinstance(block, dict) or set(block) != {"schema", "scope", "records", "missing"}
+            or type(block["schema"]) is not int or block["schema"] != REPLAY_SCHEMA
+            or block["scope"] != "node-trigger-only" or not isinstance(block["records"], dict)
+            or not isinstance(block["missing"], list) or len(block["records"]) + len(block["missing"]) > 32):
+        raise ValueError("Invalid historical replay envelope.")
+    missing = [replay_address(a) for a in block["missing"]]
+    if len(set(missing)) != len(missing) or set(missing) & set(block["records"]):
+        raise ValueError("Duplicate historical replay target.")
+    planned = observation.get("planned")
+    if not isinstance(planned, dict) or set(planned) != set(missing) | set(block["records"]):
+        raise ValueError("Historical replay targets differ from planned targets.")
+    results = {replay_address(a): replay_node_trigger(item) for a, item in block["records"].items()}
+    status = ("mismatch" if any(not item["match"] for item in results.values()) else
+              "partial" if missing else "matched")
+    return dict(scope="node-trigger-only", status=status, results=results, missing=missing, planner=planner, stage=stage, battery=battery, clock=clock, admission=admission)
+
+# Planner selection replay records exact inputs at the pure selection gates.
+# Runtime budget and readiness eligibility are observed inputs, not claims
+# that transport, durable admission or original retry evidence was replayed.
+def planner_node_choice(tripped, disabled, coordinated, latched, external_controller,
+                        retry_blocked, budget, retry_ok):
+    if not tripped or disabled:
+        return "none"
+    if latched and (coordinated or not external_controller or retry_blocked
+                    or budget is None or budget < 45 or not retry_ok):
+        return "hold"
+    if coordinated:
+        return "group"
+    return "retry" if latched else "native"
+
+
+def planner_group_choice(policy, state, triggered, member_latched, restored, blocked, clock):
+    if member_latched:
+        state["sent"] = True
+    if recovery_step(policy, state, restored and not blocked, clock):
+        state["sent"] = None
+    if triggered and state["sent"] is None:
+        return "select"
+    return "hold" if state["sent"] else "none"
+
+
+@functools.lru_cache(maxsize=1)
+def planner_kernel_id():
+    return hashlib.sha256("\n".join(inspect.getsource(fn) for fn in
+        (planner_node_choice, planner_group_choice, recovery_step)).encode()).hexdigest()
+
+
+def planner_recovery_state(state):
+    result = {"sent": None if state["sent"] is None else bool(state["sent"])}
+    if "recovery" in state:
+        result["recovery"] = replay_number(state["recovery"], 0, 2)
+    for key in ("recovery_since", "recovery_last"):
+        if key in state:
+            result[key] = replay_time(state[key], optional=True)
+    return result
+
+
+def planner_trace_node(address, group, inputs, choice):
+    if not isinstance(group, str) or group and not valid_cluster_name(group):
+        raise ValueError("Invalid planner cluster.")
+    if (not isinstance(inputs, list) or len(inputs) != 8
+            or any(type(inputs[i]) is not bool for i in (0, 1, 2, 3, 4, 5, 7))):
+        raise ValueError("Invalid planner selection gates.")
+    budget = inputs[6]
+    if budget is not None and (type(budget) not in (int, float) or not math.isfinite(budget)
+                               or not -2**53 <= budget <= 2**53):
+        raise ValueError("Invalid planner runtime budget.")
+    if inputs[2] and not group:
+        raise ValueError("Missing coordinated group.")
+    if choice not in ("none", "hold", "group", "retry", "native"):
+        raise ValueError("Invalid planner node choice.")
+    return dict(address=replay_address(address), group=group, inputs=list(inputs), choice=choice)
+
+
+def planner_trace_group(name, members, policy, before, restored, blocked, clock, choice):
+    if not valid_cluster_name(name) or not isinstance(members, list) or not 1 <= len(members) <= 32:
+        raise ValueError("Invalid planner group.")
+    members = [replay_address(a) for a in members]
+    if len(set(members)) != len(members) or type(restored) is not bool or type(blocked) is not bool:
+        raise ValueError("Invalid planner group gates.")
+    if choice not in ("select", "hold", "none"):
+        raise ValueError("Invalid planner group choice.")
+    return dict(name=name, members=members, policy={
+        "poll": replay_number(policy["poll"], 5, 60),
+        "recovery_seconds": replay_number(policy.get("recovery_seconds", 0), 0, 3600)},
+        before=planner_recovery_state(before), restored=restored, blocked=blocked,
+        clock=replay_time(clock), choice=choice)
+
+
+def record_planner_trace(capture, kind, factory):
+    if capture is not None and not capture.get("invalid"):
+        try:
+            capture.setdefault(kind, []).append(factory())
+        except Exception:
+            capture["invalid"] = True
+
+
+def finish_planner_trace(capture, targets, attempts, groups):
+    if capture is None or capture.get("invalid"):
+        return
+    try:
+        capture.update(schema=1, kernel=planner_kernel_id(),
+                       expected=dict(targets=[n["ip"] for n in targets],
+                                     attempts=dict(attempts), groups=list(groups)))
+        capture.setdefault("groups", [])
+        capture.setdefault("nodes", [])
+        if len(replay_bytes(capture)) > REPLAY_OBSERVATION_LIMIT:
+            capture.clear()
+            capture["invalid"] = True
+    except Exception:
+        capture.clear()
+        capture["invalid"] = True
+
+
+def replay_planner_trace(trace):
+    if (not isinstance(trace, dict) or set(trace) != {"schema", "kernel", "nodes", "groups", "expected"}
+            or type(trace["schema"]) is not int or trace["schema"] != 1
+            or trace["kernel"] != planner_kernel_id()
+            or not isinstance(trace["nodes"], list) or not 1 <= len(trace["nodes"]) <= 32
+            or not isinstance(trace["groups"], list) or len(trace["groups"]) > 32
+            or len(replay_bytes(trace)) > REPLAY_OBSERVATION_LIMIT):
+        raise ValueError("Invalid or incompatible planner trace.")
+    targets, attempts, selected = [], {}, []
+    nodes, triggered, mismatches = {}, set(), []
+    for row in trace["nodes"]:
+        item = planner_trace_node(row["address"], row["group"], row["inputs"], row["choice"])
+        if replay_bytes(item) != replay_bytes(row) or item["address"] in nodes:
+            raise ValueError("Invalid or duplicate planner node.")
+        address, group, inputs = item["address"], item["group"], item["inputs"]
+        nodes[address] = item
+        choice = planner_node_choice(*inputs)
+        if choice != item["choice"]:
+            mismatches.append(address)
+        if choice == "group":
+            triggered.add(group)
+        elif choice in ("native", "retry"):
+            targets.append(address)
+            if choice == "retry":
+                attempts[address] = 2
+    seen = set()
+    for row in trace["groups"]:
+        item = planner_trace_group(row["name"], row["members"], row["policy"], row["before"],
+                                   row["restored"], row["blocked"], row["clock"], row["choice"])
+        name = item["name"]
+        if replay_bytes(item) != replay_bytes(row) or name in seen:
+            raise ValueError("Invalid or duplicate planner group.")
+        seen.add(name)
+        members = [a for a, node in nodes.items() if node["group"] == name and node["inputs"][2]]
+        if members != item["members"]:
+            raise ValueError("Incomplete coordinated planner group.")
+        choice = planner_group_choice(item["policy"], dict(item["before"]), name in triggered,
+                                      any(nodes[a]["inputs"][3] for a in members),
+                                      item["restored"], item["blocked"], item["clock"])
+        if choice != item["choice"]:
+            mismatches.append(name)
+        if choice == "select":
+            targets.extend(members)
+            selected.append(name)
+    if seen != {n["group"] for n in nodes.values() if n["inputs"][2]}:
+        raise ValueError("Missing coordinated group decision.")
+    actual = dict(targets=targets, attempts=attempts, groups=selected)
+    return dict(scope="planner-selection-with-recorded-retry-gates",
+                match=not mismatches and replay_bytes(actual) == replay_bytes(trace["expected"]),
+                actual=actual, mismatches=mismatches)
+
+
+def attach_planner_trace(observation, capture, available):
+    if not capture or capture.get("invalid"):
+        return
+    # The planner targets precede coordinator availability filtering; store the
+    # actual post-filter addresses separately, never simulate live leases.
+    block = dict(trace=capture, available=[n["ip"] for n in available])
+    observation["planner_replay"] = block
+    if len(json.dumps(observation, allow_nan=False)) > REPLAY_OBSERVATION_LIMIT:
+        observation.pop("planner_replay", None)
+
+
+def replay_planner_observation(observation):
+    block = observation.get("planner_replay")
+    if block is None:
+        return dict(scope="planner-selection-with-recorded-retry-gates", status="unavailable")
+    if not isinstance(block, dict) or set(block) != {"trace", "available"} or not isinstance(block["available"], list):
+        raise ValueError("Invalid planner observation envelope.")
+    result = replay_planner_trace(block["trace"])
+    available = [replay_address(a) for a in block["available"]]
+    planned = observation.get("planned")
+    if (not isinstance(planned, dict) or len(set(available)) != len(available)
+            or set(available) != set(planned)
+            or not set(available) <= set(block["trace"]["expected"]["targets"])):
+        raise ValueError("Planner availability evidence differs from observation.")
+    result["available_after_coordinator"] = available
+    result["status"] = "matched" if result["match"] else "mismatch"
+    return result
+
+# Exact arithmetic replay of initial and retained stage allocations.
+# Battery estimates entering this gate are recorded, not re-derived.
+STAGE_RECORD_FIELDS = ("cutoff", "positive_cutoff", "stage_cutoff", "retry_stage_cutoff")
+
+
+def stage_number(value, optional=False):
+    # Reboot rebasing can legitimately leave a negative expired cutoff.
+    if value is None and optional:
+        return None
+    if type(value) not in (int, float) or not math.isfinite(value) or not -2**53 <= value <= 2**53:
+        raise ValueError("Invalid historical deadline.")
+    return value
+
+
+def stage_record_projection(record):
+    if not isinstance(record, dict):
+        raise ValueError("Invalid stage record.")
+    out = {key: stage_number(record[key], optional=True) for key in STAGE_RECORD_FIELDS if key in record}
+    if "positive_estimate" in record:
+        if type(record["positive_estimate"]) is not bool:
+            raise ValueError("Invalid positive estimate flag.")
+        out["positive_estimate"] = record["positive_estimate"]
+    return out
+
+
+@functools.lru_cache(maxsize=1)
+def stage_replay_kernel_id():
+    return hashlib.sha256((str(POWEROFF_WINDOW) + "\n" + inspect.getsource(allocate_stage_record)).encode()).hexdigest()
+
+
+def stage_trace_row(address, stage, window, allocated, own_window, attempt, clock, before, after, result):
+    stage = replay_number(stage, 1, 9)
+    window = replay_number(window, POWEROFF_WINDOW, 240 + POWEROFF_WINDOW)
+    allocated = replay_number(allocated, 0, 9 * (240 + POWEROFF_WINDOW))
+    own_window = replay_number(own_window, POWEROFF_WINDOW, window)
+    if own_window not in (POWEROFF_WINDOW, window):
+        raise ValueError("Invalid individual stage window.")
+    attempt = replay_number(attempt, 1, 2)
+    return dict(address=replay_address(address), stage=stage, window=window, allocated=allocated,
+                own_window=own_window, attempt=attempt, clock=replay_time(clock),
+                before=stage_record_projection(before), after=stage_record_projection(after),
+                result=stage_number(result))
+
+
+def record_stage_trace(capture, *args):
+    if capture.get("invalid"):
+        return
+    try:
+        capture.setdefault("rows", []).append(stage_trace_row(*args))
+        if len(capture["rows"]) > 32:
+            raise ValueError("Too many stage replay rows.")
+        capture["kernel"] = stage_replay_kernel_id()
+    except Exception:
+        capture.clear()
+        capture["invalid"] = True
+
+
+def attach_stage_trace(observation, capture, targets):
+    if not capture or capture.get("invalid") or not capture.get("rows"):
+        return
+    if {row["address"] for row in capture["rows"]} != {n["ip"] for n in targets}:
+        return
+    observation["stage_replay"] = dict(schema=1, kernel=capture["kernel"], rows=capture["rows"])
+    if len(json.dumps(observation, allow_nan=False)) > REPLAY_OBSERVATION_LIMIT:
+        observation.pop("stage_replay", None)
+
+
+def replay_stage_observation(observation):
+    block = observation.get("stage_replay")
+    if block is None:
+        return dict(scope="stage-allocation-with-recorded-battery-cutoffs", status="unavailable")
+    if (not isinstance(block, dict) or set(block) != {"schema", "kernel", "rows"}
+            or type(block["schema"]) is not int or block["schema"] != 1
+            or block["kernel"] != stage_replay_kernel_id()
+            or not isinstance(block["rows"], list) or not 1 <= len(block["rows"]) <= 32):
+        raise ValueError("Invalid or incompatible stage replay.")
+    results = {}
+    prior_stage, prior_window, allocated, clock = 0, 0, 0, None
+    for row in block["rows"]:
+        item = stage_trace_row(row["address"], row["stage"], row["window"], row["allocated"],
+                               row["own_window"], row["attempt"], row["clock"], row["before"],
+                               row["after"], row["result"])
+        if replay_bytes(row) != replay_bytes(item) or item["address"] in results:
+            raise ValueError("Invalid or duplicate stage replay row.")
+        if item["stage"] < prior_stage or (clock is not None and clock != item["clock"]):
+            raise ValueError("Invalid historical stage order or clock.")
+        clock = item["clock"]
+        if item["stage"] != prior_stage:
+            allocated += prior_window
+            prior_stage, prior_window = item["stage"], item["window"]
+        if item["window"] != prior_window or item["allocated"] != allocated:
+            raise ValueError("Invalid cumulative historical stage allocation.")
+        rec = dict(item["before"])
+        actual = allocate_stage_record(rec, clock, allocated, item["own_window"], item["attempt"])
+        match = replay_bytes(rec) == replay_bytes(item["after"]) and actual == item["result"]
+        results[item["address"]] = dict(match=match, cutoff=actual, offset_seconds=actual-clock,
+                                        retained="stage_cutoff" in item["before"], attempt=item["attempt"])
+    if set(results) != set(observation.get("planned", {})):
+        raise ValueError("Stage replay targets differ from observation.")
+    return dict(scope="stage-allocation-with-recorded-battery-cutoffs",
+                status="matched" if all(r["match"] for r in results.values()) else "mismatch",
+                results=results)
+
+# Replay one per-node retention step after clock checkpoint/rebase. Keep
+# exact floats, historical feed membership and epoch equality without IDs.
+BATTERY_REPLAY_EPOCH = "current"
+
+
+def battery_recovery_projection(record, epoch):
+    out = {}
+    if "recovery" in record:
+        out["recovery"] = replay_number(record["recovery"], 0, 2)
+    for key in ("recovery_since", "recovery_last"):
+        if key in record:
+            out[key] = stage_number(record[key], optional=True)
+    if "recovery_epoch" in record:
+        out["recovery_epoch"] = BATTERY_REPLAY_EPOCH if record["recovery_epoch"] == epoch else "previous"
+    elif epoch is None:
+        # Missing and None are equivalent in the actual retention algorithm.
+        out["recovery_epoch"] = BATTERY_REPLAY_EPOCH
+    return out
+
+
+def battery_addresses(values):
+    if not isinstance(values, (list, tuple, set)) or not 1 <= len(values) <= 64:
+        raise ValueError("Invalid battery replay feed inventory.")
+    values = [replay_address(a) for a in values]
+    if len(set(values)) != len(values):
+        raise ValueError("Duplicate battery replay feed.")
+    return sorted(values)
+
+
+def battery_record_projection(record, epoch):
+    if record is None:
+        return None
+    out = stage_record_projection(record)
+    out.update(battery_recovery_projection(record, epoch))
+    out["feeds"] = battery_addresses(record["feeds"])
+    if "feed_cutoffs" in record:
+        items = record["feed_cutoffs"]
+        if not isinstance(items, dict) or len(items) > 64:
+            raise ValueError("Invalid retained feed records.")
+        out["feed_cutoffs"] = {}
+        for address, item in items.items():
+            projected = dict(cutoff=stage_number(item["cutoff"]))
+            if "zero_only" in item:
+                if type(item["zero_only"]) is not bool:
+                    raise ValueError("Invalid zero-only flag.")
+                projected["zero_only"] = item["zero_only"]
+            projected.update(battery_recovery_projection(item, epoch))
+            out["feed_cutoffs"][replay_address(address)] = projected
+    return out
+
+
+@functools.lru_cache(maxsize=1)
+def battery_replay_kernel_id():
+    return hashlib.sha256("\n".join(inspect.getsource(fn) for fn in
+        (update_battery_record, recovery_step, validate_reading, utility_reading)).encode()).hexdigest()
+
+
+def battery_replay_input(c, rules, rec, assigned, feeds, by_address, clock, sampled, blocked, epoch):
+    assigned, feeds = battery_addresses(assigned), battery_addresses(feeds)
+    if len(assigned) > 20 or not set(assigned) <= set(feeds):
+        raise ValueError("Invalid assigned battery replay feeds.")
+    if type(blocked) is not bool or rules.get("ups_policy", "any") not in ("any", "all"):
+        raise ValueError("Invalid battery replay policy.")
+    clock, sampled = replay_time(clock), replay_time(sampled)
+    policy = dict(poll=replay_number(c["poll"], 5, 60),
+                  recovery_seconds=replay_number(c.get("recovery_seconds", 0), 0, 3600),
+                  ups_policy=rules.get("ups_policy", "any"))
+    if not 0 <= clock-sampled <= max(25, policy["poll"]*3+10):
+        raise ValueError("Battery replay requires a fresh original sample.")
+    readings = {}
+    for address in feeds:
+        try:
+            reading = validate_reading(by_address.get(address))
+        except RuntimeError:
+            readings[address] = None
+        else:
+            readings[address] = {key: reading[key] for key in REPLAY_READING_FIELDS}
+            replay_number(readings[address]["seconds"], 0, 2**53)
+    result = dict(schema=1, kernel=battery_replay_kernel_id(), policy=policy,
+                  before=battery_record_projection(rec, epoch), assigned=assigned, feeds=feeds,
+                  readings=readings, clock=clock, sampled=sampled, blocked=blocked)
+    if len(replay_bytes(result)) > REPLAY_INPUT_LIMIT:
+        raise ValueError("Battery replay input exceeds limit.")
+    return result
+
+
+def attach_battery_replay(observation, captured, targets):
+    addresses = [n["ip"] for n in targets]
+    block = dict(schema=1, scope="post-checkpoint-battery-retention", records={}, missing=addresses[:])
+    observation["battery_replay"] = block
+    if len(json.dumps(observation, allow_nan=False)) > REPLAY_OBSERVATION_LIMIT:
+        observation.pop("battery_replay", None)
+        return
+    for address in addresses:
+        if address not in captured:
+            continue
+        block["records"][address] = captured[address]
+        block["missing"].remove(address)
+        if len(json.dumps(observation, allow_nan=False)) > REPLAY_OBSERVATION_LIMIT:
+            del block["records"][address]
+            block["missing"].append(address)
+    block["missing"].sort()
+
+
+def replay_battery_record(record):
+    if not isinstance(record, dict) or set(record) != {"input", "expected"}:
+        raise ValueError("Invalid battery replay record.")
+    d = json.loads(replay_bytes(record["input"]))
+    if not isinstance(d, dict) or d.get("schema") != 1 or d.get("kernel") != battery_replay_kernel_id():
+        raise ValueError("Historical battery kernel differs or is unavailable.")
+    policy = d["policy"]
+    normalized = battery_replay_input(policy, policy, d["before"], d["assigned"], d["feeds"], d["readings"],
+                                      d["clock"], d["sampled"], d["blocked"], BATTERY_REPLAY_EPOCH)
+    if replay_bytes(normalized) != replay_bytes(d):
+        raise ValueError("Invalid battery replay projection.")
+    actual = update_battery_record(policy, policy, d["before"], set(d["assigned"]), set(d["feeds"]),
+                                   d["readings"], d["clock"], d["sampled"], d["blocked"], BATTERY_REPLAY_EPOCH)
+    expected = record["expected"]
+    if replay_bytes(battery_record_projection(expected, BATTERY_REPLAY_EPOCH)) != replay_bytes(expected):
+        raise ValueError("Invalid expected battery state.")
+    projected = battery_record_projection(actual, BATTERY_REPLAY_EPOCH)
+    return dict(match=replay_bytes(projected) == replay_bytes(expected),
+                cutoff=projected.get("cutoff") if projected else None,
+                positive_cutoff=projected.get("positive_cutoff") if projected else None,
+                recovered=projected is None)
+
+
+def replay_battery_observation(observation):
+    block = observation.get("battery_replay")
+    scope = "post-checkpoint-battery-retention"
+    if block is None:
+        return dict(scope=scope, status="unavailable", results={}, missing=[])
+    if (not isinstance(block, dict) or set(block) != {"schema", "scope", "records", "missing"}
+            or type(block["schema"]) is not int or block["schema"] != 1 or block["scope"] != scope
+            or not isinstance(block["records"], dict) or not isinstance(block["missing"], list)
+            or len(block["records"])+len(block["missing"]) > 32):
+        raise ValueError("Invalid battery replay envelope.")
+    missing = [replay_address(a) for a in block["missing"]]
+    if len(set(missing)) != len(missing) or set(missing) & set(block["records"]):
+        raise ValueError("Duplicate battery replay targets.")
+    if set(observation.get("planned", {})) != set(missing) | set(block["records"]):
+        raise ValueError("Battery replay targets differ from observation.")
+    results = {replay_address(a): replay_battery_record(item) for a, item in block["records"].items()}
+    status = ("mismatch" if any(not r["match"] for r in results.values()) else
+              "partial" if missing else "matched")
+    return dict(scope=scope, status=status, results=results, missing=missing)
+
+# Checkpoint replay retains equality relationships rather than real boot IDs.
+CLOCK_REPLAY_BOOT = "current-boot"
+
+
+def clock_boot_alias(value, boot, old):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value or len(value) > 128:
+        raise ValueError("Invalid historical boot identity.")
+    if value == boot:
+        return CLOCK_REPLAY_BOOT
+    if value == old:
+        return "previous-boot"
+    return "other-boot"
+
+
+def clock_state_projection(state, boot, old, epoch):
+    if not isinstance(state, dict):
+        raise ValueError("Invalid clock checkpoint state.")
+    records = state.get("battery_cutoffs", {})
+    if not isinstance(records, dict) or len(records) > 32:
+        raise ValueError("Too many retained clock records.")
+    projected = dict(battery_cutoffs={replay_address(a): battery_record_projection(rec, epoch)
+                                    for a, rec in records.items()})
+    if any(rec is None for rec in projected["battery_cutoffs"].values()):
+        raise ValueError("Invalid retained clock record.")
+    if "battery_cutoff_boot" in state:
+        projected["battery_cutoff_boot"] = clock_boot_alias(state["battery_cutoff_boot"], boot, old)
+    if "battery_cutoff_checkpoint" in state:
+        prior = state["battery_cutoff_checkpoint"]
+        if not isinstance(prior, dict):
+            raise ValueError("Invalid prior clock checkpoint.")
+        item = {}
+        if "boot" in prior:
+            item["boot"] = clock_boot_alias(prior["boot"], boot, old)
+        for key in ("mono", "wall"):
+            if key in prior:
+                item[key] = stage_number(prior[key], optional=True)
+        if "reliable" in prior:
+            if type(prior["reliable"]) is not bool:
+                raise ValueError("Invalid clock reliability.")
+            item["reliable"] = prior["reliable"]
+        projected["battery_cutoff_checkpoint"] = item
+    return projected
+
+
+@functools.lru_cache(maxsize=1)
+def clock_replay_kernel_id():
+    return hashlib.sha256(inspect.getsource(checkpoint_battery_clock).encode()).hexdigest()
+
+
+def clock_replay_input(c, state, boot, clock, wall):
+    if not isinstance(boot, str) or not boot:
+        raise ValueError("Missing current boot identity.")
+    old = state.get("battery_cutoff_boot")
+    before = clock_state_projection(state, boot, old, state.get("coordinator_epoch"))
+    snapshot = dict(schema=1, kernel=clock_replay_kernel_id(),
+                    policy={"poll": replay_number(c["poll"], 5, 60)},
+                    clock=replay_time(clock), wall=stage_number(wall), before=before)
+    if len(replay_bytes(snapshot)) > REPLAY_INPUT_LIMIT:
+        raise ValueError("Clock replay input exceeds limit.")
+    return snapshot
+
+
+def attach_clock_replay(observation, captured):
+    if not captured:
+        return
+    observation["clock_replay"] = captured
+    if len(json.dumps(observation, allow_nan=False)) > REPLAY_OBSERVATION_LIMIT:
+        observation.pop("clock_replay", None)
+
+
+def replay_clock_observation(observation):
+    scope = "battery-clock-checkpoint"
+    block = observation.get("clock_replay")
+    if block is None:
+        return dict(scope=scope, status="unavailable")
+    if not isinstance(block, dict) or set(block) != {"input", "expected"}:
+        raise ValueError("Invalid historical clock envelope.")
+    d = json.loads(replay_bytes(block["input"]))
+    if not isinstance(d, dict) or d.get("schema") != 1 or d.get("kernel") != clock_replay_kernel_id():
+        raise ValueError("Historical checkpoint kernel differs or is unavailable.")
+    before = d["before"]
+    old = before.get("battery_cutoff_boot")
+    if old not in (None, CLOCK_REPLAY_BOOT, "previous-boot"):
+        raise ValueError("Invalid prior boot alias.")
+    state = dict(before, coordinator_epoch=BATTERY_REPLAY_EPOCH)
+    canonical = clock_replay_input(d["policy"], state, CLOCK_REPLAY_BOOT, d["clock"], d["wall"])
+    if replay_bytes(canonical) != replay_bytes(d):
+        raise ValueError("Invalid clock replay projection.")
+    checkpoint_battery_clock(d["policy"], state, CLOCK_REPLAY_BOOT, d["clock"], d["wall"])
+    actual = clock_state_projection(state, CLOCK_REPLAY_BOOT, old, BATTERY_REPLAY_EPOCH)
+    matched = replay_bytes(actual) == replay_bytes(block["expected"])
+    return dict(scope=scope, status="matched" if matched else "mismatch",
+                reboot=old not in (None, CLOCK_REPLAY_BOOT),
+                reliable=actual["battery_cutoff_checkpoint"]["reliable"],
+                cutoffs={a: {k: rec.get(k) for k in STAGE_RECORD_FIELDS}
+                         for a, rec in actual["battery_cutoffs"].items()})
+
+# Recorded gate outcomes, never a replay of locks or network operations.
+ADMISSION_UNIT_OUTCOMES = ("busy-or-worker", "lease-unavailable", "coordinator-held", "admitted")
+ADMISSION_STOP_OUTCOMES = ("earlier-busy", "controller-last")
+
+
+def admission_trace_start(capture, config, targets, busy_stages, remote_planned):
+    if capture is None:
+        return
+    try:
+        capture.update(schema=1, targets=[replay_address(n["ip"]) for n in targets],
+                       busy_stages=sorted(busy_stages), remote_planned=bool(remote_planned),
+                       stages=[dict(stage=stage, units=[[replay_address(n["ip"]) for n in unit]
+                                    for unit in automatic_units(config, members)])
+                               for stage, members in stage_batches(config, targets)], events=[])
+    except Exception:
+        capture.clear()
+        capture["invalid"] = True
+
+
+def admission_trace_event(capture, stage, unit, outcome):
+    if capture is None or capture.get("invalid"):
+        return
+    try:
+        capture["events"].append(dict(stage=stage, members=[replay_address(n["ip"]) for n in unit],
+                                      outcome=outcome))
+        if len(capture["events"]) > 33:
+            raise ValueError("Admission trace exceeds bound.")
+    except Exception:
+        capture.clear()
+        capture["invalid"] = True
+
+
+def admission_trace_finish(capture, admitted):
+    if capture is None or capture.get("invalid"):
+        return
+    try:
+        capture["expected"] = [replay_address(n["ip"]) for n in admitted]
+        if len(replay_bytes(capture)) > 8192:
+            raise ValueError("Admission trace exceeds bound.")
+    except Exception:
+        capture.clear()
+        capture["invalid"] = True
+
+
+def attach_admission_replay(observation, capture):
+    if not isinstance(observation, dict) or not capture or capture.get("invalid"):
+        return
+    observation["admission_replay"] = capture
+    if len(json.dumps(observation, allow_nan=False)) > REPLAY_OBSERVATION_LIMIT:
+        observation.pop("admission_replay", None)
+
+
+def replay_admission_observation(observation):
+    scope = "admission-with-recorded-external-gates"
+    block = observation.get("admission_replay")
+    if block is None:
+        return dict(scope=scope, status="unavailable")
+    if (not isinstance(block, dict) or set(block) != {"schema", "targets", "busy_stages",
+            "remote_planned", "stages", "events", "expected"}
+            or type(block["schema"]) is not int or block["schema"] != 1
+            or type(block["remote_planned"]) is not bool or len(replay_bytes(block)) > 8192):
+        raise ValueError("Invalid admission replay envelope.")
+    def addresses(values):
+        if not isinstance(values, list) or len(values) > 32:
+            raise ValueError("Invalid admission address list.")
+        values = [replay_address(a) for a in values]
+        if len(set(values)) != len(values):
+            raise ValueError("Duplicate admission address.")
+        return values
+    targets = addresses(block["targets"])
+    expected = addresses(block["expected"])
+    if not targets or set(targets) != set(observation.get("planned", {})) or not set(expected) <= set(targets):
+        raise ValueError("Admission targets differ from observation.")
+    busy = block["busy_stages"]
+    if (not isinstance(busy, list) or len(busy) > 9
+            or any(type(s) is not int or not 1 <= s <= 9 for s in busy)
+            or sorted(set(busy)) != busy):
+        raise ValueError("Invalid busy stage inventory.")
+    stages, events = block["stages"], block["events"]
+    if not isinstance(stages, list) or not 1 <= len(stages) <= 9 or not isinstance(events, list) or len(events) > 33:
+        raise ValueError("Invalid admission trace dimensions.")
+    seen, prior_stage = [], 0
+    for spec in stages:
+        if not isinstance(spec, dict) or set(spec) != {"stage", "units"}:
+            raise ValueError("Invalid admission stage.")
+        stage = replay_number(spec["stage"], 1, 9)
+        if stage <= prior_stage or not isinstance(spec["units"], list) or not 1 <= len(spec["units"]) <= 32:
+            raise ValueError("Invalid admission stage order.")
+        prior_stage = stage
+        for unit in spec["units"]:
+            unit = addresses(unit)
+            if not unit:
+                raise ValueError("Empty admission unit.")
+            seen.extend(unit)
+    if len(seen) != len(targets) or set(seen) != set(targets):
+        raise ValueError("Admission unit inventory differs.")
+    if block["remote_planned"] != any(s["stage"] != 9 for s in stages):
+        raise ValueError("Invalid controller-last gate.")
+    selected, index = set(), 0
+    def event(stage, members, allowed):
+        nonlocal index
+        if index >= len(events):
+            raise ValueError("Incomplete admission trace.")
+        row = events[index]
+        index += 1
+        if (not isinstance(row, dict) or set(row) != {"stage", "members", "outcome"}
+                or row["stage"] != stage or row["members"] != members or row["outcome"] not in allowed):
+            raise ValueError("Admission gate order or outcome differs.")
+        return row["outcome"]
+    for spec in stages:
+        stage = spec["stage"]
+        if any(s < stage for s in busy):
+            event(stage, [], ("earlier-busy",))
+            break
+        if stage == 9 and (block["remote_planned"] or selected):
+            event(stage, [], ("controller-last",))
+            break
+        deferred = False
+        for unit in spec["units"]:
+            outcome = event(stage, unit, ADMISSION_UNIT_OUTCOMES)
+            if outcome == "admitted":
+                selected.update(unit)
+            else:
+                deferred = True
+        if deferred:
+            break
+    if index != len(events):
+        raise ValueError("Unexpected admission events after stage hold.")
+    actual = [a for a in targets if a in selected]
+    return dict(scope=scope, status="matched" if actual == expected else "mismatch",
+                admitted=actual, deferred=[a for a in targets if a not in selected], events=events)
+
+
+# Replay delivery classification from bounded closed categories. No raw SSH
+# text, receiver enrollment identity or physical shutdown claim is exported.
+DELIVERY_REPLAY_STATES = ("accepted", "readiness_failed", "not_sent", "expired",
+                          "preflight_failed", "guest_barrier_failed", "uncertain", "dispatching")
+
+
+def delivery_replay_evidence(record):
+    try:
+        delivery = record.get("delivery", {})
+        if not isinstance(delivery, dict) or not 1 <= len(delivery) <= 32:
+            return None
+        results = record.get("results")
+        answers = {}
+        if isinstance(results, (list, tuple)):
+            for item in results:
+                if isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[0], str) and item[0] in delivery:
+                    count, category = answers.get(item[0], (0, "uncertain"))
+                    answers[item[0]] = (min(2, count+1), delivery_status(item[1]) if count == 0 else "uncertain")
+        rows = {}
+        for address, target in delivery.items():
+            state = target["state"]
+            if state not in DELIVERY_REPLAY_STATES:
+                raise ValueError("Unknown delivery state.")
+            count, category = answers.get(address, (0, "uncertain"))
+            rows[replay_address(address)] = dict(answer_count=count, category=category,
+                recorded_state=state, attempt=replay_number(target["attempt"], 1, 2))
+        return dict(schema=1, rows=rows)
+    except Exception:
+        return None
+
+
+def replay_delivery_evidence(evidence, delivery=None, admission=None):
+    scope = "recorded-delivery-classification"
+    if evidence is None:
+        return dict(scope=scope, status="unavailable")
+    if (not isinstance(evidence, dict) or set(evidence) != {"schema", "rows"}
+            or type(evidence["schema"]) is not int or evidence["schema"] != 1
+            or not isinstance(evidence["rows"], dict) or not 1 <= len(evidence["rows"]) <= 32):
+        raise ValueError("Invalid delivery replay envelope.")
+    results = {}
+    for address, row in evidence["rows"].items():
+        replay_address(address)
+        if (not isinstance(row, dict) or set(row) != {"answer_count", "category", "recorded_state", "attempt"}
+                or row["category"] not in DELIVERY_REPLAY_STATES[:-1] or row["recorded_state"] not in DELIVERY_REPLAY_STATES):
+            raise ValueError("Invalid delivery replay row.")
+        count = replay_number(row["answer_count"], 0, 2)
+        attempt = replay_number(row["attempt"], 1, 2)
+        if count != 1 and row["category"] != "uncertain":
+            raise ValueError("Nonunique answer cannot supply delivery evidence.")
+        recorded = row["recorded_state"]
+        actual = row["category"] if count == 1 else "uncertain"
+        match = recorded == actual if recorded != "dispatching" else None
+        if delivery is not None:
+            item = delivery.get(address, {})
+            if item.get("state") != recorded or item.get("attempt") != attempt:
+                match = False
+        results[address] = dict(state=actual, recorded=recorded, attempt=attempt,
+                                match=match, physical_poweroff_verified=False)
+    if delivery is not None and set(delivery) != set(results):
+        raise ValueError("Delivery targets differ from record.")
+    if admission and admission.get("status") == "matched" and set(admission["admitted"]) != set(results):
+        raise ValueError("Delivery targets differ from admitted targets.")
+    status = ("mismatch" if any(r["match"] is False for r in results.values()) else
+              "pending" if any(r["match"] is None for r in results.values()) else "matched")
+    return dict(scope=scope, status=status, results=results)
+# END MODULE historical_replay.py
+
 
 # BEGIN MODULE state.py
 import json
@@ -4412,7 +5612,7 @@ def simulation_report(policy, scenario, charge=25, runtime=8):
 
 
 # BEGIN MODULE scoped_planner.py
-def scoped_plan(c, state, readings, clock, recovery_blocked=False):
+def scoped_plan(c, state, readings, clock, recovery_blocked=False, replay_capture=None, planner_capture=None):
     # Independent durable intent per address; prior global intent is inherited
     # conservatively. Reconfiguration/restart never clears an unrecovered latch.
     by_address = dict(readings)
@@ -4441,25 +5641,44 @@ def scoped_plan(c, state, readings, clock, recovery_blocked=False):
                       authorization=authorization, retry_blocked=True)
         policy, selected = node_policy(c, n)
         relevant = [(a, r) for a, r in readings if not selected or a in selected]
+        snapshot = None
+        if replay_capture is not None:
+            try:
+                snapshot = capture_replay_input(policy, ns, relevant, clock, blocked(address))
+            except Exception:
+                # Diagnostic capture must never change the decision path.
+                pass
         trips = incident_step(policy, ns, relevant, clock, "cluster", blocked(address), allow_latched=True)
-        if not trips or n.get("policy_mode", "global") == "disabled":
-            continue
+        if snapshot is not None:
+            try:
+                replay_capture[address] = capture_replay_result(snapshot, trips, ns)
+            except Exception:
+                pass
+        disabled = n.get("policy_mode", "global") == "disabled"
         name = n.get("cluster", "")
         coordinated = bool(name and cluster_mode(c, name) == "coordinated")
-        if ns["sent"] is not None:
-            # Do not replay a coordinated guest operation or a local-controller
-            # sequence. Extra native retries require fresh battery evidence,
-            # enough reserve, the original enrollment, and an exact recorded
-            # pre-POWER failure. A crash, ambiguous ACK or inventory edit holds.
+        latched = ns["sent"] is not None
+        retry_blocked = bool(ns.get("retry_blocked"))
+        budget, retry_ok = None, False
+        if trips and not disabled and latched:
+            # Keep the original runtime and retry evidence checks and their
+            # short-circuit ordering. Record only their bounded outputs.
             ref = ns["sent"]
             prior = known_records.get(ref.get("incident_id")) if isinstance(ref, dict) else None
             budget = runtime_budget(c, [n], relevant, 60)
-            if (coordinated or not external_controller or ns.get("retry_blocked")
-                    or budget is None or budget < 45
-                    or not retryable_readiness(prior, n, clock, state.get("clock_boot_id"))):
-                continue
+            if not (coordinated or not external_controller or retry_blocked
+                    or budget is None or budget < 45):
+                retry_ok = retryable_readiness(prior, n, clock, state.get("clock_boot_id"))
+        gates = [bool(trips), disabled, coordinated, latched, external_controller,
+                 retry_blocked, budget, bool(retry_ok)]
+        choice = planner_node_choice(*gates)
+        record_planner_trace(planner_capture, "nodes",
+                             lambda: planner_trace_node(address, name, gates, choice))
+        if choice in ("none", "hold"):
+            continue
+        if choice == "retry":
             attempts[address] = 2
-        if coordinated:
+        if choice == "group":
             triggered_groups.add(name)
         else:
             targets.append(n)
@@ -4472,20 +5691,24 @@ def scoped_plan(c, state, readings, clock, recovery_blocked=False):
         if not members:
             continue
         group_state = cluster_scopes.setdefault(name, dict(sent=None, recovery=0))
-        if any(scopes[n["ip"]]["sent"] is not None for n in members):
-            group_state["sent"] = True
+        member_latched = any(scopes[n["ip"]]["sent"] is not None for n in members)
         selected = [node_policy(c, n)[1] for n in members]
         relevant = [r for a, r in readings if any(not ips or a in ips for ips in selected)]
         restored = bool(relevant) and all(utility_reading(r) for r in relevant)
-        if recovery_step(c, group_state, restored and not any(blocked(n["ip"]) for n in members), clock):
-            group_state["sent"] = None
-        if name in triggered_groups and group_state["sent"] is None:
+        group_blocked = any(blocked(n["ip"]) for n in members)
+        before = dict(group_state) if planner_capture is not None else None
+        choice = planner_group_choice(c, group_state, name in triggered_groups,
+                                      member_latched, restored, group_blocked, clock)
+        record_planner_trace(planner_capture, "groups", lambda: planner_trace_group(
+            name, [n["ip"] for n in members], c, before, restored, group_blocked, clock, choice))
+        if choice == "select":
             targets.extend(members)
             selected_groups.append(name)
-        elif group_state["sent"]:
+        elif choice == "hold":
             for n in members:
                 if scopes[n["ip"]]["sent"] is None:
                     scopes[n["ip"]]["sent"] = True
+    finish_planner_trace(planner_capture, targets, attempts, selected_groups)
     return targets, reasons, attempts, selected_groups, readings
 # END MODULE scoped_planner.py
 
@@ -4595,6 +5818,7 @@ def monitor():
 
     with open(STATE / "monitor.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        release_incident_reserve(c["nodes"])
         started=runtime_monotonic()
         reconcile_automatic_startup()
         reconcile_manual_startup()
@@ -4926,6 +6150,9 @@ def monitor_loop(c, armed):
     health_future = None
     health_due = 0
     health_revision = None
+    reserve_future = None
+    reserve_due = 0
+    utility_since = None
     notification_history = {}
     history_writer = None
     history_status_due = 0
@@ -4947,12 +6174,14 @@ def monitor_loop(c, armed):
     try:
         while True:
             start = runtime_monotonic()
+            release_incident_reserve(c["nodes"])
             if worker is not None:
                 worker.collect(state)
             sample_started = runtime_monotonic()
             readings = parallel(c["ups"], poll)
             sample_completed = runtime_monotonic()
             now = runtime_wall()
+            release_incident_reserve(c["nodes"])
             save_state(
                 {"generation": c.get("generation"), "at": now, "readings": dict(readings),
                  "sample_started": sample_started, "sample_completed": sample_completed, "boot_id": coordinator_boot()}, "telemetry.json"
@@ -5001,6 +6230,19 @@ def monitor_loop(c, armed):
                         history_status_due = runtime_monotonic()+60
                 except Exception:
                     LOG.warning("Optional history sample unavailable.")
+            # Replenish only after observed stable utility and ample free space.
+            # Allocation runs on the maintenance executor, not the decision loop.
+            if readings and all(utility_reading(r) for _, r in readings):
+                if utility_since is None:
+                    utility_since = sample_completed
+                if (sample_completed - utility_since >= 60 and sample_completed >= reserve_due
+                        and not (worker and worker.pending)
+                        and (reserve_future is None or reserve_future.done())
+                        and (health_future is None or health_future.done())):
+                    reserve_future = health_executor.submit(provision_incident_reserve, c["nodes"])
+                    reserve_due = sample_completed + 300
+            else:
+                utility_since = None
             # Receiver checks never block polling or send power-changing commands.
             # Do not start new scheduled checks while an outage or dispatch is active.
             try:
@@ -5308,6 +6550,26 @@ def rollback_install(files, units, dirs, forwarding):
     sp.run(["systemctl", "daemon-reload"])
 
 
+def local_output_watts(u, reader=None):
+    """Optional RFC 1628 true output watts; never used for shutdown decisions.
+
+    Sum only a complete, bounded set of output lines. An unsupported or
+    incomplete measurement is absent, not zero or estimated from load.
+    """
+    reader = snmp if reader is None else reader
+    try:
+        counts = reader(u, [PREFIX + "4.3.0"])
+        if len(counts) != 1 or type(counts[0]) is not int or not 1 <= counts[0] <= 3:
+            return None
+        count = counts[0]
+        values = reader(u, [PREFIX + "4.4.1.4." + str(i) for i in range(1, count + 1)])
+        if len(values) != count or any(type(v) is not int or not 0 <= v <= 10000000 for v in values):
+            return None
+        return sum(values)
+    except Exception:
+        return None
+
+
 def local_read_metrics(u):
     if u.get("driver") == "nut":
         return {}  # Optional metrics not yet reviewed; never fall back to SNMP.
@@ -5323,6 +6585,9 @@ def local_read_metrics(u):
                 metrics[name] = values[0]//scale
         except Exception:
             pass
+    watts = local_output_watts(u)
+    if watts is not None:
+        metrics["output_watts"] = watts
     return metrics
 
 
@@ -5399,6 +6664,8 @@ def local_telemetry():
     if data.get("generation") != generation:
         data = {}
     data["incident_storage"] = incident_storage_health(config.get("nodes", []))
+    data["incident_storage"]["emergency_reserve"] = incident_reserve_status()
+    data["incident_storage"]["disk_usage"] = incident_disk_usage()
     p = STATE / "metrics.json"
     if p.is_file():
         extra = json.loads(p.read_text())
@@ -5821,6 +7088,26 @@ def selftest():
                         self.assertEqual(path.stat().st_mode & 0o777, mode)
                 finally:
                     os.umask(previous)
+
+        def test_optional_output_watts(self):
+            def measure(replies):
+                it = iter(replies)
+                calls = []
+                def reader(u, oids):
+                    calls.append(oids)
+                    value = next(it)
+                    if isinstance(value, Exception):
+                        raise value
+                    return value
+                return local_output_watts({}, reader), calls
+            value, calls = measure([[1], [172]])
+            self.assertEqual(value, 172)
+            self.assertEqual(calls, [[PREFIX + "4.3.0"], [PREFIX + "4.4.1.4.1"]])
+            self.assertEqual(measure([[3], [100, 200, 300]])[0], 600)
+            self.assertEqual(measure([[1], [0]])[0], 0)
+            for replies in ([[0]], [[4]], [[True]], [[3], [100, 200]], [[1], [4294967295]],
+                            [[1], [-1]], [[1], [False]], [RuntimeError("unsupported")]):
+                self.assertIsNone(measure(replies)[0])
 
         def test_snmp_token(self):
             for v in ('a# b"c\\d', " leading trailing ", "!$%^&*()"):

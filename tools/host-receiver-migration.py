@@ -39,10 +39,12 @@ def maintenance_lock(path=None, owner=0):
         yield
 
 
-def drain_sample(run):
+def drain_sample(run, *, uid=None):
     # Receiver sessions, known root helper/guest-stop processes and
     # queued shutdown jobs must all be absent. Never kill a process.
-    uid=pwd.getpwnam("pveups").pw_uid
+    uid=pwd.getpwnam("pveups").pw_uid if uid is None else uid
+    if type(uid) is not int or uid <= 0:
+        raise ValueError("Invalid receiver UID for drain.")
     p=subprocess.run(["/usr/bin/pgrep","-u",str(uid)],capture_output=True,timeout=5)
     if p.returncode!=1:
         raise ValueError("Receiver account still active.")
@@ -68,10 +70,10 @@ def drain_sample(run):
         raise ValueError("Host systemd state not fully running.")
     return True
 
-def drain(run):
-    drain_sample(run)
+def drain(run, *, uid=None):
+    drain_sample(run, uid=uid)
     time.sleep(10)
-    return drain_sample(run)
+    return drain_sample(run, uid=uid)
 
 
 class Host:

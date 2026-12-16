@@ -6,6 +6,7 @@ SSH enrollment and a fixed sudo command, with no caller-controlled arguments.
 """
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -41,6 +42,8 @@ def encode_request(verb, ident, now, ttl=MAX_TTL):
 
 
 def parse_request(raw, now):
+    if type(now) not in (int, float) or not math.isfinite(now) or now < 0:
+        raise Refused("Invalid receiver clock.")
     if not isinstance(raw,str) or len(raw)>160:
         raise Refused("Invalid request.")
     match = re.fullmatch(r"pveups-v2 (poweroff|guest-stop) ([0-9a-f]{32}) ([0-9]{1,12}) ([0-9]{1,12})",raw)
@@ -59,7 +62,7 @@ def private_state(path, owner):
         raise Refused("Unsafe receiver state directory.")
 
 
-def read_ledger_state(path, owner):
+def read_ledger_state(path, owner, *, allow_missing=False):
     try:
         with os.fdopen(os.open(path, os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb") as stream:
             st = os.fstat(stream.fileno())
@@ -67,7 +70,11 @@ def read_ledger_state(path, owner):
                 raise Refused("Unsafe receiver ledger.")
             raw = stream.read(MAX_STATE+1)
     except FileNotFoundError:
-        return {}, set()
+        # Never infer that a previously enrolled receiver has no request
+        # history just because its durable ledger disappeared.
+        if allow_missing:
+            return {}, set()
+        raise Refused("Receiver ledger missing; console recovery required.") from None
     if len(raw)>MAX_STATE:
         raise Refused("Receiver ledger exceeds limit.")
     def unique(pairs):
@@ -148,7 +155,8 @@ def save_ledger(directory, data, retired=()):
             os.unlink(name)
 
 
-def execute_request(raw, directory, *, clock=time.time, runner=subprocess.run, owner=0):
+def execute_request(raw, directory, *, clock=time.time, monotonic=time.monotonic,
+                    runner=subprocess.run, owner=0):
     """Persist intent before executing. Repeated IDs never re-execute.
 
     A timeout or crash after intent is ambiguous even if the host is reachable.
@@ -156,7 +164,22 @@ def execute_request(raw, directory, *, clock=time.time, runner=subprocess.run, o
     """
     if os.getuid()!=owner:
         raise Refused("Unexpected receiver identity.")
-    request=parse_request(raw,clock())
+    started=monotonic()
+    arrival=clock()
+    request=parse_request(raw,arrival)
+    if type(started) not in (int,float) or not math.isfinite(started):
+        raise Refused("Invalid receiver monotonic clock.")
+    # A backward wall-clock adjustment must not renew the lifetime observed
+    # at entry. Keep the wire expiry check as well as this local upper bound.
+    cutoff=started+request["expires"]-arrival
+
+    def check_expiry():
+        parse_request(raw,clock())
+        current=monotonic()
+        if (type(current) not in (int,float) or not math.isfinite(current)
+                or not started<=current<cutoff):
+            raise Refused("Request execution window expired.")
+
     directory=Path(directory)
     private_state(directory,owner)
     fd=os.open(directory/"requests.lock",os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)
@@ -182,13 +205,13 @@ def execute_request(raw, directory, *, clock=time.time, runner=subprocess.run, o
             return "PVEUPS_V2_ACCEPTED" if old["state"]=="accepted" else "PVEUPS_V2_UNCERTAIN"
         if len(records)>=MAX_RECORDS:
             raise Refused("Receiver ledger full; console review required.")
-        parse_request(raw,clock())
+        check_expiry()
         records[ident]=dict(metadata,state="intent")
         save_ledger(directory,records,retired)
         # Recheck after filesystem sync, just before the fixed executable.
         # The check cannot revoke a command already accepted by the OS.
         try:
-            parse_request(raw,clock())
+            check_expiry()
         except Refused:
             records[ident]["state"]="uncertain"
             save_ledger(directory,records,retired)
