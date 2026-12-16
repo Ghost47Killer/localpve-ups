@@ -1,0 +1,103 @@
+"""Reproduce real trigger decisions without transport, authorization or live state."""
+import copy
+import json
+import runpy
+import unittest
+
+c = runpy.run_path("src/pveups.py")
+A, B, N = "192.0.2.10", "192.0.2.11", "192.0.2.20"
+P = dict(poll=5, charge=25, runtime=8, confirm=2, loss_timeout=15, recovery_seconds=5,
+         max_battery_seconds=0, ups_policy="any", ups=[dict(ip=A, auth_pass="never retain"), dict(ip=B)])
+R = dict(source=5, battery_status=2, seconds=30, runtime=7, charge=20)
+U = dict(source=3, battery_status=2, seconds=0, runtime=120, charge=100)
+
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        self.p = copy.deepcopy(P)
+        self.s = dict(history={}, sent=None)
+    def step(self, readings, clock, blocked=False):
+        before = c["capture_replay_input"](self.p,self.s,readings,clock,blocked)
+        reasons = c["incident_step"](self.p,self.s,readings,clock,"cluster",blocked,allow_latched=True)
+        record = c["capture_replay_result"](before,reasons,self.s)
+        frozen = copy.deepcopy(record)
+        result = c["replay_node_trigger"](record)
+        self.assertTrue(result["match"])
+        self.assertEqual(result["reasons"],reasons)
+        self.assertEqual(record,frozen)
+        self.assertNotIn("never retain",json.dumps(record))
+        return record,reasons
+    def test_threshold_counters_and_exact_clock(self):
+        self.assertFalse(self.step([(A,R)],100.125)[1])
+        record,reasons=self.step([(A,R)],105.125)
+        self.assertTrue(reasons)
+        self.assertEqual(record["input"]["clock"],105.125)
+        self.assertEqual(record["input"]["state"]["history"][A]["threshold_count"],1)
+        record["expected"]["reasons"]=[]
+        self.assertFalse(c["replay_node_trigger"](record)["match"])
+    def test_loss_distinguished_from_malformed(self):
+        self.step([(A,R)],100)
+        self.step([(A,R)],105)
+        bad,reasons=self.step([(A,dict(R,charge=101,private="never retain"))],120)
+        self.assertFalse(reasons)
+        self.assertEqual(bad["input"]["readings"][0][1],{})
+        self.assertTrue(self.step([(A,None)],121)[1])
+    def test_and_override_and_recovery(self):
+        self.p["ups_policy"]="all"
+        low=dict(R,battery_status=3)
+        self.assertFalse(self.step([(A,low),(B,U)],100)[1])
+        self.assertTrue(self.step([(A,low),(B,low)],105)[1])
+        self.s["sent"]={"incident_id":"never retain"}
+        self.step([(A,U),(B,U)],110)
+        self.step([(A,U),(B,U)],115,True)
+        self.assertIsNotNone(self.s["sent"])
+        self.step([(A,U),(B,U)],120)
+        self.step([(A,U),(B,U)],125)
+        self.assertIsNone(self.s["sent"])
+        self.p["ups_policy"]="any"
+        self.p["ups"][0]["thresholds"]={"charge":90,"runtime":100}
+        normal=dict(R,charge=80,runtime=80)
+        self.step([(A,normal)],130)
+        self.assertTrue(self.step([(A,normal)],135)[1])
+        self.p["_node_threshold_override"]=True
+        self.assertFalse(self.step([(A,normal)],140)[1])
+    def test_stale_kernel_and_tampered_projection(self):
+        record,_=self.step([(A,R)],100)
+        wrong=copy.deepcopy(record);wrong["input"]["kernel"]="0"*64
+        with self.assertRaises(ValueError): c["replay_node_trigger"](wrong)
+        wrong=copy.deepcopy(record);wrong["input"]["policy"]["secret"]="x"
+        with self.assertRaises(ValueError): c["replay_node_trigger"](wrong)
+        wrong=copy.deepcopy(record);wrong["input"]["clock"]=float("inf")
+        with self.assertRaises(ValueError): c["replay_node_trigger"](wrong)
+    def test_scoped_planner_capture_and_bounded_observation(self):
+        config=dict(self.p,nodes=[dict(ip=N)],authorization="never retain")
+        state=dict(history={},sent=None)
+        captured={}
+        result=c["scoped_plan"](config,state,[(A,dict(R,battery_status=3)),(B,U)],100,
+                                replay_capture=captured)
+        self.assertEqual([n["ip"] for n in result[0]],[N])
+        self.assertIn(N,captured)
+        self.assertNotIn("never retain",json.dumps(captured))
+        observation=c["incident_observation"](config,result[-1],result[0],100,100,{}, {})
+        c["attach_decision_replay"](observation,result[0],captured)
+        self.assertEqual(c["replay_observation"](observation)["status"],"matched")
+        self.assertLessEqual(len(json.dumps(observation)),24576)
+        other=copy.deepcopy(observation)
+        other["decision_replay"]["records"]={}
+        other["decision_replay"]["missing"]=[N]
+        self.assertEqual(c["replay_observation"](other)["status"],"partial")
+        del other["decision_replay"]
+        self.assertEqual(c["replay_observation"](other)["status"],"unavailable")
+    def test_capture_failure_does_not_change_live_plan(self):
+        from unittest.mock import patch
+        config=dict(self.p,nodes=[dict(ip=N)],authorization="a")
+        state=dict(history={},sent=None)
+        args=(config,state,[(A,dict(R,battery_status=3)),(B,U)],100)
+        expected=c["scoped_plan"](config,copy.deepcopy(state),args[2],100)
+        with patch.dict(c["scoped_plan"].__globals__,{"capture_replay_input":lambda *a: (_ for _ in ()).throw(ValueError("capture unavailable"))}):
+            actual=c["scoped_plan"](*args,replay_capture={})
+        self.assertEqual(actual,expected)
+
+
+if __name__=="__main__":
+    unittest.main()

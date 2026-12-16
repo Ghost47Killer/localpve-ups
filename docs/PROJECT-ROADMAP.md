@@ -29,3 +29,7 @@ Optional history yields to storage pressure below 256 MiB or 512 free inodes whe
 4. **Scope decisions** Confirm whether integrated setup, help and localization remain in scope. Use [the reference project](https://github.com/ffind-dev/pve-ups) for comparison while preserving the single-controller design.
 
 Track engineering dispositions in the [remediation register](CODEX-REMEDIATION-V1.0.3.md). Production promotion requires completion of the MS-06 gates and separate owner approval.
+
+### MS-04 historical replay candidate
+
+New automatic incident observations can retain a bounded, credential-free pre-trigger snapshot per planned node, including exact monotonic time, relevant readings (distinguishing missing from malformed), policy overrides, pre-decision counters, recovery gate and latch presence. The offline tool `python3 -I tools/replay-historical-decision.py INCIDENT.json` reuses the original decision kernel and compares trigger reasons and resulting scope state. It refuses a different kernel fingerprint, and explicitly reports missing snapshots or mismatch. The existing observation size cap is preserved; old incidents are not retroactively reconstructed. This implements the node-trigger decision component only: coordinated group selection, admission, readiness retries, runtime/stage deadlines and physical delivery still need separate replay evidence. No replay output can authorize power operations. Installed and independent acceptance remain pending.

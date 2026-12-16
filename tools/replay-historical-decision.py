@@ -1,0 +1,40 @@
+"""Replay a saved recorded decision on an offline, reviewed checkout."""
+import argparse
+import json
+from pathlib import Path
+import runpy
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("evidence",type=Path,help="Saved incident detail JSON or observation JSON")
+    args=parser.parse_args()
+    with args.evidence.open("rb") as stream:
+        raw=stream.read(65537)
+    if len(raw)>65536:
+        parser.error("Evidence exceeds 64 KiB.")
+    def unique(pairs):
+        data={}
+        for k,v in pairs:
+            if k in data:
+                raise ValueError("Duplicate JSON key.")
+            data[k]=v
+        return data
+    data=json.loads(raw,object_pairs_hook=unique)
+    if isinstance(data,dict) and "observation" in data:
+        data=data["observation"]
+    if data is None:
+        print(json.dumps(dict(status="unavailable",scope="node-trigger-only",results={},missing=[])))
+        return
+    core=runpy.run_path(str(Path(__file__).resolve().parents[1]/"src/pveups.py"))
+    try:
+        result=core["replay_observation"](data)
+    except (ValueError,TypeError,KeyError,RuntimeError) as exc:
+        parser.exit(2,"Replay refused: "+str(exc)+"\n")
+    print(json.dumps(result,indent=2,allow_nan=False))
+    if result["status"]=="mismatch":
+        raise SystemExit(1)
+
+
+if __name__=="__main__":
+    main()

@@ -1,4 +1,4 @@
-def scoped_plan(c, state, readings, clock, recovery_blocked=False):
+def scoped_plan(c, state, readings, clock, recovery_blocked=False, replay_capture=None):
     # Independent durable intent per address; prior global intent is inherited
     # conservatively. Reconfiguration/restart never clears an unrecovered latch.
     by_address = dict(readings)
@@ -27,7 +27,19 @@ def scoped_plan(c, state, readings, clock, recovery_blocked=False):
                       authorization=authorization, retry_blocked=True)
         policy, selected = node_policy(c, n)
         relevant = [(a, r) for a, r in readings if not selected or a in selected]
+        snapshot = None
+        if replay_capture is not None:
+            try:
+                snapshot = capture_replay_input(policy, ns, relevant, clock, blocked(address))
+            except Exception:
+                # Diagnostic capture must never change the decision path.
+                pass
         trips = incident_step(policy, ns, relevant, clock, "cluster", blocked(address), allow_latched=True)
+        if snapshot is not None:
+            try:
+                replay_capture[address] = capture_replay_result(snapshot, trips, ns)
+            except Exception:
+                pass
         if not trips or n.get("policy_mode", "global") == "disabled":
             continue
         name = n.get("cluster", "")

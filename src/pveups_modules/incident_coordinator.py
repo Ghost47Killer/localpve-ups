@@ -229,7 +229,8 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
         # Stale collection intervals cannot establish fresh outage evidence.
         readings = [(address, None) for address, _ in readings]
     coordinator_recover(c, readings, clock, state.get("coordinator_epoch", "legacy"), sample_started, recovery_blocked)
-    targets, reasons, attempts, selected_groups, readings = scoped_plan(c, state, readings, clock, recovery_blocked)
+    replay_capture = {}
+    targets, reasons, attempts, selected_groups, readings = scoped_plan(c, state, readings, clock, recovery_blocked, replay_capture=replay_capture)
     scopes, cluster_scopes = state["node_scopes"], state["cluster_scopes"]
     retained = retain_battery_cutoffs(c, state, readings, clock, sample_started, recovery_blocked)
     targets = coordinator_available(c, targets)
@@ -249,6 +250,7 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
                   decision_at=clock, clock_boot_id=state.get("clock_boot_id"), attempts=attempts)
     try:
         record["observation"] = incident_observation(c, readings, targets, clock, sample_started, retained, retained_stages)
+        attach_decision_replay(record["observation"], targets, replay_capture)
     except Exception:
         # Diagnostic capture must not block otherwise authorized protection.
         LOG.warning("Decision observation unavailable; continuing with durable intent")
