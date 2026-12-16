@@ -21,3 +21,5 @@ The [roadmap](../docs/PROJECT-ROADMAP.md) owns milestone status and remaining sc
 - Use [the remediation register](../docs/CODEX-REMEDIATION-V1.0.3.md) for prior findings and [the acceptance checklist](../docs/NEXT-AUDIT-CHECKPOINT.md) for future evidence. Earlier results apply only to their recorded revisions. Installed and physical work requires separate authorization.
 
 See the [changelog](../CHANGELOG.md) for version history and [development log](DEVELOPMENT-LOG.md) for historical context.
+
+MS-05 continuation: standalone read-only NUT transport and probe candidate with offline parser/loopback regression. Not connected to shutdown policy, firewall, installed monitoring or configuration. MS-03 receiver lifecycle and MS-04 exact replay remain open; no deployment or release promotion.

@@ -1,0 +1,91 @@
+"""Offline NUT parser and local loopback protocol regression."""
+from pathlib import Path
+import runpy
+import socket
+import threading
+import unittest
+
+m = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                      "src/pveups_modules/nut_transport.py"))
+error = m["NutReadError"]
+parse = m["parse_variables"]
+normalize = m["normalize"]
+
+
+def response(status="OB LB", charge="22", runtime="119"):
+    return (f'BEGIN LIST VAR lab\nVAR lab ups.status "{status}"\n'
+            f'VAR lab battery.charge "{charge}"\nVAR lab battery.runtime "{runtime}"\n'
+            'VAR lab device.model "Test UPS"\nEND LIST VAR lab\n').encode()
+
+
+class NutTests(unittest.TestCase):
+    def test_units_and_low_battery(self):
+        result = normalize(parse(response(), "lab"))
+        self.assertEqual(result["power"], "battery")
+        self.assertTrue(result["low_battery"])
+        self.assertEqual(result["runtime_minutes"], 1)
+        self.assertIsNone(result["elapsed_on_battery_seconds"])
+        self.assertTrue(result["diagnostic_only"])
+
+    def test_utility(self):
+        result = normalize(parse(response("OL CHRG", "99.9", "600"), "lab"))
+        self.assertEqual(result["power"], "utility")
+        self.assertEqual(result["charge_percent"], 99)
+
+    def test_ambiguous_flags(self):
+        for status in ("OL OB", "WAIT", "OL FSD", "OL DISCHRG", "OB CAL",
+                       "OB CHRG", "OB OB", "LB", "OL BYPASS", ""):
+            with self.subTest(status=status), self.assertRaises(error):
+                normalize(parse(response(status), "lab"))
+
+    def test_invalid_values(self):
+        for charge, runtime in (("101", "5"), ("-1", "5"), ("NaN", "5"),
+                                ("50", "604801"), ("50", "-1"), ("50", "1e3")):
+            with self.subTest(charge=charge, runtime=runtime), self.assertRaises(error):
+                normalize(parse(response(charge=charge, runtime=runtime), "lab"))
+
+    def test_invalid_frames(self):
+        for data in (response()[:-1], response().replace(b"VAR lab ups", b"VAR other ups"),
+                     response().replace(b'VAR lab device.model "Test UPS"', b'VAR lab ups.status "OL"'),
+                     response().replace(b'VAR lab battery.charge "22"\n', b""),
+                     response() + b"EXTRA\n", b"ERR DATA-STALE\n",
+                     b"x" * 65537, response().replace(b"Test UPS", b"x" * 4097)):
+            with self.subTest(data=data[:80]), self.assertRaises(error):
+                parse(data, "lab")
+
+    def test_injection_refused_before_network(self):
+        for name in ("lab\nFSD lab", "lab x", "", "a"*65):
+            with self.assertRaises(error):
+                m["read_variables"]("127.0.0.1", name)
+
+    def test_loopback_only_list(self):
+        received = []
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.settimeout(3)
+            port = listener.getsockname()[1]
+            def server():
+                conn, _ = listener.accept()
+                with conn:
+                    conn.settimeout(3)
+                    buf = b""
+                    while not buf.endswith(b"\n"):
+                        part = conn.recv(128)
+                        if not part:
+                            return
+                        buf += part
+                    received.append(buf)
+                    data = response()
+                    conn.sendall(data[:17])
+                    conn.sendall(data[17:])
+            thread = threading.Thread(target=server, daemon=True)
+            thread.start()
+            result = m["read_observation"]("127.0.0.1", "lab", port)
+            thread.join(4)
+            self.assertEqual(received, [b"LIST VAR lab\n"])
+            self.assertEqual(result["runtime_seconds"], 119)
+
+
+if __name__ == "__main__":
+    unittest.main()
