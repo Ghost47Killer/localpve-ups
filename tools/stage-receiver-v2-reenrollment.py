@@ -158,7 +158,9 @@ def stage(c, verify, pre, archive, migration, generated, protocol, account,
         migration["drain"](run, uid=previous["uid"])
         guard()
         c["put"](plan_path, json.dumps(dict(binding, phase="staged"), sort_keys=True) + "\n", 0o600)
+        stage_sha256 = digest(archive["private_bytes"](plan_path, 0))
         return dict(status="staged_key_absent", enrollment=new["enrollment"], key_pin=new["key_pin"],
+                    stage_sha256=stage_sha256,
                     ledger_sha256=binding["ledger_sha256"], shutdown_access_enabled=False)
 
 

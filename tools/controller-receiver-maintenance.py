@@ -234,6 +234,127 @@ class Controller:
             return dict(protocol=version,revision=updated["revision"],protection=False,active=False)
 
 
+
+
+def fresh_plan_validate(c, plan):
+    import re
+    if (not isinstance(plan, dict) or set(plan) != {"schema","target","source","host_pin",
+            "retired_key_pin","revision","enrollment","config_sha256","artifacts"}
+            or type(plan["schema"]) is not int or plan["schema"] != 1):
+        raise ValueError("Invalid fresh enrollment plan.")
+    for field in ("target","source"):
+        if c.c["ip"](plan[field]) != plan[field]:
+            raise ValueError("Invalid fresh enrollment address.")
+    if plan["target"] == plan["source"]:
+        raise ValueError("Controller cannot enroll itself.")
+    for field in ("host_pin","retired_key_pin"):
+        if not isinstance(plan[field],str) or not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}",plan[field]):
+            raise ValueError("Expected independently verified Ed25519 fingerprints.")
+    for field,length in (("revision",32),("enrollment",32),("config_sha256",64)):
+        if not isinstance(plan[field],str) or not re.fullmatch("[0-9a-f]{"+str(length)+"}",plan[field]):
+            raise ValueError("Invalid fresh enrollment identity.")
+    if plan["artifacts"] != c.t["artifacts"]():
+        raise ValueError("Reviewed receiver artifacts differ.")
+    return plan
+
+
+def fresh_review(c, data, plan, identity, fence=None):
+    if c.t["digest"](data)!=plan["config_sha256"] or c.source(plan["target"])!=plan["source"]:
+        raise ValueError("Reviewed configuration or source route changed.")
+    c.r["inspect_snapshot"](c.cfg,c.state,WEB,UPDATE,plan["revision"],plan["enrollment"],
+        identity,c.c,monitor_owner=c.owner,expected_fence=fence,absent_target=plan["target"])
+    c.r["safe_directory"](c.cfg/"keys",0)
+    key=c.c["keypath"](plan["target"])
+    if key.parent!=c.cfg/"keys":
+        raise ValueError("Unexpected live key path.")
+    for path in (key,key.with_name(key.name+".pub")):
+        c.r["require_absent"](path)
+    expected="".join(n["ip"]+" "+n["hostkey"]+"\n" for n in data["nodes"] if n.get("hostkey"))
+    if c.pre["regular_bytes"](c.cfg/"known_hosts",0)!=expected.encode():
+        raise ValueError("Known-host pins differ from remaining inventory.")
+    if c.config()!=data:
+        raise ValueError("Configuration changed during review.")
+    return True
+
+
+def stage_fresh_key(c, plan):
+    """Root-private candidate; never writes the live key directory."""
+    directory=c.cfg/(".fresh-receiver-"+plan["enrollment"])
+    if not os.path.lexists(directory):
+        directory.mkdir(mode=0o700)
+        c.c["maintenance_sync"](c.cfg)
+    c.r["safe_directory"](directory,0,private=True)
+    key,pub=directory/"identity",directory/"identity.pub"
+    entries=set(directory.iterdir())
+    if not entries:
+        cmd(["/usr/bin/ssh-keygen","-q","-t","ed25519","-N","","-C","pveups-fresh-enrollment","-f",str(key)])
+    elif entries!={key,pub}:
+        raise ValueError("Interrupted key generation; keep fence and inspect private directory.")
+    for path in (key,pub):
+        st=path.lstat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_nlink!=1
+                or (path==key and stat.S_IMODE(st.st_mode)!=0o600) or st.st_mode&0o022):
+            raise ValueError("Unsafe staged controller key.")
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    c.c["maintenance_sync"](directory)
+    public=c.c["keyline"](cmd(["/usr/bin/ssh-keygen","-y","-f",str(key)]))
+    if c.c["keyline"](c.pre["regular_bytes"](pub,0).decode())!=public:
+        raise ValueError("Staged key pair differs.")
+    pin=c.pre["fingerprint"](public)
+    if pin==plan["retired_key_pin"]:
+        raise ValueError("Retired key must never be reused.")
+    return dict(source=plan["source"],target=plan["target"],host_pin=plan["host_pin"],
+                key_pin=pin,public_key=public,enrollment=plan["enrollment"])
+
+
+def begin_fresh(c, target, host_pin, retired_key_pin, *, key_stage=stage_fresh_key, reviewer=fresh_review):
+    """Offline candidate; not yet exposed through the operational CLI."""
+    import secrets
+    target=c.c["ip"](target)
+    path=c.cfg/".fresh-receiver-plan.json"
+    with c.locked() as lease:
+        data=c.config()
+        plan=c.r["safe_json"](path,0,optional=True)
+        if plan is None:
+            if c.c["maintenance_blocked"](c.cfg):
+                raise ValueError("Another maintenance fence is active.")
+            plan=fresh_plan_validate(c,dict(schema=1,target=target,source=c.source(target),
+                host_pin=host_pin,retired_key_pin=retired_key_pin,revision=data["revision"],
+                enrollment=secrets.token_hex(16),config_sha256=c.t["digest"](data),artifacts=c.t["artifacts"]()))
+            identity=c.t["digest"](plan)
+            reviewer(c,data,plan,identity)
+            c.c["put"](path,json.dumps(plan,sort_keys=True)+"\n",0o600)
+        else:
+            plan=fresh_plan_validate(c,plan)
+            if (plan["target"],plan["host_pin"],plan["retired_key_pin"])!=(target,host_pin,retired_key_pin):
+                raise ValueError("Existing fresh enrollment plan differs.")
+            identity=c.t["digest"](plan)
+        expected=c.c["maintenance_record"](plan["revision"],plan["enrollment"],identity)
+        if c.c["maintenance_blocked"](c.cfg):
+            if lease.read()!=expected:
+                raise ValueError("Active fence differs from fresh enrollment.")
+            reviewer(c,data,plan,identity,expected)
+        else:
+            lease.begin(plan["revision"],plan["enrollment"],identity,
+                lambda _: reviewer(c,data,plan,identity))
+        if lease.read()!=expected:
+            raise ValueError("Fresh enrollment fence missing.")
+        reviewer(c,data,plan,identity,expected)
+        handoff=key_stage(c,plan)
+        if (not isinstance(handoff,dict) or set(handoff)!={"source","target","host_pin","key_pin","public_key","enrollment"}
+                or any(handoff[k]!=plan[k] for k in ("source","target","host_pin","enrollment"))
+                or handoff["key_pin"]==plan["retired_key_pin"]
+                or c.pre["fingerprint"](handoff["public_key"])!=handoff["key_pin"]):
+            raise ValueError("Fresh controller key handoff differs.")
+        reviewer(c,data,plan,identity,expected)
+        return dict(status="fresh_key_staged",identity=identity,revision=plan["revision"],
+                    handoff=handoff,protection=False,active=True,activation_authorized=False)
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     sub=parser.add_subparsers(dest="action",required=True)
