@@ -1,5 +1,5 @@
 e091215860479a9322ad9fa646d7871204dff7ee4fccae8be07c67da04224a0f  .github/workflows/auto-publish.yml
-9fc4b21b051de1b19de0118ec7a184f1985957c2b91addea2d2a16a213832a78  .github/workflows/lab-regression.yml
+e4137413cab34308b736210c30571a4381df37b64cac267b730bb4a331fa967a  .github/workflows/lab-regression.yml
 4a5868ece10ad36157e9d0773f7cef6c639b1107de4cd261bf9886b5f6fc9731  .github/workflows/security.yml
 668a0291b9c16c4929168826d338081890db4f7bee813bf5cdeff644a6a20bdb  .github/workflows/ui-theme.yml
 1c4bb36affdc9eb360c00df10f5cbe9886a8f72c28a507a354737f55a86983f5  archive/installers/pveups-installer-v0.2.1.sh

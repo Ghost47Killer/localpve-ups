@@ -98,7 +98,6 @@ jobs:
         run: |
           python3 tools/test-auto-publish.py
           python3 tools/prepare-release.py --self-test
-          python3 tools/prepare-release.py --check
       - name: Verify release updater launcher
         if: ${{ steps.scope.outputs.scope == 'full' }}
         run: |
@@ -630,3 +629,9 @@ jobs:
       - name: Exercise production dashboard and authorization forms over loopback HTTPS
         if: ${{ steps.scope.outputs.scope == 'full' }}
         run: python3 tools/test-telemetry-browser.py
+
+      # Run every functional test before enforcing sequential release admission.
+      # The required regression job must still fail if the prior release is unpublished.
+      - name: Enforce sequential application release and synchronized version contracts
+        if: ${{ always() }}
+        run: python3 tools/prepare-release.py --check
