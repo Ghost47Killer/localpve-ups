@@ -51,6 +51,28 @@ class Recovery(unittest.TestCase):
         return m.prepare_recovery(self.c,self.w,self.changes,{},self.backup,
                                   "table inet pveups_guard {}",True,True,self.signed)
 
+    def test_utility_loss_during_backup_refuses_before_write_fence(self):
+        before = {p: p.read_bytes() for p in self.changes}
+
+        def final_admission():
+            # The final admission is deliberately after the durable plan
+            # and the boot-gate preparation, not before slow backup writes.
+            self.assertTrue((self.backup / "plan.json").is_file())
+            m.install_boot_gates.assert_called_once()
+            self.assertFalse((self.c.CFG / m.RECOVERY).exists())
+            self.assertFalse((self.c.CFG / m.WRITE_FENCE).exists())
+            raise m.MaintenanceBlocked("Utility lost during backup")
+
+        with self.assertRaisesRegex(m.MaintenanceBlocked, "Utility lost"):
+            m.prepare_recovery(self.c, self.w, self.changes, {}, self.backup,
+                               "table inet pveups_guard {}", True, True,
+                               self.signed, before_publish=final_admission)
+        self.assertEqual({p: p.read_bytes() for p in self.changes}, before)
+        self.assertFalse((self.c.CFG / m.RECOVERY).exists())
+        self.assertFalse((self.c.CFG / m.WRITE_FENCE).exists())
+        self.w.cmd.assert_not_called()
+        self.invalidate.assert_not_called()
+
     def test_interruption_at_each_replacement_boundary(self):
         # Each iteration begins from the identical original installation.
         for count in range(len(self.changes)+1):

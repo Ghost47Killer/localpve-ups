@@ -47,7 +47,7 @@ class Tests(unittest.TestCase):
         for name,raw in self.files.items():
             self.urls[f["endpoint"]("payload",COMMIT,name)]=raw
         self.put_json("head",("signed-releases",),dict(ref="refs/heads/signed-releases",object={"sha":PUB}))
-        self.put_json("head",("main",),dict(ref="refs/heads/main",object={"sha":MAIN}))
+        self.put_json("head",("main",),dict(ref="refs/heads/main",object={"sha":COMMIT}))
         for old,new in ((COMMIT,MAIN),(OLD,COMMIT)):
             self.put_json("compare",(old,new),dict(status="ahead",base_commit={"sha":old},merge_base_commit={"sha":old}))
         self.ci=dict(id=RUN,head_sha=COMMIT,status="completed",conclusion="success",event="push",
@@ -91,6 +91,25 @@ class Tests(unittest.TestCase):
         self.put_json("compare",(OLD,COMMIT),dict(status="ahead",base_commit={"sha":OLD},merge_base_commit={"sha":OLD}))
         self.put_json("runs",(COMMIT,),dict(workflow_runs=[self.ci,dict(self.ci,id=RUN+1,conclusion="failure")]))
         with self.assertRaises(RuntimeError): self.discover()
+    def test_only_current_main_payload_is_eligible(self):
+        self.put_json("head",("main",),dict(ref="refs/heads/main",object={"sha":MAIN}))
+        with self.assertRaisesRegex(ValueError, "Current main"):
+            self.discover()
+        self.assertFalse(any("/"+COMMIT+"/src/" in url for url in self.calls))
+
+    def test_main_moves_during_download(self):
+        original = self.fetch
+        count = 0
+        def moving_fetch(url, limit):
+            nonlocal count
+            if url == f["endpoint"]("head","main"):
+                count += 1
+                if count == 2:
+                    self.put_json("head",("main",),dict(ref="refs/heads/main",object={"sha":MAIN}))
+            return original(url,limit)
+        with self.assertRaisesRegex(ValueError, "Main changed"):
+            f["discover_candidate"](v,CURRENT,self.key,moving_fetch)
+
     def test_payload_tampering_and_fixed_urls(self):
         self.urls[f["endpoint"]("payload",COMMIT,"src/pveups.py")]=b"tampered"
         with self.assertRaises(ValueError): self.discover()

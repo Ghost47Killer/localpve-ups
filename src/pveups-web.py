@@ -1091,8 +1091,8 @@ UI_FETCH_USER = "pveups-ui-fetch"
 UI_FETCH_UNIT = "pveups-ui-theme-update.service"
 UI_FETCH_TAG = "pveups-ui-theme-fetch-v1"
 UI_FETCH_SETS = {"ui_theme_dns", "ui_theme_https"}
-UI_FETCH_STATES = {"idle", "queued", "checking", "downloading", "verifying", "installing", "applied", "unchanged", "failed"}
-UI_FETCH_PENDING = {"queued", "checking", "downloading", "verifying", "installing"}
+UI_FETCH_PENDING = {"queued", "checking", "downloading", "verifying", "backing_up", "installing", "validating", "rolling_back"}
+UI_FETCH_STATES = UI_FETCH_PENDING | {"idle", "applied", "unchanged", "rolled_back", "failed"}
 UI_FETCH_UNIT_TEXT = """[Unit]
 Description=UPS Control development theme update
 After=network-online.target pveups-firewall.service
@@ -1171,6 +1171,8 @@ def ui_update_guard():
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
         fail("Unsafe web configuration directory.")
     ui_update_read(LIB / "pveups-web.py", 4 * 1024 * 1024)
+    if os.path.lexists(WCFG / ".ui-theme-pending.json"):
+        fail("Previous UI update requires recovery; inspect the trusted console.")
 
 
 def ui_update_identity():
@@ -1397,7 +1399,101 @@ def ui_update_verified(fetch, phase):
     if checksum is None or checksum[1].decode() != digest:
         fail("UI payload checksum mismatch.")
     ui_theme_css(raw)
+    latest = json.loads(fetch("head", 8192))
+    if latest.get("ref") != "refs/heads/main" or latest.get("object", {}).get("sha") != sha:
+        fail("Main changed while checking for UI updates. Retry.")
     return sha, digest, raw, r["id"]
+
+
+def ui_update_sync_directory():
+    fd = os.open(WCFG, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def ui_update_restore(path=None):
+    """Restore only bounded theme data from a private, fixed recovery journal."""
+    path = path or WCFG / ".ui-theme-pending.json"
+    journal = json.loads(ui_update_read(path, 32768, 0o600))
+    if (not isinstance(journal, dict) or set(journal) != {"before", "installed", "digest"}
+            or journal["before"] is not None and not isinstance(journal["before"], str)
+            or not isinstance(journal["installed"], str) or not isinstance(journal["digest"], str)
+            or not re.fullmatch(r"(?:[0-9a-f]{40})?", journal["installed"])
+            or not re.fullmatch(r"(?:[0-9a-f]{64})?", journal["digest"])
+            or bool(journal["installed"]) != bool(journal["digest"])):
+        fail("Invalid UI recovery journal.")
+    before = journal["before"]
+    if before is not None:
+        raw = before.encode("utf-8")
+        if len(raw) > 4096:
+            fail("Invalid UI recovery data.")
+        ui_theme_css(raw)
+        if journal["digest"] and hashlib.sha256(raw).hexdigest() != journal["digest"]:
+            fail("UI recovery digest differs.")
+    elif journal["installed"]:
+        fail("Missing UI recovery data.")
+    ui_update_record("rolling_back")
+    target = WCFG / "ui-theme.json"
+    if before is None:
+        if os.path.lexists(target):
+            ui_update_read(target, 4096, 0o644)
+            target.unlink()
+            ui_update_sync_directory()
+        if os.path.lexists(target):
+            fail("UI rollback could not restore built-in theme.")
+    else:
+        core().put(target, before, 0o644)
+        if ui_update_read(target, 4096, 0o644) != before.encode("utf-8"):
+            fail("UI rollback readback differs.")
+    ui_update_record("rolled_back", installed=journal["installed"], digest=journal["digest"])
+    pending = WCFG / ".ui-theme-pending.json"
+    if os.path.lexists(pending):
+        pending.unlink()
+        ui_update_sync_directory()
+
+
+def ui_update_apply(sha, digest, raw, run):
+    """Called with the installer and broker locks held and egress removed."""
+    target = WCFG / "ui-theme.json"
+    pending = WCFG / ".ui-theme-pending.json"
+    previous = WCFG / ".ui-theme-previous.json"
+    if os.path.lexists(pending):
+        fail("Previous UI update requires recovery.")
+    ui_theme_css(raw)
+    if hashlib.sha256(raw).hexdigest() != digest:
+        fail("Theme changed before installation.")
+    before = ui_update_read(target, 4096, 0o644) if os.path.lexists(target) else None
+    if before == raw:
+        ui_update_record("unchanged", available=sha, installed=sha, digest=digest, run=run)
+        return
+    if before is not None:
+        ui_theme_css(before)
+    status = ui_update_status()
+    journal = json.dumps(dict(before=before.decode("utf-8") if before is not None else None,
+                              installed=status["installed"], digest=status["digest"]), sort_keys=True) + "\n"
+    ui_update_record("backing_up")
+    # Keep one private recovery snapshot. The separate pending journal is a
+    # durable fence for interrupted writes; neither contains credentials.
+    core().put(previous, journal, 0o600)
+    core().put(pending, journal, 0o600)
+    try:
+        ui_update_record("installing")
+        core().put(target, raw.decode("utf-8"), 0o644)
+        ui_update_record("validating")
+        actual = ui_update_read(target, 4096, 0o644)
+        if actual != raw:
+            fail("Installed theme readback differs.")
+        ui_theme_css(actual)
+        ui_update_record("applied", available=sha, installed=sha, digest=digest, run=run)
+        pending.unlink()
+        ui_update_sync_directory()
+    except BaseException:
+        # If the final unlink succeeded but its directory fsync failed, the
+        # retained snapshot still contains this transaction's old bytes.
+        ui_update_restore(pending if os.path.lexists(pending) else previous)
+        raise
 
 
 def run_ui_update():
@@ -1424,17 +1520,10 @@ def run_ui_update():
             with ui_update_lock("/run/pveups-web-broker.lock"):
                 ui_update_cleanup_rules()
                 ui_update_guard()
-                ui_update_record("installing")
-                target = WCFG / "ui-theme.json"
-                before = ui_update_read(target, 4096, 0o644) if os.path.lexists(target) else None
-                if before != raw:
-                    c.put(target, raw.decode("utf-8"), 0o644)
-                if ui_update_read(target, 4096, 0o644) != raw:
-                    fail("Installed theme readback differs.")
-                ui_update_record("unchanged" if before == raw else "applied",
-                                 available=sha, installed=sha, digest=digest, run=run)
+                ui_update_apply(sha, digest, raw, run)
         except Exception:
-            ui_update_record("failed")
+            if ui_update_status()["state"] != "rolled_back":
+                ui_update_record("failed")
             raise
 
 
@@ -1447,8 +1536,17 @@ def finish_ui_update():
     try:
         ui_update_cleanup_rules()
     finally:
-        if ui_update_status()["state"] in UI_FETCH_PENDING:
-            ui_update_record("failed")
+        # The fixed stop-post service also runs after worker interruption.
+        # Serialize recovery with every application/installer writer.
+        with ui_update_lock(LIB, wait=3, directory=True), ui_update_lock("/run/pveups-install.lock", wait=3), ui_update_lock("/run/pveups-web-broker.lock", wait=3):
+            if os.path.lexists(WCFG / ".ui-theme-pending.json"):
+                try:
+                    ui_update_restore()
+                except Exception:
+                    ui_update_record("failed")
+                    raise
+            elif ui_update_status()["state"] in UI_FETCH_PENDING:
+                ui_update_record("failed")
 # END MODULE ui_theme_worker.py
 
 BROWSER_UPDATE_SERVICE = "pveups-browser-update.service"
@@ -3999,11 +4097,13 @@ def ui_theme_update_panel(csrf, s):
     messages = {"unavailable": "Setup required", "idle": "Ready to update",
                 "queued": "Queued…", "checking": "Checking for updates…",
                 "downloading": "Downloading…", "verifying": "Verifying…",
-                "installing": "Installing…", "applied": "UI updated",
+                "backing_up": "Creating recovery backup…", "installing": "Installing…",
+                "validating": "Validating installation…", "rolling_back": "Restoring previous UI…",
+                "applied": "UI updated", "rolled_back": "Update failed — previous appearance restored.",
                 "unchanged": "Already up to date", "failed": "Update failed — retry or inspect the console."}
     state = state if state in messages else "unavailable"
     pending = state in UI_FETCH_PENDING
-    out = ('<section class="update-card"><div class="update-card-head"><div><h3>Update UI</h3>'
+    out = ('<section class="update-card"><div class="update-card-head"><div><h3>Interface update</h3>'
            '<small class="muted">Appearance only · No service restart</small></div>'
            + (form(csrf, "ui_theme_update", hidden("revision", s.get("revision", "")), "Update UI", "primary", True)
               if state != "unavailable" and not pending else '<button disabled type="button">Update UI</button>')
@@ -4023,15 +4123,15 @@ def ui_theme_update_panel(csrf, s):
 def browser_update_panel(csrf, s):
     update = s.get("browser_update", {})
     state = update.get("state")
-    out = ('<section class="update-card"><div class="update-card-head"><div><h3>Update Application</h3>'
-           '<small class="muted">Installed: ' + esc((s.get("application_revision") or "")[:12] or "Unknown") + '</small></div>')
+    out = ('<section class="update-card"><div class="update-card-head"><div><h3>Application update</h3>'
+           '<small class="muted">Installed: v1.0.3</small></div>')
     if state == "ready" and not s.get("protection"):
         out += '</div><p>Version ' + esc(update["version"]) + ' ready to install.</p>'
-        out += '<details class="update-auth"><summary>Install update</summary>' + form(csrf, "browser_update", hidden("revision", s.get("revision", "")) + hidden("candidate", update["candidate"])
+        out += '<details class="update-auth"><summary>Update application</summary><p>Install the verified release? Monitoring may restart. Automatic protection stays off; review and re-enable after maintenance.</p>' + form(csrf, "browser_update", hidden("revision", s.get("revision", "")) + hidden("candidate", update["candidate"])
                           + field("current", "Current administrator password", "", "password")
-                          + check("confirm", "Install the staged signed release; protection stays off"), "Update UPS Control", "primary") + '</details>'
+                          + hidden("confirm", "yes"), "Confirm and update", "primary") + '</details>'
     else:
-        out += '<button disabled type="button">Update Application</button></div>'
+        out += '<button disabled type="button">Update application</button></div>'
         if state == "ready":
             out += '<p class="warn">Disable automatic protection before updating.</p>'
         elif state == "queued":
@@ -4040,7 +4140,7 @@ def browser_update_panel(csrf, s):
             out += '<p class="warn">Maintenance requires console inspection.</p>'
         else:
             out += '<p class="muted">No signed release staged.</p>'
-    out += '<details class="update-info"><summary>Update requirements</summary><p class="muted">Only independently signed, console-staged releases are accepted. The browser cannot supply code, URLs or signing keys. Provision the maintenance service and owner public key from the trusted console.</p>'
+    out += '<details class="update-info"><summary>Update requirements</summary><p class="muted">Only independently signed, console-staged releases are accepted. The browser cannot supply code, URLs or signing keys. Provision the maintenance service and owner public key from the trusted console.</p><p>Installed revision: ' + esc((s.get("application_revision") or "")[:12] or "Unknown") + '</p>'
     if state == "ready":
         out += '<p class="muted">Commit: ' + esc(update["commit"][:12]) + ' · Sequence: ' + esc(str(update["sequence"])) + '</p>'
     return out + '</details></section>'
@@ -4552,8 +4652,8 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out += notification_panel(csrf, s)
     out += (
         '<div data-settings-tile="backups" id="backups"><section><h2>Backup &amp; updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.3</strong></div><div class="settingsrow"><span>Update source</span><strong>Verified signed staging / console</strong></div>'
-        + '<details id="software-update" open><summary>Update UPS Control</summary>' + ui_theme_update_panel(csrf, s) + browser_update_panel(csrf, s) + '</details>'
-        + '<div class="maintenance-block"><h3>Private local backups</h3><p class="settings-note">Root-only backups contain private configuration. Export and reviewed policy restore require the trusted VM console. Never restore power authorization from a backup.</p>'
+        + '<details id="software-update" open><summary>Update UPS Control</summary>' + ui_theme_update_panel(csrf, s) + browser_update_panel(csrf, s) + '<section class="update-card"><div class="update-card-head"><div><h3>Backups</h3><small class="muted">Configuration and recovery</small></div><a href="#backups" data-update-backups>Manage backups</a></div></section></details>'
+        + '<div class="maintenance-block" id="local-backups"><h3>Private local backups</h3><p class="settings-note">Root-only backups contain private configuration. Export and reviewed policy restore require the trusted VM console. Never restore power authorization from a backup.</p>'
         + form(csrf, "backup", "", "Create backup", "", True)
         + form(csrf, "backups", "", "List backups", "secondary", True)
         + "</div></section></div></div></div>"
@@ -4990,9 +5090,9 @@ UI_LAYOUT_JS = r"""(function(){
 'use strict';
 document.documentElement.classList.add('js-ready');
 const uiStatus=document.getElementById('ui-update-state');
-const uiPending=uiStatus&&['queued','checking','downloading','verifying','installing'].includes(uiStatus.dataset.state);
+const uiPending=uiStatus&&['queued','checking','downloading','verifying','backing_up','installing','validating','rolling_back'].includes(uiStatus.dataset.state);
 if(uiPending){
- const captions={queued:'Queued…',checking:'Checking for updates…',downloading:'Downloading…',verifying:'Verifying…',installing:'Installing…'};
+ const captions={queued:'Queued…',checking:'Checking for updates…',downloading:'Downloading…',verifying:'Verifying…',backing_up:'Creating recovery backup…',installing:'Installing…',validating:'Validating installation…',rolling_back:'Restoring previous UI…'};
  const refreshUI=async()=>{
   try{
    const res=await fetch('/ui-theme-update-status',{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(5000)});
@@ -5050,6 +5150,7 @@ let moved=null,placeholder=null,trigger=null;
 function close(){if(!modal)return;if(modal.open)modal.close();restore();}
 function restore(){if(moved&&placeholder){placeholder.replaceWith(moved);moved.open=false;for(const input of moved.querySelectorAll('input[type=password]'))input.value='';for(const result of moved.querySelectorAll('.local-probe-result')){result.textContent='';result.hidden=true;}}moved=null;placeholder=null;slot.replaceChildren();if(trigger&&trigger.isConnected)trigger.focus();trigger=null}
 if(modal){modal.addEventListener('close',restore);document.getElementById('ui-dialog-close').addEventListener('click',close);}
+document.querySelector('[data-update-backups]')?.addEventListener('click',()=>{close();});
 document.addEventListener('click',e=>{
  const b=e.target.closest('[data-dialog]');if(!b||!modal||typeof modal.showModal!=='function')return;
  const d=document.getElementById(b.dataset.dialog);if(!d)return;
