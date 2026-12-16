@@ -26,19 +26,21 @@ clear
     trap 'rm -rf -- "$WORK"' EXIT
     curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 60 \
         "https://raw.githubusercontent.com/$REPO/main/release-channel.json" -o "$WORK/head.json"
-    PVEUPS_COMMIT=$(python3 -I - "$WORK/head.json" <<'PY'
+    identity=$(python3 -I - "$WORK/head.json" <<'PY'
 import json,re,sys
 d=json.load(open(sys.argv[1]))
 s=d.get("commit","")
 if d.get("version")!="1.0.4" or not re.fullmatch(r"[a-f0-9]{40}",s):
     sys.exit("No approved v1.0.4 release")
-print(s)
+if type(d.get("run_id")) is not int or d["run_id"] <= 0: sys.exit("Invalid regression run")
+print(s,d["run_id"])
 PY
 )
+    read -r PVEUPS_COMMIT run_id <<< "$identity"
     export PVEUPS_COMMIT
     curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 60 \
         "https://api.github.com/repos/$REPO/actions/workflows/lab-regression.yml/runs?branch=main&event=push&head_sha=$PVEUPS_COMMIT&per_page=20" -o "$WORK/ci.json"
-    python3 -I - "$WORK/ci.json" "$PVEUPS_COMMIT" "$REPO" <<'PY'
+    python3 -I - "$WORK/ci.json" "$PVEUPS_COMMIT" "$REPO" "$run_id" <<'PY'
 import json,sys
 d=json.load(open(sys.argv[1]))
 runs=[r for r in d.get("workflow_runs",[]) if r.get("head_sha")==sys.argv[2]
@@ -46,7 +48,7 @@ runs=[r for r in d.get("workflow_runs",[]) if r.get("head_sha")==sys.argv[2]
 if not runs:
     sys.exit("No exact-main regression. Installation stopped.")
 r=max(runs,key=lambda r:r["id"])
-if not (r.get("repository",{}).get("full_name")==sys.argv[3]
+if not (r.get("id")==int(sys.argv[4]) and r.get("repository",{}).get("full_name")==sys.argv[3]
         and r.get("path")==".github/workflows/lab-regression.yml"
         and r.get("status")=="completed" and r.get("conclusion")=="success"):
     sys.exit("Exact-main regression not successful. Installation stopped.")

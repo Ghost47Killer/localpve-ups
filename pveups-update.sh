@@ -43,7 +43,12 @@ PY
 }
 # Keep this guard shared between the self-test and the actual update path.
 supports_target(){
-    (( $1 >= 0 && $1 <= 24 ))
+    local i
+    (( $1 >= 0 && $1 <= 24 )) || return 1
+    for (( i=20; i<=$1; i++ )); do
+        [[ ${versions[i]:-} == "1.0.$((i-20))" ]] || return 1
+    done
+    return 0
 }
 first_migration(){
     local current=$1 target=$2
@@ -95,9 +100,12 @@ if [[ "${1:-}" == --self-test ]]; then
     [[ $(first_migration 20 22) == 21 ]]
     [[ $(first_migration 21 22) == 22 ]]
     [[ $(first_migration 22 22) == 22 ]]
+    versions+=(1.0.0 1.0.1 1.0.2 1.0.4)
+    if supports_target 23; then die 'Missing migration anchor accepted'; fi
+    versions[23]=1.0.3
+    versions+=(1.0.4)
     supports_target 22 || die '1.0.2 migration unexpectedly blocked'
     supports_target 23 || die '1.0.3 migration unexpectedly blocked'
-    versions+=(1.0.0 1.0.1 1.0.2 1.0.3 1.0.4)
     [[ $(index_of 1.0.4) == 24 && $(first_migration 23 24) == 24 && $(first_migration 24 24) == 24 ]]
     supports_target 24 || die "1.0.4 migration unexpectedly blocked"
     if supports_target 25; then die 'Unsupported future migration accepted'; fi
@@ -283,10 +291,10 @@ current=$(index_of "${installed%-local-lab-web}") || die "Unsupported installed 
 target=$(index_of "${release[0]}") || die 'Unknown channel target.'
 commit="${release[1]}"; run="${release[2]}"
 "${CURL[@]}" "https://api.github.com/repos/$REPO/actions/runs/$run" -o "$WORK/ci.json"
-python3 - "$WORK/ci.json" "$commit" <<'PY'
+python3 -I - "$WORK/ci.json" "$commit" "$run" <<'PY'
 import json,sys
 d=json.load(open(sys.argv[1]))
-if not (d.get('head_sha')==sys.argv[2] and d.get('conclusion')=='success' and d.get('status')=='completed' and d.get('name') in ('Lab regression checks','PVEUPS regression checks') and d.get('event')=='push' and d.get('head_branch')=='main' and d.get('path')=='.github/workflows/lab-regression.yml' and d.get('repository',{}).get('full_name')=='Ghost47Killer/localpve-ups'):
+if not (d.get('id')==int(sys.argv[3]) and d.get('head_sha')==sys.argv[2] and d.get('conclusion')=='success' and d.get('status')=='completed' and d.get('name') in ('Lab regression checks','PVEUPS regression checks') and d.get('event')=='push' and d.get('head_branch')=='main' and d.get('path')=='.github/workflows/lab-regression.yml' and d.get('repository',{}).get('full_name')=='Ghost47Killer/localpve-ups'):
     sys.exit('Release CI has not passed for this exact commit.')
 PY
 echo "[PASS] Verified release: ${release[0]} ($commit)"

@@ -14,6 +14,8 @@ PVEUPS monitors network UPS devices from a dedicated Debian 13 controller and re
 
 ## Operator controls
 
+NUT is monitoring-only. Configuring any NUT endpoint blocks automatic protection for the controller. Use the [compatibility guide](docs/UPS-RUNTIME-COMPATIBILITY.md) before changing drivers.
+
 - Free-text cluster IDs/names, existing groups preserved, independent or coordinated shutdown; standalone nodes supported. Assign groups and attached UPS devices directly in the node table and save together. One active controller; multi-controller synchronization is deferred.
 - Up to 20 UPS devices and 32 Proxmox nodes, named attachments, ANY/ALL feed policies, global/custom thresholds and monitor-only mode. New configurations default to 14 days of telemetry history; existing explicit settings are preserved.
 - Manual individual or group shutdown from Protection or Testing; two confirmations, no password re-entry.
