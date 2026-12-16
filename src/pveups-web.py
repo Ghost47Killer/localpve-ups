@@ -3149,6 +3149,91 @@ body.workspace{--sidebar-width:224px;--topbar-height:66px}
 @media(max-width:720px){.workspace .dashboard-secondary{grid-template-columns:minmax(0,1fr)}.workspace .dashboard-primary .ups-card .ups-metrics{gap:8px}.workspace .dashboard-primary .ups-card .stats{padding-left:8px}.workspace .dashboard-primary .ups-card .stats strong{font-size:15px}.workspace>header .right{gap:5px}.workspace>header .right button{padding:5px 6px}}
 @media(max-width:360px){.workspace .dashboard-primary .ups-card .ups-metrics{grid-template-columns:minmax(0,1fr)}.workspace .dashboard-primary .ups-card .stats{border:0;padding:8px 0 0}}
 
+
+/* UI-04: reviewed visual layout. Operational controls remain unchanged. */
+:root{--bg:#0d1521;--panel:#172435;--field:#101c2b;--fg:#e6edf5;--mut:#94a8be;--line:#2b3c51;--accent:#59c8aa;--primary:#187c70;--sidebar-panel:#111c2b;--soft:#18333a}
+:root[data-theme=light]{--bg:#edf2f6;--panel:#fff;--field:#f4f7fa;--fg:#22354b;--mut:#5b7188;--line:#d5dfe9;--accent:#137b63;--primary:#187c70;--sidebar-panel:#f9fbfd;--soft:#e6f3ef}
+body.workspace{--sidebar-width:210px;--topbar-height:59px}
+.workspace>header{background:var(--bg)}
+.workspace>header nav{background:var(--sidebar-panel)}
+.workspace>header nav a{border-radius:8px}
+.workspace>header nav a[aria-current=page]{background:var(--soft)}
+.workspace>main{padding-top:24px}
+.workspace .toolbar{margin-bottom:14px}
+.workspace .summary-grid .tile{padding:14px 16px}
+.workspace .summary-grid .metric{font-variant-numeric:tabular-nums;letter-spacing:-.5px}
+.workspace .dashboard-primary{gap:16px}
+.workspace .dashboard-primary>div>.panelhead,.workspace .dashboard-primary #dashboard-nodes>.panelhead{min-height:32px;margin:0 0 9px;align-items:center}
+.workspace .dashboard-primary .section-links{gap:8px}
+.workspace .dashboard-primary .section-links button{padding:6px 10px;border:1px solid var(--line);border-radius:6px;background:var(--field)}
+.workspace .dashboard-primary .ups-card,.workspace .dashboard-primary .ups-card:only-child{padding:14px 16px;border-radius:10px;container-type:inline-size;min-width:0}
+.workspace .dashboard-primary .ups-card .panelhead:first-child,.workspace .dashboard-primary .ups-card:only-child .panelhead:first-child{display:flex;grid-area:auto;align-items:flex-start;margin:0 0 8px;gap:8px}
+.workspace .dashboard-primary .ups-card .panelhead:first-child h3,.workspace .dashboard-primary .ups-card:only-child .panelhead:first-child h3{font-size:15px;line-height:1.4;margin:0 0 2px}
+.workspace .dashboard-primary .ups-card .panelhead h3 small{font-weight:400}
+.workspace .dashboard-primary .ups-card:only-child .panelhead:first-child .state{margin:0;display:inline-block}
+.workspace .dashboard-primary .ups-card .ups-metrics{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,2fr);gap:14px;align-items:center;border-block:1px solid var(--line);padding:12px 0;margin:10px 0 0}
+.workspace .dashboard-primary .ups-card .battery-meter{min-width:0;grid-area:auto}
+.workspace .dashboard-primary .ups-card .battery-line,.workspace .dashboard-primary .ups-card:only-child .battery-line{grid-area:auto;display:block;margin:0 0 6px}
+.workspace .dashboard-primary .ups-card .battery-line .metric{font-size:27px;line-height:1.2;letter-spacing:-.6px}
+.workspace .dashboard-primary .ups-card progress,.workspace .dashboard-primary .ups-card:only-child progress{grid-area:auto;width:100%;height:6px;margin:0;appearance:none;-webkit-appearance:none;border:0;border-radius:8px;background:var(--line);overflow:hidden}
+.workspace .dashboard-primary .ups-card .stats,.workspace .dashboard-primary .ups-card:only-child .stats{grid-area:auto;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px 12px;align-items:start;margin:0;padding:6px 0 6px 14px;border:0;border-left:1px solid var(--line);min-width:0}
+.workspace .dashboard-primary .ups-card .stats>div{background:none;padding:0;min-width:0}
+.workspace .dashboard-primary .ups-card .stats strong,.workspace .dashboard-primary .ups-card:only-child .stats strong{font-size:17px;line-height:1.3;white-space:nowrap}
+.workspace .dashboard-primary .ups-card .stats .load-bar{height:5px;margin:5px 0 0}
+.workspace .dashboard-primary .ups-card .panelhead:last-child,.workspace .dashboard-primary .ups-card:only-child .panelhead:last-child{grid-area:auto;border:0;margin:0;padding:10px 0 0;align-items:center}
+@container(max-width:580px){.workspace .dashboard-primary .ups-card .stats,.workspace .dashboard-primary .ups-card:only-child .stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@container(max-width:310px){.workspace .dashboard-primary .ups-card .ups-metrics{grid-template-columns:minmax(0,1fr)}.workspace .dashboard-primary .ups-card .stats,.workspace .dashboard-primary .ups-card:only-child .stats{border-left:0;border-top:1px solid var(--line);padding:8px 0 0}}
+.workspace #dashboard-nodes .dashboard-group{margin:0 0 10px;padding:10px 14px;border-radius:10px}
+.workspace #dashboard-nodes .dashboard-group>.panelhead{margin:0 0 5px;align-items:center;gap:6px;flex-wrap:wrap}
+.workspace #dashboard-nodes .dashboard-group h3{margin:0;font-size:14px}
+.workspace #dashboard-nodes .node-list{gap:0}
+.workspace #dashboard-nodes .node-mini{padding:8px 0;gap:8px;min-height:0;line-height:1.3}
+.workspace #dashboard-nodes .node-mini strong{font-size:13px}
+.workspace #dashboard-nodes .node-mini small{font-size:11px}
+.workspace #dashboard-nodes .node-mini>div:first-child{padding-left:23px;position:relative}
+.workspace #dashboard-nodes .node-mini>div:first-child::before{content:"▤";position:absolute;left:2px;top:50%;transform:translateY(-50%);color:var(--mut);font-size:16px}
+.workspace #dashboard-nodes .node-mini-actions button{padding:6px 9px}
+.workspace #dashboard-nodes .cluster-actions{display:flex;justify-content:flex-end;margin-top:7px}
+.workspace #dashboard-nodes .cluster-actions button{padding:6px 10px}
+.workspace #power-topology .power-map-scroll{max-height:none;overflow-x:auto;overflow-y:hidden;background:transparent;border:0;margin:8px 0}
+.workspace #power-topology .power-map{width:100%;min-width:480px;max-width:1100px;height:auto;max-height:320px;margin:0 auto;display:block}
+.workspace #power-topology .power-map-scroll.large-map{max-height:520px;overflow:auto}
+.workspace #power-topology .large-map .power-map{max-height:none;max-width:900px}
+.workspace .power-map .map-group{fill:var(--field);stroke:var(--line);stroke-width:1}
+.workspace .power-map .map-node,.workspace .power-map .map-source{fill:var(--field)}
+.workspace .power-map .map-link{opacity:1}
+.workspace .map-key{gap:12px;font-size:11px;margin:6px 0}
+.workspace .dashboard-secondary{grid-template-columns:repeat(3,minmax(0,1fr));align-items:stretch}
+.workspace .dashboard-secondary>section{margin:0;min-width:0}
+.workspace .dashboard-secondary .timing-detail{grid-column:auto}
+.workspace .dashboard-secondary .timing-detail details{border:0;padding:0}
+.workspace .dashboard-secondary .timing-detail summary{font-size:16px}
+.workspace .dashboard-secondary .timing-detail details[open] summary{margin-bottom:8px}
+.workspace #dashboard>.dashboard-secondary{margin-bottom:14px}
+.workspace .power-alert.good small{display:block;margin:0;font-size:11px}
+.workspace .power-alert.good{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.workspace .power-alert strong{font-size:14px}
+.workspace .settings-grid{align-items:start}
+.workspace .settings-grid>div>section{border-radius:10px}
+.workspace .settings-grid .settingsrow{padding:9px 0}
+.workspace .settings-grid h2{font-size:16px}
+body:not(.workspace){min-height:100dvh;display:flex;flex-direction:column}
+body:not(.workspace)>main{flex:1;width:100%;display:grid;place-items:center;padding:24px}
+body:not(.workspace)>header{background:var(--bg)}
+body:not(.workspace) .login{width:min(100%,410px);max-width:410px;margin:0;padding:28px;border-radius:14px;box-shadow:0 18px 60px #0002}
+body:not(.workspace) .login .login-brand{display:flex;align-items:center;gap:10px;margin-bottom:22px;font-size:15px;font-weight:650}
+body:not(.workspace) .login .login-brand img{width:34px;height:34px}
+body:not(.workspace) .login h1{font-size:24px;margin:0 0 6px}
+body:not(.workspace) .login form{margin-top:18px}
+body:not(.workspace) .login label{margin:10px 0;font-size:13px}
+body:not(.workspace) .login input{padding:11px 12px;border-radius:7px}
+body:not(.workspace) .login input:autofill{box-shadow:0 0 0 1000px var(--field) inset;-webkit-text-fill-color:var(--fg);color:var(--fg)}
+body:not(.workspace) .login input:-webkit-autofill{box-shadow:0 0 0 1000px var(--field) inset;-webkit-text-fill-color:var(--fg)}
+body:not(.workspace) .login button{min-height:42px;border-radius:7px;font-size:14px}
+body:not(.workspace) .login p:last-child{margin:14px 0 0}
+@media(max-width:1000px){.workspace .dashboard-secondary{grid-template-columns:repeat(2,minmax(0,1fr))}.workspace .dashboard-secondary .timing-detail{grid-column:1/-1}}
+@media(max-width:720px){.workspace .dashboard-secondary{grid-template-columns:minmax(0,1fr)}.workspace .dashboard-primary .ups-card,.workspace .dashboard-primary .ups-card:only-child{padding:12px}.workspace #power-topology .power-map{max-height:none}.workspace #power-topology .power-map-scroll{overflow-x:auto}.workspace .power-alert.good{align-items:flex-start}.workspace .summary-grid .tile{padding:12px}}
+
 """
 
 
@@ -3351,7 +3436,7 @@ def wrap(body, title="UPS Control", csrf=None):
 def login_page(error=""):
     msg = '<p class="warn">' + esc(error) + "</p>" if error else ""
     return wrap(
-        '<section class="login"><h1>Sign in</h1><p class="muted">Restricted local UPS management</p>'
+        '<section class="login"><div class="login-brand"><img src="/favicon.svg" alt="">UPS Control</div><h1>Sign in</h1><p class="muted">Manage your power infrastructure.</p>'
         + msg
         + '<form method="post" action="/login">'
         + field("username", "Username", "admin")
@@ -3728,8 +3813,7 @@ def dashboard_nodes(s):
         name, nodes = group["name"], group["nodes"]
         out += '<div class="dashboard-group"><div class="panelhead"><h3>' + esc(name or "Standalone") + '</h3>'
         if name:
-            out += '<small>' + esc(group["mode"].title()) + ' · ' + str(len(nodes)) + ' nodes</small>'
-            out += dashboard_shutdown_button("cluster:" + name, "Shut down cluster", bool(s.get("firewall") and all(map(ready, nodes))))
+            out += '<small>' + esc(group["mode"].title()) + ' · ' + str(len(nodes)) + (' node' if len(nodes) == 1 else ' nodes') + '</small>'
         out += '</div><div class="node-list">'
         for n in nodes:
             status = ({"live": "Verified for shutdown", "legacy": "Legacy · re-enroll"}.get(
@@ -3740,7 +3824,10 @@ def dashboard_nodes(s):
                     + '</small><small class="' + ("good" if ready(n) else "muted") + '">' + esc(status)
                     + '</small></div><div class="node-mini-actions">' + ui_button("Manage", "node-" + n["ip"])
                     + dashboard_shutdown_button(n["ip"], "Shutdown", bool(s.get("firewall") and ready(n))) + "</div></div>")
-        out += '</div></div>'
+        out += '</div>'
+        if name:
+            out += '<div class="cluster-actions">' + dashboard_shutdown_button("cluster:" + name, "Shut down cluster", bool(s.get("firewall") and all(map(ready, nodes)))) + '</div>'
+        out += '</div>'
     return out + '<small class="muted">Enrollment status, not live host power or reachability.</small></section>'
 
 
@@ -3758,9 +3845,17 @@ def power_map(s):
     def short(value):
         return esc(value if len(value) <= 27 else value[:26] + "…")
     positions = {u["ip"]: y(i, len(sources)) for i, u in enumerate(sources)}
-    out = ('<div class="power-map-scroll"><svg class="power-map" viewBox="0 0 760 ' + str(height)
+    out = ('<div class="power-map-scroll' + (' large-map' if max(len(sources), len(nodes)) > 8 else '') + '"><svg class="power-map" viewBox="0 0 760 ' + str(height)
            + '" role="img" aria-label="Configured UPS to node trigger feeds">'
-           '<text x="16" y="21" class="map-caption">UPS sources</text><text x="482" y="21" class="map-caption">Proxmox targets</text>')
+           '<text x="16" y="21" class="map-caption">UPS sources</text><text x="482" y="21" class="map-caption">Proxmox clusters</text>')
+    offset = 0
+    for group in topology_groups(s):
+        count = len(group["nodes"])
+        if count:
+            top = y(offset, len(nodes)) - 25
+            bottom = y(offset + count - 1, len(nodes)) + 25
+            out += '<rect class="map-group" x="476" y="' + str(top) + '" width="274" height="' + str(bottom - top) + '" rx="8"/>'
+            offset += count
     for i, node in enumerate(nodes):
         dest = y(i, len(nodes))
         for feed in topology_feeds(s, node):
@@ -3780,7 +3875,11 @@ def power_map(s):
         center = y(i, len(nodes))
         mode = "AND" if node.get("ups_policy", "any") == "all" else "OR"
         stage = effective_stage(s, node)
-        label = (node.get("cluster") or "Standalone") + " · " + mode + " · " + ("Last" if stage == 9 else "Stage " + str(stage))
+        feeds = topology_feeds(s, node)
+        feed_label = "Single feed" if len(feeds) == 1 else mode + " · " + str(len(feeds)) + " feeds"
+        label = (node.get("cluster") or "Standalone") + " · " + feed_label
+        if node.get("local"):
+            label += " · Controller"
         out += ('<g><title>' + esc(node["name"] + " · " + label) + '</title>'
                 '<rect class="map-node" x="482" y="' + str(center-21) + '" width="262" height="42" rx="6"/>'
                 '<text x="492" y="' + str(center-3) + '">' + short(node["name"]) + '</text>'
@@ -3794,7 +3893,7 @@ def power_topology(s):
     if not s.get("ups") or not s.get("nodes"):
         return ""
     out = '<section id="power-topology"><div class="panelhead"><h2>Power dependencies</h2><a href="#nodes">Manage assignments</a></div>'
-    out += '<p class="muted">Configured trigger feeds, not a physical cabling diagram. Unknown readings are not evidence of utility.</p>' + power_map(s) + '<details class="topology-details"><summary>Complete feed assignments and policy details</summary><div class="grid topology-grid">'
+    out += power_map(s) + '<details class="topology-details"><summary>Complete feed assignments and policy details</summary><div class="grid topology-grid">'
     for u in s["ups"]:
         out += '<div class="tile"><strong>' + esc(u["name"]) + '</strong><small>' + esc(u["ip"]) + '</small><div class="state muted" id="topology-ups-' + esc(u["ip"]) + '">Unknown</div></div>'
     out += '</div>'
@@ -3813,7 +3912,7 @@ def power_topology(s):
             out += '</div><div class="dependency-flow">↓ ' + esc(mode) + ' · ' + esc("Selected feeds" if node.get("ups_ips") else "All configured UPS devices") + '</div>'
             out += '<small>' + esc(policy) + ' · ' + esc("Controller host · last" if stage == 9 else "Stage " + str(stage)) + '</small></article>'
         out += '</div></div>'
-    return out + '</details><small>Monitor-only members of an active coordinated cluster may still be included in group shutdown. Feed colors report observations, not shutdown authorization.</small></section>'
+    return out + '<p class="muted small">Monitor-only members of an active coordinated cluster may still be included in group shutdown. Feed colors report observations, not shutdown authorization.</p></details><small>Configured trigger feeds, not physical wiring. Unknown readings are not evidence of utility.</small></section>'
 
 
 
@@ -4073,7 +4172,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + "</div></div>"
     )
     out += (
-        '<div class="grid summary-grid"><a class="tile summary-link" href="#ups"><small>UPS online / configured</small><div class="metric" id="online-count">— / '
+        '<div class="grid summary-grid"><a class="tile summary-link" href="#ups"><small>UPS online</small><div class="metric" id="online-count">— / '
         + str(len(s["ups"]))
         + '</div></a><a class="tile summary-link" href="#nodes"><small>Proxmox nodes</small><div class="metric">'
         + str(len(s["nodes"]))
@@ -4100,8 +4199,8 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out += dashboard_nodes(s) + '</div></div>'
     out += '<div class="dashboard-secondary">' + power_topology(s)
     out += '<section><h2>Shutdown operation status</h2><div id="operation-progress" aria-live="polite">No recent operation loaded.</div><small class="muted">Accepted is not proof of physical poweroff. A running record may survive interruption; check timestamps and host console.</small></section>'
-    out += '<section class="timing-detail"><details><summary>Shutdown timing diagnostics</summary><div id="deadline-diagnostics" aria-live="polite">Waiting for retained timing evidence.</div><small class="muted">Estimates from the last valid decision, not authorization or guaranteed battery life. Readiness, cluster checks and new samples may shorten dispatch time.</small><p id="startup-reconciliation" class="muted small"></p></details></section>'
     out += '<section><h2>Operational health</h2><p id="receiver-health">Waiting for scheduled receiver checks.</p><p id="incident-storage-health" role="status">Checking incident storage capacity.</p><small class="muted">UPS data is checked continuously. Receiver checks are read-only and scheduled when utility is stable. Authorization alone does not prove readiness.</small></section>'
+    out += '<section class="timing-detail"><details><summary>Shutdown timing diagnostics</summary><div id="deadline-diagnostics" aria-live="polite">Waiting for retained timing evidence.</div><small class="muted">Estimates from the last valid decision, not authorization or guaranteed battery life. Readiness, cluster checks and new samples may shorten dispatch time.</small><p id="startup-reconciliation" class="muted small"></p></details></section>'
     out += '</div>'
     out += (
         '<section><div class="panelhead"><h2>Shutdown protection</h2><span id="dashboard-protection" class="badge">'
@@ -4620,13 +4719,13 @@ function render(d){
   if(r){online++;if(r.source===5)batteryCount++;else if(r.source===3)utilityCount++;else otherCount++;if(r.battery_status===4||r.battery_status===3)criticalCount++;}
   const box=document.createElement('article');box.className='tile ups-card '+st[1];live.appendChild(box);
   const head=document.createElement('div');head.className='panelhead';box.appendChild(head);
-  const identity=document.createElement('div');head.appendChild(identity);add(identity,'h3',u.name);add(identity,'small',u.ip+' · SNMP v'+u.version);const metadata=[u.brand,u.location].filter(Boolean).join(' · ');if(metadata)add(identity,'div',metadata,'muted small');
+  const identity=document.createElement('div');head.appendChild(identity);const deviceTitle=add(identity,'h3',u.name);if(u.brand)add(deviceTitle,'small',' · '+u.brand,'muted');add(identity,'small',[u.ip,u.location].filter(Boolean).join(' · '));
   add(head,'span',st[0],'state '+st[1]);
   const layout=document.createElement('div');layout.className='ups-metrics';box.appendChild(layout);const meter=document.createElement('div');meter.className='battery-meter';layout.appendChild(meter);const battery=document.createElement('div');battery.className='battery-line';meter.appendChild(battery);add(battery,'small','Battery charge');add(battery,'strong',value(r?.charge,'%'),'metric');
   const progress=document.createElement('progress');progress.max=100;if(Number.isFinite(r?.charge)&&r.charge>=0&&r.charge<=100)progress.value=r.charge;else{progress.hidden=true;progress.value=0;}progress.setAttribute('aria-label','Battery charge');meter.appendChild(progress);
   const stats=document.createElement('div');stats.className='stats';layout.appendChild(stats);
-  for(const [label,v] of [['Remaining runtime',value(r?.runtime,' min')],['Load',value(m.load,'%')],['Input voltage',value(m.input_voltage,' V')],['Output voltage',value(m.output_voltage,' V')]]){const x=document.createElement('div');stats.appendChild(x);add(x,'small',label);add(x,'strong',v);if(label==='Load'&&Number.isFinite(m.load)&&m.load>=0&&m.load<=100){const p=document.createElement('progress');p.className='load-bar';p.max=100;p.value=m.load;p.setAttribute('aria-label','UPS load');x.appendChild(p);}}
-  const foot=document.createElement('div');foot.className='panelhead';box.appendChild(foot);add(foot,'small','Last poll: '+(fresh?timeText(t.at):'—'));
+  for(const [label,v] of [['Runtime',value(r?.runtime,' min')],['Load',value(m.load,'%')],['Input',value(m.input_voltage,' V')],['Output',value(m.output_voltage,' V')]]){const x=document.createElement('div');stats.appendChild(x);add(x,'small',label);add(x,'strong',v);if(label==='Load'&&Number.isFinite(m.load)&&m.load>=0&&m.load<=100){const p=document.createElement('progress');p.className='load-bar';p.max=100;p.value=m.load;p.setAttribute('aria-label','UPS load');x.appendChild(p);}}
+  const foot=document.createElement('div');foot.className='panelhead';box.appendChild(foot);add(foot,'small','SNMP v'+u.version+' · Last poll: '+(fresh?timeText(t.at):'—'));
   const b=add(foot,'button','Details','secondary');b.type='button';b.dataset.dialog='details-'+u.ip;
   const row=document.getElementById('row-'+u.ip);
   if(row){for(const [key,v] of [['state',st[0]],['charge',value(r?.charge,'%')],['runtime',value(r?.runtime,' min')],['load',value(m.load,'%')]]){const cell=row.querySelector('[data-reading="'+key+'"]');if(cell){cell.textContent=v;if(key==='state')cell.className='state '+st[1]}}}
