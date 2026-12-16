@@ -176,14 +176,16 @@ def validate_draft(d):
     if s["bind"] in ips:
         fail("An endpoint cannot be the web interface address.")
     validate_policy(d)
+    if d.get("protection") or d.get("authorization"):
+        core().require_snmp_protection(d)
     for u in d["ups"]:
         label(u["name"])
         for k in ("brand", "location"):
             ups_metadata(u.get(k, ""))
         try:
-            core().profile(u)
+            core().validate_ups_endpoint(u)
         except (RuntimeError, KeyError, ValueError):
-            fail("Invalid SNMP profile, port or credentials.")
+            fail("Invalid UPS profile, port or credentials.")
     for n in d["nodes"]:
         label(n["name"])
         if type(n["local"]) is not bool:
@@ -210,6 +212,8 @@ def missing(s):
     issues = []
     if not s["ups"]:
         issues.append("Add a UPS.")
+    if any(u.get("driver")=="nut" for u in s["ups"]):
+        issues.append("NUT is monitoring-only in this candidate.")
     if not s["nodes"]:
         issues.append("Add a Proxmox node.")
     targets = ui_protection_targets(s)
@@ -318,6 +322,8 @@ def sanitized(d):
                     "privacy",
                     "thresholds",
                     "driver",
+                    "nut_device",
+                    "nut_isolated_network",
                 )
                 if k in u
             }
@@ -498,6 +504,7 @@ def firewall_ok():
 
 
 def authorize_protection_enable(d, f):
+    core().require_snmp_protection(d)
     if f.get("confirm") != "yes":
         fail("Confirm automatic shutdown authorization.")
     if not d.get("revision") or f.get("revision") != d["revision"]:
@@ -632,7 +639,9 @@ def manual_shutdown(d, f):
 def ups_from_form(d, f):
     a = addr(f["ip"])
     v = f["version"]
-    old = next((x for x in d["ups"] if x["ip"] == a and x["version"] == v), {})
+    if any(x["ip"]==a and x.get("driver")=="nut" for x in d["ups"]):
+        fail("NUT endpoint editing requires the dedicated configuration workflow.")
+    old = next((x for x in d["ups"] if x["ip"] == a and x.get("version") == v), {})
     u = dict(ip=a, name=label(f["name"]), version=v, port=core().number(f.get("port", "161"), 1, 65535))
     for k in ("brand", "location"):
         u[k] = ups_metadata(f.get(k, old.get(k, "")))
@@ -2890,6 +2899,8 @@ def initial_password_page(csrf, error=""):
 
 def ups_form(csrf, u=None, version="3"):
     u = u or {}
+    if u.get("driver")=="nut":
+        return '<p class="muted">NUT monitoring-only candidate. Dedicated editing is not yet available.</p>'
     v = u.get("version", version)
     editing = bool(u)
     fields = (
@@ -3594,8 +3605,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             + esc(u["name"])
             + "</strong><br><small>"
             + suffix
-            + " · SNMP v"
-            + esc(u["version"])
+            + (" · NUT (monitoring only)" if u.get("driver")=="nut" else " · SNMP v"+esc(u.get("version","—")))
             + "</small></td><td>"
             + esc(u.get("brand") or "—")
             + "</td><td>"
@@ -3639,7 +3649,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
                 + k
                 + '">—</strong></div>'
             )
-        if u["version"] == "3":
+        if u.get("version") == "3":
             details += (
                 '<div class="settingsrow"><span>SNMP security</span><strong>v3 · '
                 + esc(u.get("level", "authPriv"))
@@ -4637,12 +4647,24 @@ def monitoring_api_view(data, now):
         if not isinstance(name,str) or len(name)>80 or not name.isprintable():
             fail("Invalid telemetry name.")
         driver=u.get("driver","rfc1628")
-        if driver not in ("rfc1628","apc-powernet","cyberpower"):
+        if driver not in ("rfc1628","apc-powernet","cyberpower","nut"):
             fail("Invalid telemetry driver.")
         reading=t.get("readings",{}).get(address) if fresh and isinstance(t.get("readings"),dict) else None
         metrics=t.get("metrics",{}).get(address) if fresh and isinstance(t.get("metrics"),dict) else None
         if not isinstance(reading,dict):
             reading=None
+        elif driver=="nut":
+            # Closed public telemetry projection; unknown duration remains null.
+            fields={"transport","battery_status","seconds","runtime","runtime_seconds","charge","source"}
+            selected={k:bounded(reading.get(k),maximum) for k,maximum in
+                      (("battery_status",3),("runtime",10080),("runtime_seconds",604800),("charge",100),("source",5))}
+            if (set(reading)!=fields or reading.get("transport")!="nut" or reading.get("seconds") is not None
+                    or any(v is None for v in selected.values()) or selected["battery_status"] not in (2,3)
+                    or selected["source"] not in (3,5) or selected["runtime"]!=selected["runtime_seconds"]//60
+                    or selected["charge"]==0 and selected["battery_status"]!=3):
+                reading=None
+            else:
+                reading=dict(selected,transport="nut",seconds=None)
         else:
             selected={k:bounded(reading.get(k),maximum) for k,maximum in
                       (("battery_status",4),("seconds",2**53-1),("runtime",10080),("charge",100),("source",7))}

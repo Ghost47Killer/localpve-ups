@@ -190,5 +190,29 @@ class NutTests(unittest.TestCase):
             m["nut_firewall_candidates"]([p,p])
 
 
+    def test_assembled_runtime_nut_monitor_only_and_firewall(self):
+        from unittest.mock import patch
+        root=Path(__file__).resolve().parents[1]
+        core=runpy.run_path(str(root/"src/pveups.py"))
+        profile=dict(ip="192.168.50.20",driver="nut",nut_device="lab",nut_isolated_network=True)
+        result=m["nut_controller_reading"](normalize(parse(response(),"lab")))
+        with patch.dict(core["read_ups"].__globals__,read_nut_candidate=lambda u:result,
+                        snmp=lambda *a,**k:self.fail("SNMP fallback")):
+            self.assertEqual(core["read_ups"](profile),result)
+            self.assertEqual(core["local_read_metrics"](profile),{})
+        self.assertEqual(core["validate_telemetry_reading"](result),result)
+        with self.assertRaises(RuntimeError):
+            core["validate_reading"](result)
+        with self.assertRaises(RuntimeError):
+            core["require_snmp_protection"]({"ups":[profile]})
+        core["require_snmp_protection"]({"ups":[{"ip":"192.168.50.21"}]})
+        text=core["firewall_text"]({"ups":[profile],"nodes":[]})
+        self.assertIn("ip daddr 192.168.50.20 tcp dport 3493",text)
+        self.assertNotIn("ip daddr 192.168.50.20 udp dport",text)
+        # Even a direct invocation of the automatic planner cannot use NUT.
+        with patch.dict(core["automatic_step"].__globals__,scoped_automatic_step=lambda *a:self.fail("dispatch")):
+            core["automatic_step"]({"protection":True,"authorization":"fixture","ups":[profile]}, {}, [], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

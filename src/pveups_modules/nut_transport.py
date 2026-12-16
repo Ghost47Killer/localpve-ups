@@ -1,7 +1,7 @@
 """Bounded read-only NUT transport for compatibility diagnostics.
 
 No credentials, SET, INSTCMD, FSD, LOGIN, or shutdown authorization.
-This is not yet connected to the controller's polling or recovery engine.
+The candidate runtime supports disarmed monitoring only; no recovery authority.
 """
 import ipaddress
 import re
@@ -9,10 +9,10 @@ import socket
 import time
 from decimal import Decimal
 
-MAX_BYTES = 65536
-MAX_LINE = 4096
-MAX_LINES = 512
-FIELDS = frozenset(("ups.status", "battery.charge", "battery.runtime"))
+NUT_MAX_BYTES = 65536
+NUT_MAX_LINE = 4096
+NUT_MAX_LINES = 512
+NUT_FIELDS = frozenset(("ups.status", "battery.charge", "battery.runtime"))
 
 
 class NutReadError(RuntimeError):
@@ -27,10 +27,10 @@ def device_name(value):
 
 def parse_variables(payload, name):
     name = device_name(name)
-    if not isinstance(payload, bytes) or len(payload) > MAX_BYTES or not payload.endswith(b"\n"):
+    if not isinstance(payload, bytes) or len(payload) > NUT_MAX_BYTES or not payload.endswith(b"\n"):
         raise NutReadError("Incomplete or oversized NUT response.")
     lines = payload.split(b"\n")[:-1]
-    if not 2 <= len(lines) <= MAX_LINES or any(len(line) > MAX_LINE for line in lines):
+    if not 2 <= len(lines) <= NUT_MAX_LINES or any(len(line) > NUT_MAX_LINE for line in lines):
         raise NutReadError("Invalid NUT response bounds.")
     try:
         rows = [line.decode("ascii").removesuffix("\r") for line in lines]
@@ -45,16 +45,16 @@ def parse_variables(payload, name):
         if not match or match[1] != name or match[2] in seen:
             raise NutReadError("Invalid or duplicate NUT variable.")
         seen.add(match[2])
-        if match[2] in FIELDS:
+        if match[2] in NUT_FIELDS:
             values[match[2]] = match[3]
-    if set(values) != FIELDS:
+    if set(values) != NUT_FIELDS:
         raise NutReadError("Required NUT telemetry unavailable.")
     return values
 
 
 def normalize(values):
     """Return diagnostic observations, NOT the controller reading schema."""
-    if set(values) != FIELDS:
+    if set(values) != NUT_FIELDS:
         raise NutReadError("Incomplete NUT telemetry.")
     tokens = values["ups.status"].split()
     flags = set(tokens)
@@ -111,15 +111,15 @@ def read_variables(address, name, port=3493, timeout=3.0):
             sock.sendall(f"LIST VAR {name}\n".encode("ascii"))
             while True:
                 sock.settimeout(remaining())
-                chunk = sock.recv(min(4096, MAX_BYTES + 1 - len(data)))
+                chunk = sock.recv(min(4096, NUT_MAX_BYTES + 1 - len(data)))
                 remaining()
                 if not chunk:
                     raise NutReadError("NUT connection closed before complete list.")
                 data.extend(chunk)
-                if len(data) > MAX_BYTES:
+                if len(data) > NUT_MAX_BYTES:
                     raise NutReadError("NUT response too large.")
                 lines = data.split(b"\n")
-                if len(lines) > MAX_LINES + 1 or any(len(line) > MAX_LINE for line in lines):
+                if len(lines) > NUT_MAX_LINES + 1 or any(len(line) > NUT_MAX_LINE for line in lines):
                     raise NutReadError("NUT response exceeds line bounds.")
                 if lines[0].startswith(b"ERR "):
                     raise NutReadError("NUT server refused read.")
@@ -137,7 +137,7 @@ def read_observation(address, name, port=3493, timeout=3.0):
 # One configured endpoint per IPv4 address is retained for compatibility with
 # the existing dependency graph; sharing an upsd address needs a new identity model.
 NUT_CANDIDATE_FIELDS = frozenset(("driver", "ip", "port", "nut_device",
-                                 "nut_isolated_network", "name", "thresholds"))
+                                 "nut_isolated_network", "name", "thresholds", "brand", "location"))
 NUT_READING_FIELDS = frozenset(("transport", "battery_status", "seconds",
                                "runtime", "runtime_seconds", "charge", "source"))
 
@@ -251,4 +251,17 @@ def nut_firewall_candidates(profiles):
     outgoing=[f'meta skuid "pveups-monitor" ip daddr {a} tcp dport {p} ct state new,established accept'
               for a,_,p in endpoints]
     return incoming,outgoing
+
+
+def has_nut_endpoints(config):
+    return any(u.get("driver") == "nut" for u in config.get("ups", []))
+
+
+def require_snmp_protection(config):
+    if has_nut_endpoints(config):
+        raise NutReadError("NUT is monitoring-only in this candidate. Automatic protection is unavailable.")
+
+
+def validate_telemetry_reading(reading):
+    return candidate_reading_validator(reading, validate_reading)
 

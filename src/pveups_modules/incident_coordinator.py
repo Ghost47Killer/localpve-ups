@@ -273,7 +273,7 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
 
 
 def automatic_step(c, state, readings, now, worker=None, clock=None, sample_started=None):
-    if c.get("protection") is not True or not c.get("authorization"):
+    if c.get("protection") is not True or not c.get("authorization") or has_nut_endpoints(c):
         return
     # Use one per-node incident path even for global threshold configurations.
     return scoped_automatic_step(c, state, readings, now, worker, clock, sample_started)
