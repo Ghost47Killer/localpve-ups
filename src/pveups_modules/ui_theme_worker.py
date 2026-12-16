@@ -173,11 +173,11 @@ def provision_ui_update():
 
 
 def request_ui_update(d, f):
-    if (set(f) != {"revision", "current", "confirm"} or not d.get("revision")
-            or f["revision"] != d["revision"] or f["confirm"] != "yes"):
-        fail("Confirm the UI update from the latest dashboard.")
-    if not check_password(f["current"], auth_record()):
-        fail("Current administrator password required.")
+    # The authenticated, CSRF-protected admin session and restricted web
+    # broker socket authorize bounded theme data only. Application updates
+    # retain their independent password and confirmation requirements.
+    if set(f) != {"revision"} or not d.get("revision") or f["revision"] != d["revision"]:
+        fail("Refresh the dashboard before updating the UI.")
     ui_update_guard()
     ui_update_unit_ok()
     state = ui_update_status()["state"]
