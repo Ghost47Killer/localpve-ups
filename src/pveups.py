@@ -1555,7 +1555,7 @@ def live_dispatch(c, deliver_one=deliver):
     def target(n):
         journal = c.get("_journal")
         deadline = c.get("_poweroff_deadline")
-        refresh = None
+        refresh = c.get("_poweroff_refresh")
         if c.get("_native_battery_limit") and deadline is not None:
             deadline, refresh = native_runtime_deadline(c, n, deadline)
         if deliver_one is not deliver:
@@ -2125,7 +2125,17 @@ def coordinated_dispatch(c, name, nodes, readings=()):
     power_end = final_dispatch_deadline(start, end, runtime_monotonic(), emergency=not complete)
     if stage_end is not None:
         power_end = min(power_end, stage_end)
-    results = live_dispatch(dict(c, nodes=nodes, _poweroff_deadline=power_end))
+    final_config = dict(c, nodes=nodes, _poweroff_deadline=power_end)
+    if complete and auth is not None:
+        # Final readiness can consume up to three SSH probes. A newer
+        # group-wide battery estimate must still constrain the final send.
+        # Each bounded_delivery retains the tightest observed cutoff.
+        # Preserve the separate expressly authorized emergency fallback.
+        def refresh_poweroff_deadline():
+            cutoff = latest_battery_cutoff(c, nodes, reserve)
+            return power_end if cutoff is None else min(power_end, cutoff)
+        final_config["_poweroff_refresh"] = refresh_poweroff_deadline
+    results = live_dispatch(final_config)
     if not complete:
         results = [(a, "NATIVE DEADLINE FALLBACK — " + result) for a, result in results]
     return results
