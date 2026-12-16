@@ -178,5 +178,14 @@ class StageTests(unittest.TestCase):
         self.assertEqual(self.activate(ticket,revoke=True)["status"],"activation_revoked")
 
 
+    def test_revocation_before_publication_is_terminal(self):
+        ticket=self.activation_ticket()
+        self.assertEqual(self.activate(ticket,revoke=True)["status"],"activation_revoked")
+        self.assertFalse(self.core["AUTHKEY"].exists())
+        with self.assertRaises(ValueError):
+            self.activate(ticket)
+        self.assertEqual(self.ledger.read_bytes(),b"original")
+
+
 if __name__=="__main__":
     unittest.main()

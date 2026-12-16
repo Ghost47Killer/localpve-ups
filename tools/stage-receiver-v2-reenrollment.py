@@ -269,13 +269,19 @@ def activation(c, verify, pre, archive, migration, generated, protocol, account,
                 raise ValueError("Existing activation identity differs.")
             phase=plan["phase"]
         else:
-            if exists or revoke:
-                raise ValueError("No matching activation plan.")
-            guard(True)
-            migration["drain"](run,uid=staged["uid"])
-            guard(True)
-            store("planned")
-            phase="planned"
+            if exists:
+                raise ValueError("Unexpected key without matching activation plan.")
+            if revoke:
+                # An authorized but not-yet-published key can also be
+                # permanently revoked. No ledger reset or power probe.
+                store("revoking")
+                phase="revoking"
+            else:
+                guard(True)
+                migration["drain"](run,uid=staged["uid"])
+                guard(True)
+                store("planned")
+                phase="planned"
         if revoke:
             # Ledger drift or unresolved evidence must not prevent exact-key revocation.
             if phase=="revoked" and exists:

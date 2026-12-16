@@ -317,6 +317,7 @@ def begin_fresh(c, target, host_pin, retired_key_pin, *, key_stage=stage_fresh_k
     target=c.c["ip"](target)
     path=c.cfg/".fresh-receiver-plan.json"
     with c.locked() as lease:
+        require_fresh_open(c)
         data=c.config()
         plan=c.r["safe_json"](path,0,optional=True)
         if plan is None:
@@ -357,7 +358,9 @@ def begin_fresh(c, target, host_pin, retired_key_pin, *, key_stage=stage_fresh_k
 
 
 
-def fresh_context(c, lease):
+def fresh_context(c, lease, *, terminal=False):
+    if not terminal:
+        require_fresh_open(c)
     plan=fresh_plan_validate(c,c.r["safe_json"](c.cfg/".fresh-receiver-plan.json",0))
     identity=c.t["digest"](plan)
     fence=c.c["maintenance_record"](plan["revision"],plan["enrollment"],identity)
@@ -540,6 +543,159 @@ def publish_fresh(c, receipt, *, key_stage=stage_fresh_key, reviewer=fresh_inven
             c.c["put"](path,json.dumps(verified,sort_keys=True)+"\n",0o600)
         return dict(status="fresh_receiver_verified",revision=desired["revision"],enrollment=plan["enrollment"],
                     protection=False,active=True,physical_poweroff_verified=False)
+
+
+
+
+# A terminal intent precedes release or rollback. It prevents a delayed
+# earlier handoff from republishing a revoked key or recreating a fence.
+def require_fresh_open(c):
+    if os.path.lexists(c.cfg/".fresh-receiver-terminal.json"):
+        raise ValueError("Fresh enrollment has a terminal transaction; use terminal recovery only.")
+
+
+def terminal_intent(c, value):
+    path=c.cfg/".fresh-receiver-terminal.json"
+    prior=c.r["safe_json"](path,0,optional=True)
+    if prior is None:
+        c.c["put"](path,json.dumps(value,sort_keys=True)+"\n",0o600)
+    elif prior!=value:
+        raise ValueError("Existing terminal transaction differs.")
+
+
+def terminal_archive(c, plan, publication, verified, terminal):
+    # Preserve immutable identity and public receipts, not config credentials
+    # or a private key. Keep the active plan too, for interruption recovery.
+    archive=dict(schema=1,plan=plan,publication=publication,verified=verified,terminal=terminal)
+    path=c.cfg/(".fresh-receiver-history-"+plan["enrollment"]+".json")
+    prior=c.r["safe_json"](path,0,optional=True)
+    if prior is None:
+        c.c["put"](path,json.dumps(archive,sort_keys=True)+"\n",0o600)
+    elif prior!=archive:
+        raise ValueError("Historical enrollment receipt differs.")
+    if c.r["safe_json"](path,0)!=archive:
+        raise ValueError("Enrollment history not durable.")
+    return c.t["digest"](archive)
+
+
+def fresh_terminal_context(c, lease, key_stage):
+    plan,identity,fence=fresh_context(c,lease,terminal=True)
+    publication=c.r["safe_json"](c.cfg/".fresh-receiver-publication.json",0)
+    handoff=key_stage(c,plan)
+    if (publication.get("controller_fence")!=identity or
+            publication!=fresh_publication_plan(c,plan,publication["stage_receipt"],
+                                               publication["node"]["hostkey"],handoff)):
+        raise ValueError("Publication identity differs.")
+    return plan,identity,fence,publication,handoff
+
+
+def finish_fresh(c, *, key_stage=stage_fresh_key, reviewer=fresh_inventory_review):
+    """Explicit release only after a second read-only verification."""
+    with c.locked() as lease:
+        plan,identity,fence,publication,handoff=fresh_terminal_context(c,lease,key_stage)
+        verified=c.r["safe_json"](c.cfg/".fresh-receiver-verified.json",0)
+        validate_activation_receipt(publication,verified["receipt"])
+        original,desired=reviewer(c,c.config(),plan,publication,identity,fence)
+        expected=dict(schema=1,controller_fence=identity,publication_sha256=c.t["digest"](publication),
+                      receipt=verified["receipt"],revision=desired["revision"],enrollment=plan["enrollment"])
+        if verified!=expected or c.config()!=desired:
+            raise ValueError("Durable verification or published inventory differs.")
+        terminal=dict(schema=1,action="finish",controller_fence=identity,
+                      enrollment=plan["enrollment"],revision=desired["revision"],
+                      publication_sha256=c.t["digest"](publication))
+        def guard(_):
+            if c.config()!=desired:
+                return False
+            reviewer(c,desired,plan,publication,identity,fence)
+            if c.pins(desired,c.node(desired,plan["target"]))!=(plan["host_pin"],handoff["key_pin"]):
+                return False
+            c.verify(plan["target"],2)
+            reviewer(c,desired,plan,publication,identity,fence)
+            return c.config()==desired
+        if not guard(fence):
+            raise ValueError("Fresh receiver release review failed.")
+        terminal_intent(c,terminal)
+        history=terminal_archive(c,plan,publication,verified,terminal)
+        lease.release(plan["revision"],plan["enrollment"],identity,guard)
+        return dict(status="fresh_enrollment_complete",enrollment=plan["enrollment"],
+                    revision=desired["revision"],history_sha256=history,
+                    protection=False,active=False,physical_poweroff_verified=False)
+
+
+def validate_revocation_receipt(publication, receipt):
+    ticket=publication["ticket"]
+    expected=dict(status="activation_revoked",enrollment=ticket["enrollment"],
+                  fence_identity=ticket["fence_identity"],ledger_preserved=True,shutdown_access_enabled=False)
+    if (receipt!=expected or type(receipt["ledger_preserved"]) is not bool
+            or type(receipt["shutdown_access_enabled"]) is not bool):
+        raise ValueError("Actual matching host key revocation receipt required.")
+
+
+def rollback_fresh_inventory(c, plan, original, desired, handoff):
+    """Remove only matching candidate artifacts, after confirmed host revocation."""
+    key=c.c["keypath"](plan["target"])
+    directory=c.cfg/(".fresh-receiver-"+plan["enrollment"])
+    c.r["safe_directory"](directory,0,private=True)
+    c.r["safe_directory"](key.parent,0)
+    if key.parent!=c.cfg/"keys" or key.name!=plan["target"]:
+        raise ValueError("Unexpected live key path.")
+    raw=c.pre["regular_bytes"](directory/"identity",0)
+    public=(handoff["public_key"]+"\n").encode("ascii")
+    artifacts=((key,raw,0o440),(key.with_name(key.name+".pub"),public,0o640))
+    def exact(path, content, mode):
+        if not os.path.lexists(path):
+            return False
+        st=path.lstat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_gid!=c.gid
+                or st.st_nlink!=1 or stat.S_IMODE(st.st_mode)!=mode
+                or c.pre["regular_bytes"](path,0)!=content):
+            raise ValueError("Unexpected live key; no removal permitted.")
+        return True
+    for args in artifacts:
+        exact(*args)
+    known=lambda data:"".join(n["ip"]+" "+n["hostkey"]+"\n" for n in data["nodes"] if n.get("hostkey"))
+    old_known,new_known=known(original),known(desired)
+    if c.pre["regular_bytes"](c.cfg/"known_hosts",0) not in (old_known.encode(),new_known.encode()):
+        raise ValueError("Known-host inventory differs.")
+    if c.config() not in (original,desired):
+        raise ValueError("Controller configuration differs.")
+    # Keep the durable fence through every step. Remove the endpoint from
+    # firewall and configuration before deleting the exact live key copies.
+    c.c["firewall_apply_config"](original)
+    if c.config()!=original:
+        c.c["put"](c.cfg/"config.json",json.dumps(original,indent=2)+"\n",0o640,c.gid)
+    if c.pre["regular_bytes"](c.cfg/"known_hosts",0)!=old_known.encode():
+        c.c["put"](c.cfg/"known_hosts",old_known,0o640,c.gid)
+    for args in reversed(artifacts):
+        if exact(*args):
+            args[0].unlink()
+            c.c["maintenance_sync"](key.parent)
+    if c.config()!=original:
+        raise ValueError("Controller rollback did not persist.")
+
+
+def abort_fresh(c, receipt, *, key_stage=stage_fresh_key, reviewer=fresh_inventory_review,
+                rollback=rollback_fresh_inventory, absent_reviewer=fresh_review):
+    """Abort an authorized activation only with an exact host revocation receipt."""
+    with c.locked() as lease:
+        plan,identity,fence,publication,handoff=fresh_terminal_context(c,lease,key_stage)
+        validate_revocation_receipt(publication,receipt)
+        original,desired=reviewer(c,c.config(),plan,publication,identity,fence)
+        terminal=dict(schema=1,action="abort",controller_fence=identity,
+                      enrollment=plan["enrollment"],revision=plan["revision"],
+                      publication_sha256=c.t["digest"](publication),revocation=receipt)
+        # No later authorization or publication can run after this write.
+        terminal_intent(c,terminal)
+        rollback(c,plan,original,desired,handoff)
+        def guard(_):
+            return c.config()==original and absent_reviewer(c,original,plan,identity,fence) is True
+        if not guard(fence):
+            raise ValueError("Fresh rollback review failed.")
+        verified=c.r["safe_json"](c.cfg/".fresh-receiver-verified.json",0,optional=True)
+        history=terminal_archive(c,plan,publication,verified,terminal)
+        lease.release(plan["revision"],plan["enrollment"],identity,guard)
+        return dict(status="fresh_enrollment_aborted",enrollment=plan["enrollment"],
+                    history_sha256=history,protection=False,active=False,ledger_preserved=True)
 
 
 def main():

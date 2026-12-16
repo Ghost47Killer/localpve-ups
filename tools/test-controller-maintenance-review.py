@@ -270,5 +270,98 @@ class Tests(unittest.TestCase):
         self.assertTrue((self.cfg/".receiver-maintenance.json").exists())
 
 
+    def test_fresh_terminal_release_abort_and_stale_handoff(self):
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from hashlib import sha256
+        adapter=runpy.run_path("tools/controller-receiver-maintenance.py")
+        digest=lambda value:sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()
+        host,key="SHA256:"+"H"*43,"SHA256:"+"N"*43
+        original=dict(self.config,nodes=[])
+        plan=dict(schema=1,target="192.0.2.11",source="192.0.2.10",host_pin=host,
+                  retired_key_pin="SHA256:"+"K"*43,revision=REV,enrollment=ENROLL,
+                  config_sha256=digest(original),artifacts={"fixture":1})
+        self.write(self.cfg/".fresh-receiver-plan.json",plan)
+        broker,shutdown=self.root/"broker",self.root/"shutdown"
+        for p in (broker,shutdown):
+            p.touch(mode=0o600)
+        lease=core["MaintenanceLease"](self.cfg,broker,shutdown,owner=os.geteuid())
+        @contextmanager
+        def locked():
+            with lease.exclusive():
+                yield lease
+        with locked():
+            lease.begin(REV,ENROLL,digest(plan),lambda _:True)
+        stage=dict(status="staged_key_absent",enrollment=ENROLL,key_pin=key,stage_sha256="a"*64,
+                   ledger_sha256="b"*64,shutdown_access_enabled=False)
+        current=[original]
+        def safe_json(path,owner,optional=False):
+            return review["safe_json"](path,os.geteuid(),optional=optional)
+        c=SimpleNamespace(cfg=self.cfg,locked=locked,config=lambda:current[0],
+            c=dict(core,keyline=lambda s:s,put=lambda p,v,m:(p.write_text(v),p.chmod(m))),
+            t=dict(digest=digest,artifacts=lambda:plan["artifacts"]),r=dict(safe_json=safe_json),
+            pre=dict(fingerprint=lambda s:host),node=lambda d,a:d["nodes"][-1],
+            pins=lambda d,n:(host,key),verify=Mock())
+        handoff=dict(key_pin=key)
+        publication=adapter["fresh_publication_plan"](c,plan,stage,"host-public",handoff)
+        self.write(self.cfg/".fresh-receiver-publication.json",publication)
+        desired=adapter["fresh_updated_config"](c,original,plan,publication)
+        current[0]=desired
+        receipt=dict(status="restricted_key_published",enrollment=ENROLL,
+                     fence_identity=publication["ticket"]["fence_identity"],key_pin=key,
+                     ledger_sha256=stage["ledger_sha256"],controller_must_remain_fenced=True,
+                     physical_poweroff_verified=False)
+        verified=dict(schema=1,controller_fence=digest(plan),publication_sha256=digest(publication),
+                      receipt=receipt,revision=desired["revision"],enrollment=ENROLL)
+        self.write(self.cfg/".fresh-receiver-verified.json",verified)
+        def reviewer(c,d,p,publication,identity,fence):
+            self.assertEqual(lease.read(),fence)
+            self.assertIn(d,(original,desired))
+            return original,desired
+        kwargs=dict(key_stage=lambda *a:handoff,reviewer=reviewer)
+        c.verify.side_effect=ValueError("offline")
+        with self.assertRaises(ValueError):
+            adapter["finish_fresh"](c,**kwargs)
+        self.assertTrue((self.cfg/".receiver-maintenance.json").exists())
+        self.assertFalse((self.cfg/".fresh-receiver-terminal.json").exists())
+        c.verify.side_effect=None
+        # First verify that a fabricated or mismatched abort cannot mutate.
+        revoked=dict(status="activation_revoked",enrollment=ENROLL,
+                     fence_identity=publication["ticket"]["fence_identity"],ledger_preserved=True,
+                     shutdown_access_enabled=False)
+        rollback=Mock(side_effect=lambda *a:current.__setitem__(0,original))
+        with self.assertRaises(ValueError):
+            adapter["abort_fresh"](c,dict(revoked,enrollment="d"*32),rollback=rollback,**kwargs)
+        rollback.assert_not_called()
+        # Test abort interruption after durable terminal intent.
+        rollback.side_effect=ValueError("interrupted")
+        with self.assertRaises(ValueError):
+            adapter["abort_fresh"](c,revoked,rollback=rollback,**kwargs)
+        self.assertTrue((self.cfg/".fresh-receiver-terminal.json").exists())
+        with self.assertRaises(ValueError):
+            adapter["publish_fresh"](c,receipt,**kwargs)
+        with self.assertRaises(ValueError):
+            adapter["finish_fresh"](c,**kwargs)
+        rollback.side_effect=lambda *a:current.__setitem__(0,original)
+        result=adapter["abort_fresh"](c,revoked,rollback=rollback,absent_reviewer=lambda *a:True,**kwargs)
+        self.assertEqual(result["status"],"fresh_enrollment_aborted")
+        self.assertFalse((self.cfg/".receiver-maintenance.json").exists())
+        self.assertTrue((self.cfg/(".fresh-receiver-history-"+ENROLL+".json")).exists())
+        with self.assertRaises(ValueError):
+            adapter["begin_fresh"](c,plan["target"],host,plan["retired_key_pin"],**kwargs)
+        # Separate success fixture: recreate the initial fenced state,
+        # not a second real generation or a stale transaction retry.
+        for p in (self.cfg/".fresh-receiver-terminal.json",self.cfg/(".fresh-receiver-history-"+ENROLL+".json")):
+            p.unlink()
+        current[0]=desired
+        with locked():
+            lease.begin(REV,ENROLL,digest(plan),lambda _:True)
+        result=adapter["finish_fresh"](c,**kwargs)
+        self.assertEqual(result["status"],"fresh_enrollment_complete")
+        self.assertFalse(result["protection"])
+        self.assertFalse((self.cfg/".receiver-maintenance.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
