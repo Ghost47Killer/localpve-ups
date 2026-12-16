@@ -67,6 +67,7 @@ jobs:
           python3 tools/test-removal.py
           python3 tools/test-retired-receiver-privileges.py
           python3 tools/test-retired-receiver-account.py
+          python3 tools/test-receiver-v2-reenrollment-stage.py
       - name: Check generated firewall in a disposable network namespace
         run: |
           if ! command -v nft >/dev/null; then

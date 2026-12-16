@@ -1,0 +1,127 @@
+"""Stage receiver artifacts without publishing a key: inert fixtures."""
+from contextlib import nullcontext
+import hashlib
+import ipaddress
+import json
+from pathlib import Path
+import runpy
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+stage = runpy.run_path("tools/stage-receiver-v2-reenrollment.py")["stage"]
+digest = lambda raw: hashlib.sha256(raw).hexdigest()
+
+
+class StageTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.state = root / "state"
+        self.state.mkdir()
+        self.ledger = self.state / "requests.json"
+        self.ledger.write_bytes(b"original")
+        home = root / "home"
+        keys = home / ".ssh"
+        keys.mkdir(parents=True)
+        (home / ".managed").write_text("192.0.2.10\n")
+        self.core = dict(HB=home, KEYDIR=keys, AUTHKEY=keys / "authorized_keys",
+            SHELL=root / "shell", RULE=root / "rule", MATCH=root / "match", ARM=root / "arm",
+            ip=lambda s:str(ipaddress.IPv4Address(s)), verify_ssh_policy=Mock(),
+            put=lambda p,v,mode:p.write_text(v))
+        self.helper = root / "helper"
+        self.generated = {"pveups-receiver":"shell","pveups-v2.sudoers":"rule","pveups-receiver-v2-root":"helper"}
+        self.identity = dict(source="192.0.2.10",target="192.0.2.11",host_pin="SHA256:"+"H"*43,key_pin="SHA256:"+"K"*43)
+        self.new = dict(self.identity, key_pin="SHA256:"+"N"*43, public_key="ssh-ed25519 AAAA", enrollment="1"*32)
+        retirement = self.state / "retirement.json"
+        retirement.write_text(json.dumps(dict(schema=1,identity=self.identity,key="old",key_sha256=digest(b"old"),phase="retired")))
+        privilege = self.state / "privilege-removal.json"
+        privilege.write_text(json.dumps(dict(schema=1,identity=self.identity,phase="removed",
+            retirement_sha256=digest(retirement.read_bytes()),artifacts={str(self.core["RULE"]):digest(b"rule"),str(self.helper):digest(b"helper")})))
+        (self.state / "account-removal.json").write_text(json.dumps(dict(schema=1,identity=self.identity,phase="removed",
+            retirement_sha256=digest(retirement.read_bytes()),privilege_sha256=digest(privilege.read_bytes()),
+            shell_sha256=digest(b"shell"),uid=990,gid=991)))
+        self.account = dict(uid=None,gid=None)
+        self.fail = False
+        self.commands = []
+        self.verify = dict(check_key=Mock(),exact_file=self.exact,checked=self.checked,
+            local_runner=Mock(return_value=SimpleNamespace(returncode=1,stdout="",stderr="User pveups is not allowed to run sudo on lab.\n")),
+            check_directory=Mock(),absent=self.absent,inspect_host=Mock(return_value=dict(ledger_unresolved=0)))
+        self.pre = dict(regular_bytes=Mock(return_value=b"host"),fingerprint=Mock(return_value=self.identity["host_pin"]),owned=Mock())
+        self.archive = dict(locked=lambda *a:nullcontext(),private_bytes=lambda p,*a:p.read_bytes())
+        self.migration = dict(maintenance_lock=nullcontext,drain=Mock())
+        self.protocol = dict(MAX_STATE=100000,read_ledger_state=Mock(return_value=({},set())),
+                             ledger_summary=Mock(return_value=dict(unresolved=0,full=False,retired_remaining=10)))
+        ctx = patch.dict(stage.__globals__,STATE=self.state)
+        ctx.start()
+        self.addCleanup(ctx.stop)
+
+    def exact(self,path,mode,reader,expected):
+        if path.read_bytes()!=expected:
+            raise ValueError("drift")
+
+    def absent(self,path):
+        if path.exists():
+            raise ValueError("unexpected path")
+
+    def checked(self,runner,args):
+        self.commands.append(args)
+        if args[0]=="/usr/sbin/ip":
+            return "2: eth0 inet 192.0.2.11/24"
+        if args[0]=="/usr/sbin/groupadd":
+            self.account["gid"]=991
+        if args[0]=="/usr/sbin/useradd":
+            if self.fail:
+                raise ValueError("interrupted")
+            self.account["uid"]=990
+        return ""
+
+    def execute(self):
+        return stage(self.core,self.verify,self.pre,self.archive,self.migration,self.generated,self.protocol,
+                     lambda *a:dict(self.account),self.new,self.helper)
+
+    def test_staged_key_absent_and_repeat(self):
+        self.assertEqual(self.execute()["status"],"staged_key_absent")
+        self.assertFalse(self.core["AUTHKEY"].exists())
+        self.assertEqual(self.ledger.read_bytes(),b"original")
+        self.assertEqual(self.account,dict(uid=990,gid=991))
+        self.execute()
+        self.assertEqual(sum(x[0]=="/usr/sbin/useradd" for x in self.commands),1)
+
+    def test_resume_group_created(self):
+        self.fail=True
+        with self.assertRaises(ValueError):
+            self.execute()
+        self.assertEqual(self.account["gid"],991)
+        self.fail=False
+        self.execute()
+        self.assertFalse(self.core["AUTHKEY"].exists())
+
+    def test_reused_key_refused(self):
+        self.new["key_pin"]=self.identity["key_pin"]
+        with self.assertRaises(ValueError):
+            self.execute()
+        self.assertFalse(self.core["SHELL"].exists())
+
+    def test_ledger_drift_refused(self):
+        self.execute()
+        self.ledger.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            self.execute()
+
+    def test_unresolved_refused(self):
+        self.protocol["ledger_summary"].return_value["unresolved"]=1
+        with self.assertRaises(ValueError):
+            self.execute()
+        self.assertFalse(self.core["RULE"].exists())
+
+    def test_authorization_refused(self):
+        self.core["AUTHKEY"].write_text("unexpected")
+        with self.assertRaises(ValueError):
+            self.execute()
+
+
+if __name__=="__main__":
+    unittest.main()
