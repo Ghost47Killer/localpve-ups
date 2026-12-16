@@ -1,18 +1,18 @@
-# Installing UPS Control v1.0.5
+# Installing UPS Control v1.0.6
 
 ## Before you start
 
-**Check the production version first.** A passing build or draft release alone cannot enable installation. Check the [live channel](https://raw.githubusercontent.com/Ghost47Killer/localpve-ups/main/release-channel.json). Its first field must show `"version": "1.0.5"`. The installer also checks the commit, GitHub Actions run and installer checksum.
+**Check the production version first.** A passing build or draft release alone cannot enable installation. Check the [live channel](https://raw.githubusercontent.com/Ghost47Killer/localpve-ups/main/release-channel.json). Its first field must show `"version": "1.0.6"`. The installer also checks the commit, GitHub Actions run and installer checksum.
 
-If you see **No approved v1.0.5 release**, the channel names another version or lacks a valid commit. The command stops before running the UPS Control installer. It may already have installed download prerequisites. Reinstalling Debian will not change this result. Keep the checks in place and retry after [publication](RELEASE.md). If the error persists, report the channel version and commit.
+If you see **No approved v1.0.6 release**, the channel names another version or lacks a valid commit. The command stops before running the UPS Control installer. It may already have installed download prerequisites. Reinstalling Debian will not change this result. Keep the checks in place and retry after [publication](RELEASE.md). If the error persists, report the channel version and commit.
 
-**Already running v1.0.0 through v1.0.4?** Leave the existing installation in place. After publication, use the [one-time launcher replacement](LOCAL-APPLIANCE.md#one-time-launcher-bootstrap-for-v100v104). Keep protection off during maintenance and verify receiver readiness and utility power before considering rearming. A controller configured for signed-only updates requires the signed procedure in that guide.
+**Already running v1.0.0 through v1.0.5?** Leave the existing installation in place. After publication, use the [one-time launcher replacement](LOCAL-APPLIANCE.md#one-time-launcher-bootstrap-for-v100v104). Keep protection off during maintenance and verify receiver readiness and utility power before considering rearming. A controller configured for signed-only updates requires the signed procedure in that guide.
 
 ## Fresh installation — copy and paste
 
 Use a fresh dedicated Debian 13 VM or physical PC with a normal sudo administrator, trusted console and temporary internet access. Do not use a Proxmox host or container. Take a snapshot or backup first. A physical PC requires an additional DEDICATED confirmation in the installer.
 
-The following block selects the approved v1.0.5 commit after publication, requires its successful push regression, obtains its installer and SHA-256 manifest from that same immutable revision, and runs the verified installer. This trusts GitHub and repository maintainers; it is not an independent signature.
+The following block selects the approved v1.0.6 commit after publication, requires its successful push regression, obtains its installer and SHA-256 manifest from that same immutable revision, and runs the verified installer. This trusts GitHub and repository maintainers; it is not an independent signature.
 
 ```bash
 clear
@@ -38,8 +38,8 @@ clear
 import json,re,sys
 d=json.load(open(sys.argv[1]))
 s=d.get("commit","")
-if d.get("version")!="1.0.5" or not re.fullmatch(r"[a-f0-9]{40}",s):
-    sys.exit("No approved v1.0.5 release")
+if d.get("version")!="1.0.6" or not re.fullmatch(r"[a-f0-9]{40}",s):
+    sys.exit("No approved v1.0.6 release")
 if type(d.get("run_id")) is not int or d["run_id"] <= 0: sys.exit("Invalid regression run")
 print(s,d["run_id"])
 PY
@@ -84,7 +84,7 @@ Open the printed HTTPS URL on port 8443 and compare the certificate SHA-256 fing
 
 ### Check the installed version
 
-The fresh installer installs v1.0.5 directly and configures the single Production updater without a channel preference file. It does not install 0.5.4 first or silently retain an incompatible home-directory launcher. Protection starts off. The production channel remains unchanged.
+The fresh installer installs v1.0.6 directly and configures the single Production updater without a channel preference file. It does not install 0.5.4 first or silently retain an incompatible home-directory launcher. Protection starts off. The production channel remains unchanged.
 
 From the normal controller administrator account, with console access and protection off:
 
@@ -97,7 +97,7 @@ The updater refuses pending/failed exact-main CI. Check the resulting revision a
 
 ### Dedicated physical controller
 
-The same verified installer supports a dedicated Debian 13 physical PC with explicit local confirmation. Alternatively transfer the approved, CI-verified v1.0.5 source checkout privately, verify its SHA256SUMS and run `bash pveups-install.sh install` as the normal sudo administrator. Never run the controller installer on Proxmox or inside an LXC. Keep the controller, UPS management interfaces and switches powered until shutdown completes.
+The same verified installer supports a dedicated Debian 13 physical PC with explicit local confirmation. Alternatively transfer the approved, CI-verified v1.0.6 source checkout privately, verify its SHA256SUMS and run `bash pveups-install.sh install` as the normal sudo administrator. Never run the controller installer on Proxmox or inside an LXC. Keep the controller, UPS management interfaces and switches powered until shutdown completes.
 
 ### Management access
 

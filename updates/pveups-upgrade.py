@@ -444,7 +444,7 @@ def upgrade(previous, target, *, signed_release=None, github=None):
         if os.path.lexists(c.CFG / ".signed-release.json"):
             raise MaintenanceBlocked("Signed installation must use the verified signed update path.")
     if (
-        previous not in (PREVIOUS, "1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5")
+        previous not in (PREVIOUS, "1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5", "1.0.6")
         or target != c.VERSION
         or c.RUN.exists()
         or (c.CFG / ".removal").exists()

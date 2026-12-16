@@ -44,7 +44,7 @@ PY
 # Keep this guard shared between the self-test and the actual update path.
 supports_target(){
     local i
-    (( $1 >= 0 && $1 <= 25 )) || return 1
+    (( $1 >= 0 && $1 <= 26 )) || return 1
     for (( i=20; i<=$1; i++ )); do
         [[ ${versions[i]:-} == "1.0.$((i-20))" ]] || return 1
     done
@@ -114,7 +114,14 @@ if [[ "${1:-}" == --self-test ]]; then
     versions[24]=1.0.5
     if supports_target 25; then die 'Missing 1.0.4 anchor accepted'; fi
     versions[24]=1.0.4
-    if supports_target 26; then die 'Unsupported future migration accepted'; fi
+    if supports_target 26; then die 'Missing 1.0.6 migration accepted'; fi
+    versions+=(1.0.6)
+    [[ $(index_of 1.0.6) == 26 && $(first_migration 25 26) == 26 && $(first_migration 26 26) == 26 ]]
+    supports_target 26 || die '1.0.6 migration unexpectedly blocked'
+    versions[25]=1.0.6
+    if supports_target 26; then die 'Missing 1.0.5 anchor accepted'; fi
+    versions[25]=1.0.5
+    if supports_target 27; then die 'Unsupported future migration accepted'; fi
     [[ $(first_migration 19 23) == 20 ]]
     [[ $(first_migration 22 23) == 23 ]]
     [[ $(first_migration 23 23) == 23 ]]
