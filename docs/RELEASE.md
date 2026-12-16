@@ -9,6 +9,21 @@ The owner may publish a standard release without a signing key after the softwar
 3. Tag the exact application commit once. Attach its SHA256SUMS and installer and verify the published downloads. Publish the approved version, application SHA, run ID and ordered migration history in a separate main PR. Preserve every existing anchor. Refresh SHA256SUMS for the changed channel file. Never pin the publication commit itself.
 4. Verify publication CI, both commit IDs, the tag, fresh installer, PowerShell bootstrap and normal VM updater discovery. Earlier launchers with lower version limits require the [verified one-time replacement](LOCAL-APPLIANCE.md).
 
+## Automatic standard publication (Issue #44)
+
+The trusted main workflow `auto-publish.yml` reconciles production after the main regression/UI workflows complete, every 30 minutes and on manual dispatch. It identifies the first-parent application version transition, requires the next sequential migration, verifies the exact merged application PR and main push receipts, verifies the complete immutable checksum inventory, creates or verifies the release tag/assets, then creates a separate publication PR. It waits for successful publication PR regression before requesting a normal GitHub merge with an exact head lease; no force push or admin bypass. The new production pin names the application commit, not the publication commit.
+
+### Initial setup (owner)
+
+- Review and merge the automation PR only after its regression checks pass.
+- Configure a repository-scoped fine-grained automation credential as the Actions secret `PVEUPS_RELEASE_TOKEN`: Actions read, Contents read/write and Pull requests read/write, with no branch-protection or ruleset bypass. Do not use a personal unrestricted administrator token. GitHub-generated workflow tokens normally suppress downstream workflow events, so a restricted automation credential is required to trigger the publication PR checks. Enforce required regression checks and up-to-date branches in the main ruleset; allow ordinary merge commits.
+- Enable scheduled Actions and confirm a successful dry run against a disposable test repository/fixture before allowing automatic production merges. The current implementation does not modify signed-only policy or install on controllers.
+- Existing manual publication PRs (e.g. #45) block duplicate automatic publication. Complete the existing PR through the standard policy or close it after review to allow reconciliation.
+
+### Failure and recovery
+
+Inspect Actions logs. Missing/failed/pending/cancelled receipts retain the old production pin. A stale main base, divergent ancestry, unexpected PR diff, altered release asset, conflicting tag, incomplete release or orphaned automatic branch blocks publication and requires review; never force-push, overwrite immutable assets or downgrade. After resolving the issue using ordinary reviewed changes, rerun the reconciler. If an orphan branch is confirmed unused, remove it through normal repository administration before retrying. Verify the publication merge CI, release assets and update discovery; installed/physical acceptance remains independent. Never disable signed-only checks or arm a controller from this workflow.
+
 ## Signed-only installations
 
 Signature verification is mandatory for every signed installation. Follow [signed preparation and staging](LOCAL-APPLIANCE.md) with an owner-controlled Ed25519 key, exact CI receipt and increasing sequence. Publish signed metadata only after validating it against the approved application. When no matching signature exists, signed clients must remain on their trusted version. Never remove trust markers, relax rollback checks or substitute the standard launcher for signed staging. The signed dashboard action always requires a verified, console-staged bundle. The separately provisioned standard dashboard action is unavailable to signed installations.
