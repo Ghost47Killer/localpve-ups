@@ -95,14 +95,17 @@ jobs:
           python3 tools/test-signed-update-recovery.py
           python3 tools/test-controller-effective.py
       - name: Test automatic production publication gates
-        run: python3 tools/test-auto-publish.py
+        run: |
+          python3 tools/test-auto-publish.py
+          python3 tools/prepare-release.py --self-test
+          python3 tools/prepare-release.py --check
       - name: Verify release updater launcher
         if: ${{ steps.scope.outputs.scope == 'full' }}
         run: |
           bash -n pveups-update.sh
           bash pveups-update.sh --self-test
           python3 -m json.tool release-channel.json >/dev/null
-      - name: Build v1.0.7 and check archived v0.5.4 without privileges
+      - name: Build current release and check archived v0.5.4 without privileges
         if: ${{ steps.scope.outputs.scope == 'full' }}
         run: |
           python3 tools/build-modules.py --check

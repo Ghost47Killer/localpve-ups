@@ -425,6 +425,16 @@ def maintenance_preflight(c, w, data, running):
         raise MaintenanceBlocked("Updates require fresh utility-power readings from every configured UPS. No outage or unknown power state is permitted.")
 
 
+def supported_migration(previous, target):
+    # Only the explicitly supported 1.0 schema family, including repair.
+    # The verified candidate is authoritative; never accept a downgrade.
+    version = re.compile(r"1\.0\.(0|[1-9][0-9]?)")
+    wanted = version.fullmatch(target)
+    source = version.fullmatch(previous)
+    return bool(wanted and int(wanted[1]) < 80 and
+                (previous == PREVIOUS or source and int(source[1]) <= int(wanted[1])))
+
+
 def upgrade(previous, target, *, signed_release=None, github=None):
     c = module("pveups")
     w = module("pveups-web")
@@ -444,7 +454,7 @@ def upgrade(previous, target, *, signed_release=None, github=None):
         if os.path.lexists(c.CFG / ".signed-release.json"):
             raise MaintenanceBlocked("Signed installation must use the verified signed update path.")
     if (
-        previous not in (PREVIOUS, "1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5", "1.0.6", "1.0.7")
+        not supported_migration(previous, target)
         or target != c.VERSION
         or c.RUN.exists()
         or (c.CFG / ".removal").exists()

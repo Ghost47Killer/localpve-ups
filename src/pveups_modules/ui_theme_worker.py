@@ -69,7 +69,7 @@ def ui_update_record(state, **changes):
     return d
 
 
-def ui_update_guard():
+def ui_update_guard(*, theme_only=True):
     c = core()
     c.root()
     c.vm_only()
@@ -77,8 +77,15 @@ def ui_update_guard():
                  ".signed-release.json", ".signed-provision.json", ".removal"):
         if os.path.lexists(c.CFG / name):
             fail("Theme download blocked by maintenance or signed-only installation.")
-    if ui_update_read(c.CFG / ".managed", 128).strip() != b"1.0.5" or not firewall_ok():
-        fail("Require the v1.0.5 production baseline and active managed firewall.")
+    installed = ui_update_read(c.CFG / ".managed", 128).strip()
+    if theme_only:
+        if installed != b"1.0.5":
+            fail("Legacy theme-only update requires the v1.0.5 baseline; use full application update.")
+    elif (not re.fullmatch(rb"1\.0\.(0|[1-9][0-9]?)", installed)
+            or installed != c.VERSION.encode("ascii")):
+        fail("Installed version marker does not match the controller; inspect the console.")
+    if not firewall_ok():
+        fail("Active managed firewall required for updates.")
     st = WCFG.lstat()
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
         fail("Unsafe web configuration directory.")
@@ -140,11 +147,11 @@ def ui_update_lock(path, wait=15, directory=False):
         os.close(fd)
 
 
-def provision_ui_update():
+def provision_ui_update(*, theme_only=True):
     c = core()
     c.administrator()
     with ui_update_lock(LIB, directory=True), ui_update_lock("/run/pveups-web-broker.lock"):
-        ui_update_guard()
+        ui_update_guard(theme_only=theme_only)
         if setup_required(auth_record()) or draft().get("protection") or draft().get("authorization"):
             fail("Change the initial password and disarm protection for one-time UI service provisioning.")
         path = Path("/etc/systemd/system") / UI_FETCH_UNIT

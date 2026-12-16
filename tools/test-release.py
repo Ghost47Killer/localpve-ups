@@ -1053,6 +1053,14 @@ class Release(unittest.TestCase):
         with patch("time.monotonic", return_value=float("inf")):
             self.assertIsNone(sessions.get(token))
 
+    def test_version_independent_migration_contract(self):
+        for source, target in (("0.5.4-local-lab-web", "1.0.8"), ("1.0.6", "1.0.19"),
+                               ("1.0.7", "1.0.8"), ("1.0.19", "1.0.19"), ("1.0.1", "1.0.79")):
+            self.assertTrue(m.supported_migration(source, target))
+        for source, target in (("1.0.9", "1.0.8"), ("1.0.08", "1.0.9"), ("2.0.0", "2.0.1"),
+                               ("0.5.3", "1.0.8"), ("1.0.7", "1.0.80")):
+            self.assertFalse(m.supported_migration(source, target))
+
     def test_migration(self):
         for active in (True, False):
             data = m.migrate(dict(ups=[ups.copy()], nodes=[node.copy()], monitor_mode="cluster"), active)
@@ -1103,8 +1111,12 @@ class Release(unittest.TestCase):
         ]
         for name in files:
             (self.tmp / name).write_text("original")
-        for lineage in ("local-patched", "fresh", "earlier-v1", "previous-v1", "v1.0.2", "v1.0.3", "v1.0.4", "v1.0.5", "v1.0.6", "github", "same-version"):
-            previous = {"earlier-v1": "1.0.0", "previous-v1": "1.0.1", "v1.0.2": "1.0.2", "v1.0.3": "1.0.3", "v1.0.4": "1.0.4", "v1.0.5": "1.0.5", "v1.0.6": "1.0.6", "github": "1.0.6", "same-version": c.VERSION}.get(lineage, m.PREVIOUS)
+        patch_version = int(c.VERSION.rsplit(".", 1)[1])
+        predecessors = tuple("1.0.%d" % i for i in range(patch_version))
+        for lineage in ("local-patched", "fresh", *predecessors, "github", "same-version"):
+            previous = (c.VERSION if lineage == "same-version" else
+                        predecessors[-1] if lineage == "github" else
+                        lineage if lineage in predecessors else m.PREVIOUS)
             (self.tmp / ".managed").write_text(previous)
             (self.tmp / "config.json").write_text(json.dumps(old))
             (self.tmp / "known_hosts").write_text("")

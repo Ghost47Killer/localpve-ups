@@ -44,7 +44,7 @@ PY
 # Keep this guard shared between the self-test and the actual update path.
 supports_target(){
     local i
-    (( $1 >= 0 && $1 <= 27 )) || return 1
+    (( $1 >= 0 && $1 < 100 && $1 < ${#versions[@]} )) || return 1
     for (( i=20; i<=$1; i++ )); do
         [[ ${versions[i]:-} == "1.0.$((i-20))" ]] || return 1
     done
@@ -128,7 +128,16 @@ if [[ "${1:-}" == --self-test ]]; then
     versions[26]=1.0.7
     if supports_target 27; then die 'Missing 1.0.6 anchor accepted'; fi
     versions[26]=1.0.6
-    if supports_target 28; then die 'Unsupported future migration accepted'; fi
+    if supports_target 28; then die 'Missing future migration accepted'; fi
+    for (( v=8; v<80; v++ )); do
+        versions+=("1.0.$v")
+        supports_target "$((20+v))" || die 'Compatible future migration unexpectedly blocked'
+    done
+    [[ $(index_of 1.0.79) == 99 ]]
+    versions+=(1.0.80)
+    if supports_target 100; then die 'Unbounded migration accepted'; fi
+    versions[50]=1.0.31
+    if supports_target 99; then die 'Missing intermediate migration accepted'; fi
     [[ $(first_migration 19 23) == 20 ]]
     [[ $(first_migration 22 23) == 23 ]]
     [[ $(first_migration 23 23) == 23 ]]
@@ -317,6 +326,21 @@ d=json.load(open(sys.argv[1]))
 if not (d.get('id')==int(sys.argv[3]) and d.get('head_sha')==sys.argv[2] and d.get('conclusion')=='success' and d.get('status')=='completed' and d.get('name') in ('Lab regression checks','PVEUPS regression checks') and d.get('event')=='push' and d.get('head_branch')=='main' and d.get('path')=='.github/workflows/lab-regression.yml' and d.get('repository',{}).get('full_name')=='Ghost47Killer/localpve-ups'):
     sys.exit('Release CI has not passed for this exact commit.')
 PY
+if (( target >= 27 )); then
+    "${CURL[@]}" "https://api.github.com/repos/$REPO/actions/workflows/security.yml/runs?branch=main&event=push&head_sha=$commit&per_page=20" -o "$WORK/security.json"
+    python3 -I - "$WORK/security.json" "$commit" "$REPO" <<'PYSEC'
+import json,sys
+rows=json.load(open(sys.argv[1])).get("workflow_runs",[])
+runs=[r for r in rows if r.get("head_sha")==sys.argv[2] and r.get("head_branch")=="main"
+      and r.get("event")=="push" and type(r.get("id")) is int and r["id"]>0
+      and r.get("name")=="PVEUPS security checks" and r.get("path")==".github/workflows/security.yml"
+      and r.get("repository",{}).get("full_name")==sys.argv[3]]
+if not runs: sys.exit("No exact-main security receipt.")
+latest=max(runs,key=lambda r:r["id"])
+if latest.get("status")!="completed" or latest.get("conclusion")!="success":
+    sys.exit("Exact-main security check not successful.")
+PYSEC
+fi
 echo "[PASS] Verified release: ${release[0]} ($commit)"
 if (( current > target )); then die 'Refusing downgrade.'; fi
 if (( current == target && target <= 19 )); then

@@ -137,6 +137,39 @@ class GitHubTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,"blocked"):
                     w["gh_guard"]()
 
+    def test_full_update_guard_accepts_matching_versions_not_theme_baseline(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td)
+            c = SimpleNamespace(CFG=cfg, VERSION="1.0.6", root=Mock(), vm_only=Mock())
+            marker = [b"1.0.6"]
+            def read(path, limit, mode=None):
+                return marker[0] if path.name == ".managed" else (old.encode() if path.name == ".revision" else b"web")
+            with patch.dict(w, core=lambda:c, WCFG=cfg, LIB=cfg, ui_update_read=read, firewall_ok=lambda:True), patch.object(os.path, "lexists", return_value=False):
+                for version in ("1.0.5", "1.0.6", "1.0.7", "1.0.8", "1.0.19"):
+                    c.VERSION = version
+                    marker[0] = version.encode()
+                    # WCFG metadata verification must remain active; emulate trusted root ownership.
+                    with patch.object(Path, "lstat", return_value=SimpleNamespace(st_mode=0o40700, st_uid=0)):
+                        self.assertEqual(w["gh_guard"](), old)
+                        if version != "1.0.5":
+                            with self.assertRaisesRegex(ValueError, "theme-only"):
+                                w["ui_update_guard"]()
+                marker[0] = b"1.0.5"
+                with self.assertRaisesRegex(ValueError, "does not match"):
+                    w["gh_guard"]()
+                marker[0] = c.VERSION.encode()
+                with patch.dict(w, firewall_ok=lambda:False), self.assertRaisesRegex(ValueError, "firewall"):
+                    w["gh_guard"]()
+
+    def test_full_update_provisions_shared_transport(self):
+        import contextlib
+        c = SimpleNamespace(administrator=Mock())
+        with patch.dict(w, core=lambda:c, gh_guard=Mock(), provision_ui_update=Mock(side_effect=RuntimeError("stop after provisioning call"))):
+            with self.assertRaisesRegex(RuntimeError, "stop after provisioning"):
+                w["provision_github_update"]()
+            w["provision_ui_update"].assert_called_once_with(theme_only=False)
+
     def test_confirm(self):
         state=dict(self.ready, state="ready", at=time.time())
         d=dict(revision="r",protection=False,ups=[])
