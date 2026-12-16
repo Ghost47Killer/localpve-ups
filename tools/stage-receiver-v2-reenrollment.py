@@ -342,7 +342,10 @@ def generation_history(archive, enrollment):
     if not isinstance(enrollment,str) or not re.fullmatch("[0-9a-f]{32}",enrollment):
         raise ValueError("Invalid historical host enrollment.")
     raw=archive["private_bytes"](STATE/("reenrollment-history-"+enrollment+".json"),0,65536)
-    value=json.loads(raw)
+    return validate_generation_history(json.loads(raw),enrollment)
+
+
+def validate_generation_history(value,enrollment):
     if (not isinstance(value,dict) or set(value)!={"schema","enrollment","records","next_retirement"}
             or type(value["schema"]) is not int or value["schema"]!=1 or value["enrollment"]!=enrollment
             or not isinstance(value["records"],dict) or set(value["records"])!=set(GENERATION_FILES)
@@ -402,9 +405,26 @@ def advance_revoked_generation(c,verify,pre,archive,migration,protocol,account,e
     history_path=STATE/("reenrollment-history-"+enrollment+".json")
     read=archive["private_bytes"]
     with migration["maintenance_lock"](), archive["locked"](STATE,0):
+        def guard(staged,identity,retirement):
+            verify["absent"](c["AUTHKEY"])
+            if account(c,staged)!=dict(uid=staged["uid"],gid=staged["gid"]):
+                raise ValueError("Receiver account differs from revoked generation.")
+            verify["check_key"](retirement["key"].encode("ascii"),identity["source"],
+                                identity["key_pin"],pre["fingerprint"])
+            result=verify["inspect_host"](identity["source"],identity["target"],identity["host_pin"],
+                                          identity["key_pin"],revoked=True)
+            records,retired=protocol["read_ledger_state"](STATE/"requests.json",0)
+            if result["ledger_unresolved"] or protocol["ledger_summary"](records,retired)["unresolved"]:
+                raise ValueError("Unresolved receiver request ledger.")
+        def reviewed_drain(staged,identity,retirement):
+            guard(staged,identity,retirement)
+            migration["drain"](lambda args:verify["checked"](verify["local_runner"],args),uid=staged["uid"])
+            guard(staged,identity,retirement)
         if not os.path.lexists(history_path):
             if os.path.lexists(marker):
                 raise ValueError("Transition history missing.")
+            if not all(os.path.lexists(STATE/name) for name in GENERATION_FILES):
+                raise ValueError("Complete revoked generation receipts required.")
             records={name:read(STATE/name,0,8192).decode("utf-8") for name in GENERATION_FILES}
             staged=json.loads(records["reenrollment-stage.json"])
             new=staged["enrollment"]
@@ -415,7 +435,13 @@ def advance_revoked_generation(c,verify,pre,archive,migration,protocol,account,e
             next_retirement=dict(schema=1,identity=identity,key=raw.decode("ascii"),
                                  key_sha256=generation_digest(raw),phase="retired")
             value=dict(schema=1,enrollment=enrollment,records=records,next_retirement=next_retirement)
-            # Archive exact bytes, not normalized JSON, for digest verification.
+            validate_generation_history(value,enrollment)
+            reviewed_drain(staged,identity,next_retirement)
+            for name in GENERATION_FILES:
+                if read(STATE/name,0)!=records[name].encode():
+                    raise ValueError("Generation receipt changed before archival.")
+            # Archive exact bytes only after the complete chain and revoked
+            # host layout have passed validation and the sessions have drained.
             c["put"](history_path,json.dumps(value,sort_keys=True)+"\n",0o600)
         history=generation_history(archive,enrollment)
         staged=json.loads(history["records"]["reenrollment-stage.json"])
@@ -423,17 +449,6 @@ def advance_revoked_generation(c,verify,pre,archive,migration,protocol,account,e
         new_raw=(json.dumps(history["next_retirement"],sort_keys=True)+"\n").encode()
         original_raw=history["records"]["retirement.json"].encode()
         binding=dict(schema=1,enrollment=enrollment,history_sha256=generation_digest(read(history_path,0,65536)))
-        def guard():
-            verify["absent"](c["AUTHKEY"])
-            if account(c,staged)!=dict(uid=staged["uid"],gid=staged["gid"]):
-                raise ValueError("Receiver account differs from revoked generation.")
-            verify["check_key"](history["next_retirement"]["key"].encode("ascii"),identity["source"],
-                                identity["key_pin"],pre["fingerprint"])
-            result=verify["inspect_host"](identity["source"],identity["target"],identity["host_pin"],
-                                          identity["key_pin"],revoked=True)
-            records,retired=protocol["read_ledger_state"](STATE/"requests.json",0)
-            if result["ledger_unresolved"] or protocol["ledger_summary"](records,retired)["unresolved"]:
-                raise ValueError("Unresolved receiver request ledger.")
         if not os.path.lexists(marker):
             if read(STATE/"retirement.json",0)!=original_raw:
                 # Idempotent terminal check; do not touch a newer generation.
@@ -445,9 +460,7 @@ def advance_revoked_generation(c,verify,pre,archive,migration,protocol,account,e
             for name in GENERATION_FILES:
                 if read(STATE/name,0)!=history["records"][name].encode():
                     raise ValueError("Current host generation differs from archive.")
-            guard()
-            migration["drain"](lambda args:verify["checked"](verify["local_runner"],args),uid=staged["uid"])
-            guard()
+            reviewed_drain(staged,identity,history["next_retirement"])
             c["put"](marker,json.dumps(binding,sort_keys=True)+"\n",0o600)
         elif json.loads(read(marker,0))!=binding:
             raise ValueError("Another host generation transition is active.")
@@ -457,9 +470,7 @@ def advance_revoked_generation(c,verify,pre,archive,migration,protocol,account,e
             path=STATE/name
             if os.path.lexists(path) and read(path,0)!=history["records"][name].encode():
                 raise ValueError("Unexpected generation receipt.")
-        guard()
-        migration["drain"](lambda args:verify["checked"](verify["local_runner"],args),uid=staged["uid"])
-        guard()
+        reviewed_drain(staged,identity,history["next_retirement"])
         if generation_history(archive,enrollment)!=history:
             raise ValueError("Host archive changed.")
         # New retirement is always revoked. Keep transition marker until
@@ -475,7 +486,7 @@ def advance_revoked_generation(c,verify,pre,archive,migration,protocol,account,e
                 archive["sync"](STATE)
         if read(STATE/"retirement.json",0)!=new_raw:
             raise ValueError("New retirement did not persist.")
-        guard()
+        guard(staged,identity,history["next_retirement"])
         marker.unlink()
         archive["sync"](STATE)
         return dict(status="host_generation_retired",enrollment=enrollment,ledger_preserved=True,

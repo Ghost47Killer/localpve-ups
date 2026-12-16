@@ -234,5 +234,34 @@ class StageTests(unittest.TestCase):
         self.assertFalse((self.state/"reenrollment-generation-transition.json").exists())
 
 
+    def test_generation_refuses_archive_before_verified_revocation(self):
+        ticket=self.activation_ticket()
+        history=self.state/("reenrollment-history-"+self.new["enrollment"]+".json")
+        with self.assertRaisesRegex(ValueError,"Complete revoked"):
+            self.advance()
+        self.assertFalse(history.exists())
+        self.activate(ticket)
+        with self.assertRaisesRegex(ValueError,"Exact revoked"):
+            self.advance()
+        self.assertFalse(history.exists())
+        self.activate(ticket,revoke=True)
+        self.protocol["ledger_summary"].return_value["unresolved"]=1
+        with self.assertRaisesRegex(ValueError,"Unresolved"):
+            self.advance()
+        self.assertFalse(history.exists())
+        self.protocol["ledger_summary"].return_value["unresolved"]=0
+        path=self.state/"reenrollment-activation.json"
+        valid=path.read_text()
+        damaged=json.loads(valid)
+        damaged["key_sha256"]="0"*64
+        path.write_text(json.dumps(damaged))
+        with self.assertRaisesRegex(ValueError,"evidence chain"):
+            self.advance()
+        self.assertFalse(history.exists())
+        path.write_text(valid)
+        self.assertEqual(self.advance()["status"],"host_generation_retired")
+        self.assertEqual(self.ledger.read_bytes(),b"original")
+
+
 if __name__=="__main__":
     unittest.main()
