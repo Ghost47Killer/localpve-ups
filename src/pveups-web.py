@@ -3648,7 +3648,8 @@ body.workspace{--sidebar-width:224px;--topbar-height:66px}
 .workspace .power-map{display:block;width:100%;min-width:640px;height:auto;font:13px system-ui,sans-serif}
 .workspace .power-map text{fill:var(--fg)}
 .workspace .power-map .map-caption{fill:var(--mut);font-size:12px}
-.workspace .power-map .map-node{fill:var(--panel);stroke:var(--line);stroke-width:1.5}
+.workspace .power-map .map-node{fill:var(--panel);stroke:currentColor;stroke-width:1.5}
+.workspace .power-map [data-map-node] .node-map-status{fill:currentColor;font-size:12px}
 .workspace .power-map .map-source{fill:var(--panel);stroke:currentColor;stroke-width:1.5}
 .workspace .power-map .map-link{fill:none;stroke:currentColor;stroke-width:2;opacity:.8}
 .workspace .power-map .map-link.muted{stroke-dasharray:5 5}
@@ -4150,7 +4151,6 @@ def wrap(body, title="UPS Control", csrf=None):
                     ("dashboard", "Dashboard"),
                     ("ups", "UPS"),
                     ("nodes", "Proxmox"),
-                    ("protection", "Protection"),
                     ("events", "Events"),
                     ("history", "History"),
                     ("settings", "Settings"),
@@ -4568,9 +4568,9 @@ def node_display_status(n):
     # The existing receiver result does not distinguish all transport failures
     # from rejected verification. Do not invent live reachability.
     if not n.get("pinned"):
-        return "Not connected", "critical"
+        return "Not connected", "muted"
     if n.get("receiver") == "live":
-        return "Ready", "good"
+        return "Unknown", "muted"
     return "Attention", "warn"
 
 
@@ -4649,9 +4649,11 @@ def power_map(s):
         label = (node.get("cluster") or "Standalone") + " · " + feed_label
         if node.get("local"):
             label += " · Controller"
-        out += ('<g><title>' + esc(node["name"] + " · " + label) + '</title>'
+        status, tone = node_display_status(node)
+        out += ('<g data-map-node="' + esc(node["ip"]) + '" data-enrolled="' + ("yes" if node.get("pinned") else "no") + '" data-receiver="' + esc(node.get("receiver", "unverified")) + '" class="' + tone + '"><title>' + esc(node["name"] + " · " + label + " · " + status) + '</title>'
                 '<rect class="map-node" x="482" y="' + str(center-21) + '" width="262" height="42" rx="6"/>'
                 '<text x="492" y="' + str(center-3) + '">' + short(node["name"]) + '</text>'
+                '<text class="node-map-status" text-anchor="end" x="734" y="' + str(center-3) + '">' + esc(status) + '</text>'
                 '<text class="map-caption" x="492" y="' + str(center+13) + '">' + short(label) + '</text></g>')
     return out + ('</svg></div><div class="map-key"><span class="good">━ Utility / normal reading</span>'
                   '<span class="warn">━ Battery / warning</span><span class="critical">━ Critical battery</span>'
@@ -4968,8 +4970,8 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out = ""
     out += (
         '<div data-page="dashboard" id="dashboard"><div class="toolbar"><h1>Dashboard</h1><div class="actions">'
-        + '<button type="button" data-dialog="monitoring-control" id="monitor-button" class="status-action ' + ("good" if s["monitor"] else "warn") + '">' + ui_icon("events") + 'Monitoring <strong id="monitor-mode">' + ("Active" if s["monitor"] else "Stopped") + '</strong></button>'
-        + '<a href="#policy" id="protection-button" class="status-action ' + ("good" if enabled else "warn") + '">' + ui_icon("protection") + 'Protection <strong id="protection-button-state">' + ("Enabled" if enabled else "Off") + '</strong></a>'
+        + '<button type="button" data-dialog="monitoring-control" id="monitor-button" class="status-action ' + ("good" if s["monitor"] else "muted") + '" title="Monitoring: ' + ("Active" if s["monitor"] else "Stopped") + '" aria-label="Monitoring: ' + ("Active" if s["monitor"] else "Stopped") + '">' + ui_icon("events") + 'Monitoring</button>'
+        + '<a href="#policy" id="protection-button" class="status-action ' + ("good" if enabled else "muted") + '" title="Protection: ' + ("Enabled" if enabled else "Off") + '" aria-label="Protection: ' + ("Enabled" if enabled else "Off") + '">' + ui_icon("protection") + 'Protection</a>'
         + "</div></div>"
         + ui_details("monitoring-control", "Monitoring", '<p>Start or stop live UPS monitoring. Stopping monitoring disarms automatic protection.</p>'
             + local_control(csrf, "start_ups", "", "Start UPS monitoring", "", True, not s["ups"] or s["monitor"])
@@ -5535,7 +5537,7 @@ function render(d){
   set('dashboard-firewall',d.firewall?'Active':'Inactive');
   document.getElementById('dashboard-firewall').className='metric '+(d.firewall?'good':'critical');
   set('dashboard-protection',d.protection?(d.monitor&&d.firewall?(t.incident_storage?.status==='critical'||t.incident_storage?.status==='unknown'?'Storage blocked':!t.incident_storage?'Status unknown':'Enabled'):'Unavailable'):'Off');
-  const protectionText=document.getElementById('dashboard-protection').textContent;set('dashboard-protection-summary',protectionText);set('protection-button-state',protectionText);const pb=document.getElementById('protection-button');if(pb)pb.className='status-action '+(protectionText==='Enabled'?'good':protectionText==='Off'||protectionText==='Status unknown'?'warn':'critical');
+  const protectionText=document.getElementById('dashboard-protection').textContent;set('dashboard-protection-summary',protectionText);set('protection-button-state',protectionText);const pb=document.getElementById('protection-button');if(pb){pb.className='status-action '+(protectionText==='Enabled'?'good':protectionText==='Off'?'muted':protectionText==='Status unknown'?'warn':'critical');pb.title='Protection: '+protectionText;pb.setAttribute('aria-label',pb.title);}
  }
  const storage=t.incident_storage,storageEl=document.getElementById('incident-storage-health');
  if(storageEl){
@@ -5563,7 +5565,9 @@ function render(d){
  const healthValid=d.monitor&&health&&Number.isFinite(healthAge)&&healthAge>=0;
  set('receiver-health',!healthValid?'Receiver checks: awaiting verification':health.ok?'Receiver checks: ready':'Receiver checks: attention');
  set('receiver-health-detail',healthValid?Object.entries(health.nodes||{}).map(([a,v])=>a+': '+v).join(', ')+' · '+timeText(health.at):'No current scheduled verification result.');
- for(const el of document.querySelectorAll('[data-node-status]')){const observed=healthValid?health.nodes?.[el.dataset.nodeStatus]:null;const pinned=el.dataset.enrolled==='yes';const ready=pinned&&el.dataset.receiver==='live'&&(!healthValid||observed==='live');const label=!pinned?'Not connected':ready?'Ready':'Attention';el.textContent=label;el.className='node-status '+(!pinned?'critical':ready?'good':'warn');}
+ function receiverStatus(el,address){const observed=healthValid?health.nodes?.[address]:null;const pinned=el.dataset.enrolled==='yes';if(!pinned)return ['Not connected','muted'];if(el.dataset.receiver!=='live')return ['Attention','warn'];if(!healthValid||!observed)return ['Unknown','muted'];return observed==='live'?['Ready','good']:['Attention','warn'];}
+ for(const el of document.querySelectorAll('[data-node-status]')){const [label,tone]=receiverStatus(el,el.dataset.nodeStatus);el.textContent=label;el.className='node-status '+tone;}
+ for(const el of document.querySelectorAll('[data-map-node]')){const [label,tone]=receiverStatus(el,el.dataset.mapNode);el.setAttribute('class',tone);const status=el.querySelector('.node-map-status');if(status)status.textContent=label;const title=el.querySelector('title');if(title)title.textContent=el.dataset.mapNode+' · '+label+(healthValid?' · '+timeText(health.at):' · no current verification');}
  const timing=document.getElementById('deadline-diagnostics');
  if(timing){
   timing.replaceChildren();const info=t.deadline_diagnostics;
@@ -5618,7 +5622,7 @@ function render(d){
   }
   if(!ops.children.length)add(ops,'p','No recent shutdown activity.','muted');
  }
- set('online-count',online+' / '+d.ups.length);set('monitor-mode',d.monitor?'Active':'Stopped');const mb=document.getElementById('monitor-button');if(mb)mb.className='status-action '+(d.monitor?'good':'warn');
+ set('online-count',online+' / '+d.ups.length);set('monitor-mode',d.monitor?'Active':'Stopped');const mb=document.getElementById('monitor-button');if(mb){mb.className='status-action '+(d.monitor?'good':'muted');mb.title='Monitoring: '+(d.monitor?'Active':'Stopped');mb.setAttribute('aria-label',mb.title);}
  note.textContent=d.monitor?'Poll interval '+d.poll+' s · Dashboard refresh 5 s · Last poll '+(fresh?timeText(t.at):Number.isFinite(age)?'stale / clock anomaly ('+age.toFixed(1)+' s)':'waiting for valid telemetry'):'Monitoring stopped. Start UPS monitoring to see live data.';
 }
 async function refresh(force=false){
@@ -5639,7 +5643,7 @@ async function refresh(force=false){
   refreshPending=fetch('/pveups-local-telemetry',{signal:AbortSignal.timeout(10000),cache:'no-store',credentials:'same-origin'}).then(async response=>{if(response.status===401){window.location.replace('/login');throw Error('Session expired')}if(!response.ok)throw Error('HTTP '+response.status);return response.json()});
   render(await refreshPending);
   if(force&&refreshStatus)refreshStatus.textContent='Latest monitor readings loaded';
- }catch{if(force&&refreshStatus)refreshStatus.textContent='Refresh failed';if(last)render({...last,telemetry:{}});for(const id of ['dashboard-firewall','dashboard-protection','dashboard-protection-summary','protection-button-state','monitor-mode'])set(id,'Unknown');for(const id of ['monitor-button','protection-button']){const el=document.getElementById(id);if(el)el.className='status-action warn'}for(const el of document.querySelectorAll('[data-node-status]')){if(el.dataset.enrolled==='yes'){el.textContent='Attention';el.className='node-status warn'}}if(note)note.textContent='Live refresh unavailable; retrying. Readings hidden.';set('online-count','—');if(live)for(const card of live.querySelectorAll('.ups-card')){card.className='tile ups-card muted';const state=card.querySelector('.state');if(state)state.textContent='Refresh unavailable — stale';}for(const cell of document.querySelectorAll('[data-reading="state"]')){cell.textContent='Refresh unavailable — stale';cell.className='state muted';}for(const cell of document.querySelectorAll('[id^="detail-"][id$="-state"]'))cell.textContent='Refresh unavailable — stale';}
+ }catch{if(force&&refreshStatus)refreshStatus.textContent='Refresh failed';if(last)render({...last,telemetry:{}});for(const id of ['dashboard-firewall','dashboard-protection','dashboard-protection-summary','protection-button-state','monitor-mode'])set(id,'Unknown');for(const id of ['monitor-button','protection-button']){const el=document.getElementById(id);if(el)el.className='status-action warn'}for(const el of document.querySelectorAll('[data-node-status]')){if(el.dataset.enrolled==='yes'){el.textContent='Unknown';el.className='node-status muted'}}for(const el of document.querySelectorAll('[data-map-node]')){el.setAttribute('class','muted');const status=el.querySelector('.node-map-status');if(status)status.textContent='Unknown';const title=el.querySelector('title');if(title)title.textContent=el.dataset.mapNode+' · verification unavailable';}if(note)note.textContent='Live refresh unavailable; retrying. Readings hidden.';set('online-count','—');if(live)for(const card of live.querySelectorAll('.ups-card')){card.className='tile ups-card muted';const state=card.querySelector('.state');if(state)state.textContent='Refresh unavailable — stale';}for(const cell of document.querySelectorAll('[data-reading="state"]')){cell.textContent='Refresh unavailable — stale';cell.className='state muted';}for(const cell of document.querySelectorAll('[id^="detail-"][id$="-state"]'))cell.textContent='Refresh unavailable — stale';}
  finally{refreshPending=null;if(refreshButton)refreshButton.disabled=false;if(live)refreshTimer=setTimeout(refresh,5000);}
 }
 document.addEventListener('click',e=>{
@@ -5812,7 +5816,7 @@ function route(){
  for(const p of document.querySelectorAll('[data-page]'))p.hidden=p.dataset.page!==page;
  for(const p of document.querySelectorAll('[data-subpage]'))p.hidden=p.dataset.subpage!==tab;
  const protectionHeading=document.getElementById('protection-page-title');if(protectionHeading)protectionHeading.textContent=tab==='nodes'?'Proxmox':'Shutdown protection';
- for(const a of document.querySelectorAll('nav a[data-nav]')){if(a.dataset.nav===(page==='protection'&&tab==='nodes'?'nodes':page))a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')}
+ for(const a of document.querySelectorAll('nav a[data-nav]')){if(a.dataset.nav===(page==='protection'?'nodes':page))a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')}
  for(const a of document.querySelectorAll('a[data-subnav]')){if(a.dataset.subnav===tab)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')}
  window.scrollTo(0,0);
  try{sessionStorage.setItem('pveups-page',target)}catch{}

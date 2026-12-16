@@ -5893,8 +5893,10 @@ def scheduled_health(config):
     try:
         data = health_snapshot(config, verify_node, cluster_preflight, protection_targets(config), parallel, runtime_wall)
         save_state(data, "health.json")
+        return data
     except Exception:
         LOG.warning("Scheduled receiver health check failed")
+        return None
 
 
 # BEGIN MODULE electrical_telemetry.py
@@ -6519,6 +6521,7 @@ def monitor_loop(c, armed):
     reserve_future = None
     reserve_due = 0
     utility_since = None
+    battery_polling = False
     notification_history = {}
     history_writer = None
     history_status_due = 0
@@ -6604,6 +6607,8 @@ def monitor_loop(c, armed):
             if readings and all(utility_reading(r) for _, r in readings):
                 if utility_since is None:
                     utility_since = sample_completed
+                    # First all-utility sample after an outage: request fresh checks.
+                    health_due = 0
                 if (sample_completed - utility_since >= 60 and sample_completed >= reserve_due
                         and not (worker and worker.pending)
                         and (reserve_future is None or reserve_future.done())
@@ -6619,6 +6624,14 @@ def monitor_loop(c, armed):
                 interval = int(current.get("health_interval", 3600))
                 if current.get("revision") != health_revision:
                     health_due = 0
+                if health_future is not None and health_future.done():
+                    result = health_future.result()
+                    health_future = None
+                    if result is None or (result.get("revision") == current.get("revision") and any(
+                            n.get("hostkey") and result["nodes"].get(n["ip"]) != "live"
+                            for n in current["nodes"])):
+                        # Retry failed enrolled receivers without changing enrollment or authorization.
+                        health_due = min(health_due, runtime_monotonic() + 15)
                 if (900 <= interval <= 86400 and current["nodes"] and readings
                         and runtime_monotonic() >= health_due
                         and (health_future is None or health_future.done())
@@ -6629,7 +6642,13 @@ def monitor_loop(c, armed):
                     health_due = runtime_monotonic() + interval
             except (OSError, ValueError, KeyError, TypeError):
                 LOG.warning("Scheduled health configuration unavailable")
-            runtime_sleep(max(0, c["poll"] - (runtime_monotonic() - start)))
+            # read_ups validates successful readings; keep fast polling through gaps
+            # until every configured UPS reports utility again.
+            if any(r is not None and r.get("source") == 5 for _, r in readings):
+                battery_polling = True
+            elif readings and all(utility_reading(r) for _, r in readings):
+                battery_polling = False
+            runtime_sleep(max(0, (1 if battery_polling else c["poll"]) - (runtime_monotonic() - start)))
     finally:
         if history_writer is not None and not history_writer.close():
             LOG.warning("Optional history writer did not drain before monitor exit.")
