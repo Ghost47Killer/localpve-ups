@@ -22,7 +22,6 @@ The [roadmap](../docs/PROJECT-ROADMAP.md) owns milestone status and remaining sc
 
 See the [changelog](../CHANGELOG.md) for version history and [development log](DEVELOPMENT-LOG.md) for historical context.
 
-MS-05 continuation: standalone read-only NUT transport and probe candidate with offline parser/loopback regression. Not connected to shutdown policy, firewall, installed monitoring or configuration. MS-03 receiver lifecycle and MS-04 exact replay remain open; no deployment or release promotion.
 
 MS-03 continuation: retired v2 privilege removal candidate with a durable exact-identity plan, ordered sudo rule/root helper deletion and effective sudo-denial check. Account, shell and evidence intentionally retained; full removal and fresh enrollment still pending. Corrected workflow checksum omission from the NUT tranche. No live actions.
 
@@ -31,3 +30,5 @@ MS-03 continuation: retired receiver account/group and exact forced-shell remova
 MS-03 continuation: host-only fresh v2 staging candidate binds retired identity, fresh controller key and enrollment, exact removal receipts and unchanged resolved request ledger; recreates restricted account and reviewed artifacts without publishing an authorized key. Controller handoff, activation/abort and repeated lifecycle generations remain pending. No live changes.
 
 Parallel UI-01 main changes at 64724678 integrated without overwriting lifecycle work. Restored consistency of the embedded fresh-installer web source pin with the updated web bytes and manifest (main run 49683169736 failed at that pin). No change to approved channel or main. Previous account-removal regression 49682818180 passed.
+
+Separated development: PR #10 receiver lifecycle only; NUT diagnostic code preserved in PR #12. Both feature PRs use PR #11 as their temporary CI foundation. Retarget to main after #11 merges. Full release verification remains mandatory.

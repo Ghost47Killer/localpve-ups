@@ -2764,6 +2764,63 @@ FAVICON_SVG = (
 )
 
 
+# UI theme schema 1: declarative presentation data only, no raw CSS, HTML or JS.
+UI_THEME_RANGES = {"sidebar_width": (190, 280), "panel_gap": (8, 22),
+                   "panel_padding": (12, 24), "tile_radius": (4, 16),
+                   "content_padding": (16, 36), "heading_size": (22, 30),
+                   "metric_size": (24, 34), "ups_column_percent": (45, 60)}
+UI_THEME_PALETTES = {"default": "", "blue": ":root{--primary:#2055a0;--blue:#8ebcff}:root[data-theme=light]{--primary:#2055a0;--blue:#235fa5}",
+                     "violet": ":root{--primary:#64409b;--blue:#c9b5ff}:root[data-theme=light]{--primary:#64409b;--blue:#563184}"}
+
+
+def ui_theme_css(raw):
+    if not isinstance(raw, bytes) or len(raw) > 4096:
+        raise ValueError("Invalid UI theme size.")
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate UI theme field.")
+            result[key] = value
+        return result
+    d = json.loads(raw, object_pairs_hook=unique)
+    if (not isinstance(d, dict) or set(d) != set(UI_THEME_RANGES) | {"schema", "palette"}
+            or type(d["schema"]) is not int or d["schema"] != 1
+            or not isinstance(d["palette"], str) or d["palette"] not in UI_THEME_PALETTES):
+        raise ValueError("Unsupported UI theme schema.")
+    for key, (minimum, maximum) in UI_THEME_RANGES.items():
+        if type(d[key]) is not int or not minimum <= d[key] <= maximum:
+            raise ValueError("UI theme setting outside bounds: " + key)
+    # Fixed selectors and fixed property names; only bounded integers and
+    # reviewed palettes are interpolated. Never alter critical status colors,
+    # visibility, forms, authentication, button semantics or warning text.
+    return (UI_THEME_PALETTES[d["palette"]]
+            + f'body.workspace{{--sidebar-width:{d["sidebar_width"]}px}}'
+            + f'.workspace>main{{padding-inline:{d["content_padding"]}px}}'
+            + f'.workspace .grid,.workspace .dashboard-secondary{{gap:{d["panel_gap"]}px}}'
+            + f'.workspace section{{padding:{d["panel_padding"]}px}}'
+            + f'.workspace section,.workspace .tile{{border-radius:{d["tile_radius"]}px}}'
+            + f'.workspace h1{{font-size:{d["heading_size"]}px}}'
+            + f'.workspace .summary-grid .metric:not(.protection-status){{font-size:{d["metric_size"]}px}}'
+            + f'@media(min-width:1251px){{.workspace .dashboard-primary{{grid-template-columns:minmax(0,{d["ups_column_percent"]}fr) minmax(0,{100-d["ups_column_percent"]}fr)}}}}'
+            + '@media(max-width:720px){.workspace>main{padding-inline:12px}.workspace section{padding:12px}}'
+            + 'body.workspace.sidebar-collapsed{--sidebar-width:68px}')
+
+
+def installed_ui_theme_css(path=None):
+    path = WCFG / "ui-theme.json" if path is None else path
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            st = os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) != 0o644:
+                return ""
+            return ui_theme_css(stream.read(4097))
+    except (OSError, ValueError, TypeError, UnicodeError):
+        # Invalid local cosmetic data cannot prevent the management page from
+        # rendering. The built-in reviewed presentation remains available.
+        return ""
+
+
 def wrap(body, title="UPS Control", csrf=None):
     nav = ""
     if csrf:
@@ -2793,6 +2850,7 @@ def wrap(body, title="UPS Control", csrf=None):
         + esc(title)
         + '</title><link rel="icon" type="image/svg+xml" href="/favicon.svg"><style>'
         + CSS
+        + (installed_ui_theme_css() if csrf else "")
         + '</style><script src="/appearance.js"></script></head><body' + (' class="workspace"' if csrf else '') + '><header>'
         + ('<strong class="brand"><img src="/favicon.svg" alt=""><span>UPS Control <small>v1.0.3 · Workspace</small></span></strong><button type="button" class="secondary sidebar-toggle" id="sidebar-toggle" aria-label="Collapse sidebar" aria-expanded="true">☰</button>' if csrf else '<strong>◈ UPS Control <small>v1.0.3</small></strong>')
         + nav

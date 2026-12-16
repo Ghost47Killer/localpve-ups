@@ -91,16 +91,19 @@ if [[ -f "$preference" && ! -L "$preference" ]]; then
 fi
 check_only=0
 explicit=0
+ui_only=0
 for option in "$@"; do
     case "$option" in
         --development) channel=development; explicit=1 ;;
         --production) channel=production; explicit=1 ;;
         --check) check_only=1 ;;
+        --ui) ui_only=1 ;;
         --repair) ;;
-        *) die 'Usage: pveups-update.sh [--development|--production] [--check|--repair]' ;;
+        *) die 'Usage: pveups-update.sh [--development|--production] [--check|--repair|--ui]' ;;
     esac
 done
 [[ $channel == production || $channel == development ]] || die 'Invalid saved channel.'
+if (( ui_only )) && [[ $channel != development ]]; then die 'UI-only updates require --development.'; fi
 save_preference(){
     if (( explicit && ! check_only )); then
         local tmp
@@ -191,6 +194,79 @@ insert rule inet pveups_guard output meta skuid $uid ip daddr { $api, $raw } tcp
 insert rule inet pveups_guard input ip saddr { $api, $raw } tcp sport 443 ct state established accept comment "$TAG"
 EOF
 CURL=(curl -q -4 --fail --silent --show-error --connect-timeout 10 --max-time 60 --proto '=https' --tlsv1.2 --noproxy '*' --resolve "api.github.com:443:$api" --resolve "raw.githubusercontent.com:443:$raw")
+if (( ui_only )); then
+    echo '===== VERIFIED UI THEME UPDATE ====='
+    [[ $installed == 1.0.3 ]] || die 'Install the full UI-theme-capable v1.0.3 baseline first.'
+    "${CURL[@]}" "https://api.github.com/repos/$REPO/git/ref/heads/main" -o "$WORK/head.json"
+    head=$(python3 -I - "$WORK/head.json" <<'PYUIHEAD'
+import json,re,sys
+d=json.load(open(sys.argv[1])); sha=d.get("object",{}).get("sha","")
+if d.get("ref")!="refs/heads/main" or not re.fullmatch(r"[0-9a-f]{40}",sha): sys.exit("Invalid main head.")
+print(sha)
+PYUIHEAD
+)
+    "${CURL[@]}" "https://api.github.com/repos/$REPO/actions/workflows/ui-theme.yml/runs?branch=main&event=push&head_sha=$head&per_page=20" -o "$WORK/ui-runs.json"
+    python3 -I - "$WORK/ui-runs.json" "$head" <<'PYUICHECK'
+import json,sys
+runs=[r for r in json.load(open(sys.argv[1])).get("workflow_runs",[])
+      if r.get("head_sha")==sys.argv[2] and r.get("head_branch")=="main" and r.get("event")=="push"]
+if not runs: sys.exit("No UI check for exact main revision.")
+r=max(runs,key=lambda x:x["id"])
+if (r.get("status")!="completed" or r.get("conclusion")!="success"
+    or r.get("name")!="PVEUPS UI theme checks" or r.get("path")!=".github/workflows/ui-theme.yml"
+    or r.get("repository",{}).get("full_name")!="Ghost47Killer/localpve-ups"):
+    sys.exit("UI check has not passed for exact main revision.")
+PYUICHECK
+    "${CURL[@]}" "https://raw.githubusercontent.com/$REPO/$head/ui/theme.sha256" -o "$WORK/ui-theme.sha256"
+    "${CURL[@]}" "https://raw.githubusercontent.com/$REPO/$head/ui/theme.json" -o "$WORK/ui-theme.json"
+    digest=$(python3 -I - "$WORK/ui-theme.sha256" <<'PYUIHASH'
+import re,sys
+raw=open(sys.argv[1],"rb").read(256)
+m=re.fullmatch(rb"([a-f0-9]{64})  ui/theme\.json\n",raw)
+if not m: sys.exit("Invalid UI theme manifest.")
+print(m[1].decode())
+PYUIHASH
+)
+    printf '%s  %s\n' "$digest" "$WORK/ui-theme.json" | sha256sum --strict -c -
+    close_egress || die 'Cannot verify firewall cleanup; no UI update applied.'
+    sudo -- /usr/bin/python3 -I - "$WORK/ui-theme.json" "$digest" "$check_only" <<'PYUIINSTALL'
+import hashlib,os,runpy,stat,sys,tempfile
+from pathlib import Path
+root=Path("/etc/pveups"); directory=Path("/etc/pveups-web")
+for name in (".receiver-maintenance.json",".update-recovery.json",".update-write-in-progress",".signed-release.json",".signed-provision.json",".removal"):
+    if os.path.lexists(root/name): sys.exit("UI update blocked by maintenance or signed-only installation.")
+if (root/".managed").read_text().strip()!="1.0.3": sys.exit("Unexpected installed version.")
+runtime=Path("/usr/local/libexec/pveups-web.py")
+st=runtime.lstat()
+if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_nlink!=1 or st.st_mode&0o022: sys.exit("Unsafe installed web runtime.")
+validator=runpy.run_path(str(runtime)).get("ui_theme_css")
+if not callable(validator): sys.exit("Install the verified UI-theme-capable baseline first.")
+with open(sys.argv[1],"rb") as f: raw=f.read(4097)
+if hashlib.sha256(raw).hexdigest()!=sys.argv[2]: sys.exit("UI theme changed before installation.")
+validator(raw)
+st=directory.lstat()
+if not stat.S_ISDIR(st.st_mode) or st.st_uid!=0 or st.st_mode&0o022: sys.exit("Unsafe web configuration directory.")
+target=directory/"ui-theme.json"
+if os.path.lexists(target):
+    st=target.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_nlink!=1 or stat.S_IMODE(st.st_mode)!=0o644: sys.exit("Unsafe existing UI theme.")
+if sys.argv[3]=="1": print("Verified UI theme; check only."); sys.exit(0)
+fd,tmp=tempfile.mkstemp(prefix=".ui-theme-",dir=directory)
+try:
+    with os.fdopen(fd,"wb") as f:
+        os.fchmod(f.fileno(),0o644);f.write(raw);f.flush();os.fsync(f.fileno())
+    os.replace(tmp,target)
+    fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+finally:
+    if os.path.exists(tmp): os.unlink(tmp)
+print("UI theme installed. No service restart, configuration change or backend revision change.")
+PYUIINSTALL
+    echo "Refresh your browser with Ctrl+F5."
+    exit 0
+fi
+
 echo "===== CHECKING VERIFIED RELEASE ($channel) ====="
 if [[ $channel == development ]]; then
     # Pin the current main head; never fall back to a stale passing run.
