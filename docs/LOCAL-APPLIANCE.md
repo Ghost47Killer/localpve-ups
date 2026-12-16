@@ -26,7 +26,7 @@ Clear-Host
     $repo = 'Ghost47Killer/localpve-ups'
     $head = Invoke-RestMethod "https://raw.githubusercontent.com/$repo/main/release-channel.json"
     $commit = $head.commit
-    if ($head.version -ne "1.0.4" -or $commit -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid main revision.' }
+    if ($head.version -ne "1.0.4" -or $commit -cnotmatch '^[a-f0-9]{40}$') { throw 'No approved v1.0.4 revision. Check the production pin.' }
     $runs = Invoke-RestMethod "https://api.github.com/repos/$repo/actions/workflows/lab-regression.yml/runs?branch=main&event=push&head_sha=$commit&per_page=20"
     $ci = $runs.workflow_runs | Where-Object { $_.head_sha -eq $commit -and $_.head_branch -eq 'main' -and $_.event -eq 'push' } | Sort-Object id -Descending | Select-Object -First 1
     if ($null -eq $ci -or $ci.id -ne $head.run_id -or $ci.conclusion -ne 'success' -or $ci.status -ne 'completed' -or $ci.path -ne '.github/workflows/lab-regression.yml' -or $ci.repository.full_name -ne $repo) { throw 'Exact-main regression not verified.' }
@@ -54,7 +54,7 @@ trap 'rm -f -- "$f"' EXIT
 test "$(id -u)" -ne 0
 test ! -e /usr/bin/pveversion
 test ! -d /etc/pve
-! systemd-detect-virt --container --quiet
+if systemd-detect-virt --container --quiet; then echo "Containers are unsupported." >&2; exit 1; fi
 grep -qx 'VERSION_ID="13"' /etc/os-release
 grep -qx 'ID=debian' /etc/os-release
 printf '%s  %s\n' DIGEST "$f" | sha256sum --strict -c -
@@ -96,7 +96,7 @@ clear
 (
     set -euo pipefail
     [[ $EUID != 0 && ! -e /usr/bin/pveversion && ! -d /etc/pve ]]
-    ! systemd-detect-virt --container --quiet
+    if systemd-detect-virt --container --quiet; then echo "Containers are unsupported." >&2; exit 1; fi
     grep -qx 'VERSION_ID="13"' /etc/os-release
     grep -qx 'ID=debian' /etc/os-release
     sha256sum --strict -c SHA256SUMS
