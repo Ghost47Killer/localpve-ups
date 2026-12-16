@@ -33,7 +33,9 @@ jobs:
         run: sha256sum -c SHA256SUMS
       - name: Validate declarative UI theme
         if: ${{ steps.scope.outputs.scope == 'full' || steps.scope.outputs.scope == 'theme' }}
-        run: python3 tools/test-ui-theme.py
+        run: |
+          python3 tools/test-ui-theme.py
+          python3 tools/test-browser-ui-update.py
       - name: Verify standalone NUT protocol if present
         if: ${{ steps.scope.outputs.scope == 'full' || steps.scope.outputs.scope == 'nut' }}
         run: |

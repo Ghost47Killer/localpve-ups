@@ -1048,6 +1048,372 @@ def summarize_notification_queue(data):
 # END MODULE notification_admin.py
 
 
+# BEGIN MODULE ui_theme_worker.py
+# Fixed, development-only browser theme worker. No remote executable payloads.
+UI_FETCH_USER = "pveups-ui-fetch"
+UI_FETCH_UNIT = "pveups-ui-theme-update.service"
+UI_FETCH_TAG = "pveups-ui-theme-fetch-v1"
+UI_FETCH_SETS = {"ui_theme_dns", "ui_theme_https"}
+UI_FETCH_STATES = {"idle", "queued", "checking", "downloading", "verifying", "installing", "applied", "unchanged", "failed"}
+UI_FETCH_PENDING = {"queued", "checking", "downloading", "verifying", "installing"}
+UI_FETCH_UNIT_TEXT = """[Unit]
+Description=UPS Control development theme update
+After=network-online.target pveups-firewall.service
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/pveups-web.py ui-theme-worker
+ExecStopPost=/usr/bin/python3 -I /usr/local/libexec/pveups-web.py ui-theme-cleanup
+TimeoutStartSec=150
+TimeoutStopSec=20
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+"""
+
+
+def ui_update_read(path, limit, mode=None):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        st = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_nlink != 1 or st.st_mode & 0o022
+                or mode is not None and stat.S_IMODE(st.st_mode) != mode):
+            fail("Unsafe theme update file.")
+        raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            fail("Theme update file exceeds limit.")
+        return raw
+
+
+def ui_update_status():
+    try:
+        d = json.loads(ui_update_read(WCFG / ".ui-theme-status.json", 4096, 0o644))
+        if (set(d) != {"state", "available", "installed", "digest", "run", "at"}
+                or d["state"] not in UI_FETCH_STATES
+                or any(not isinstance(d[k], str) or d[k] and not re.fullmatch(p, d[k])
+                       for k, p in (("available", r"[0-9a-f]{40}"), ("installed", r"[0-9a-f]{40}"), ("digest", r"[0-9a-f]{64}")))
+                or type(d["run"]) is not int or not 0 <= d["run"] < 2**63
+                or type(d["at"]) is not int or d["at"] < 0):
+            fail("Invalid theme update receipt.")
+        if d["installed"]:
+            try:
+                raw = ui_update_read(WCFG / "ui-theme.json", 4096, 0o644)
+                if hashlib.sha256(raw).hexdigest() != d["digest"]:
+                    d["installed"] = ""
+                    d["digest"] = ""
+            except (OSError, ValueError):
+                d["installed"] = ""
+                d["digest"] = ""
+        return d
+    except (OSError, ValueError, KeyError, TypeError):
+        return dict(state="unavailable", available="", installed="", digest="", run=0, at=0)
+
+
+def ui_update_record(state, **changes):
+    d = ui_update_status()
+    if state not in UI_FETCH_STATES or set(changes) - {"available", "installed", "digest", "run"}:
+        fail("Invalid theme update state.")
+    d.update(state=state, at=int(time.time()), **changes)
+    core().put(WCFG / ".ui-theme-status.json", json.dumps(d, sort_keys=True) + "\n", 0o644)
+    return d
+
+
+def ui_update_guard():
+    c = core()
+    c.root()
+    c.vm_only()
+    for name in (".receiver-maintenance.json", ".update-recovery.json", ".update-write-in-progress",
+                 ".signed-release.json", ".signed-provision.json", ".removal"):
+        if os.path.lexists(c.CFG / name):
+            fail("Theme download blocked by maintenance or signed-only installation.")
+    if ui_update_read(c.CFG / ".managed", 128).strip() != b"1.0.3" or not firewall_ok():
+        fail("Require the v1.0.3 development baseline and active managed firewall.")
+    st = WCFG.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+        fail("Unsafe web configuration directory.")
+    ui_update_read(LIB / "pveups-web.py", 4 * 1024 * 1024)
+
+
+def ui_update_identity():
+    u = pwd.getpwnam(UI_FETCH_USER)
+    g = grp.getgrnam(UI_FETCH_USER)
+    shadow = [line.split(":")[1] for line in Path("/etc/shadow").read_text().splitlines()
+              if line.split(":", 1)[0] == UI_FETCH_USER]
+    if (not 0 < u.pw_uid < 1000 or u.pw_gid != g.gr_gid or not 0 < g.gr_gid < 1000 or g.gr_mem
+            or u.pw_dir != "/nonexistent" or u.pw_shell != "/usr/sbin/nologin"
+            or os.getgrouplist(UI_FETCH_USER, u.pw_gid) != [u.pw_gid]
+            or len(shadow) != 1 or not shadow[0].startswith("!")):
+        fail("Unexpected UI download account.")
+    if any(other.pw_name != UI_FETCH_USER and (other.pw_uid == u.pw_uid or other.pw_gid == u.pw_gid)
+           for other in pwd.getpwall()):
+        fail("UI download account is not exclusive.")
+    return u
+
+
+def ui_update_unit_ok():
+    path = Path("/etc/systemd/system") / UI_FETCH_UNIT
+    if ui_update_read(path, 8192, 0o644) != UI_FETCH_UNIT_TEXT.encode():
+        fail("UI update service differs from the reviewed unit.")
+    output = cmd(["/usr/bin/systemctl", "show", "--property=FragmentPath", "--property=DropInPaths",
+                  "--property=NeedDaemonReload", "--property=User", "--property=Group", UI_FETCH_UNIT])
+    values = dict(line.split("=", 1) for line in output.splitlines())
+    if values != dict(FragmentPath=str(path), DropInPaths="", NeedDaemonReload="no", User="root", Group="root"):
+        fail("Effective UI update unit differs.")
+    return ui_update_identity()
+
+
+@contextlib.contextmanager
+def ui_update_lock(path, wait=15, directory=False):
+    flags = os.O_RDONLY | os.O_DIRECTORY if directory else os.O_RDWR | os.O_CREAT
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        st = os.fstat(fd)
+        if (not (stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode) and st.st_nlink == 1)
+                or st.st_uid != 0 or st.st_mode & 0o022):
+            fail("Unsafe UI update lock.")
+        end = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    fail("Another maintenance operation is active.")
+                time.sleep(.2)
+        if not os.path.samestat(st, Path(path).lstat()):
+            fail("UI update lock inode changed.")
+        yield
+    finally:
+        os.close(fd)
+
+
+def provision_ui_update():
+    c = core()
+    c.administrator()
+    with ui_update_lock(LIB, directory=True), ui_update_lock("/run/pveups-web-broker.lock"):
+        ui_update_guard()
+        if setup_required(auth_record()) or draft().get("protection") or draft().get("authorization"):
+            fail("Change the initial password and disarm protection for one-time UI service provisioning.")
+        path = Path("/etc/systemd/system") / UI_FETCH_UNIT
+        if os.path.lexists(path) and ui_update_read(path, 8192, 0o644) != UI_FETCH_UNIT_TEXT.encode():
+            fail("Existing UI update service differs.")
+        try:
+            pwd.getpwnam(UI_FETCH_USER)
+        except KeyError:
+            try:
+                grp.getgrnam(UI_FETCH_USER)
+            except KeyError:
+                pass
+            else:
+                fail("Unexpected existing UI download group.")
+            cmd(["/usr/sbin/useradd", "--system", "--user-group", "--no-create-home",
+                 "--home-dir", "/nonexistent", "--shell", "/usr/sbin/nologin",
+                 "--password", "!", UI_FETCH_USER])
+        ui_update_identity()
+        if not os.path.lexists(path):
+            c.put(path, UI_FETCH_UNIT_TEXT, 0o644)
+        cmd(["/usr/bin/systemctl", "daemon-reload"])
+        ui_update_unit_ok()
+        if not os.path.lexists(WCFG / ".ui-theme-status.json"):
+            ui_update_record("idle")
+        elif ui_update_status()["state"] == "unavailable":
+            fail("Existing UI update receipt needs console inspection.")
+        print("Dashboard UI updater provisioned. No network opened or update started.")
+
+
+def request_ui_update(d, f):
+    if (set(f) != {"revision", "current", "confirm"} or not d.get("revision")
+            or f["revision"] != d["revision"] or f["confirm"] != "yes"):
+        fail("Confirm the UI update from the latest dashboard.")
+    if not check_password(f["current"], auth_record()):
+        fail("Current administrator password required.")
+    ui_update_guard()
+    ui_update_unit_ok()
+    state = ui_update_status()["state"]
+    if state == "unavailable" or state in UI_FETCH_PENDING:
+        fail("UI updater unavailable or already running.")
+    ui_update_record("queued", available="", run=0)
+    try:
+        cmd(["/usr/bin/systemctl", "start", "--no-block", UI_FETCH_UNIT])
+    except (OSError, sp.SubprocessError):
+        ui_update_record("failed")
+        raise
+    return "UI update queued. UPS monitoring and protection remain unchanged."
+
+
+def ui_update_nft(batch):
+    cmd(["/usr/sbin/nft", "-c", "-f", "-"], input=batch)
+    cmd(["/usr/sbin/nft", "-f", "-"], input=batch)
+
+
+def ui_update_cleanup_rules():
+    data = json.loads(cmd(["/usr/sbin/nft", "-j", "list", "table", "inet", "pveups_guard"], timeout=10))
+    rules, sets = [], set()
+    for obj in data["nftables"]:
+        rule = obj.get("rule", {})
+        if rule.get("comment") == UI_FETCH_TAG:
+            if (rule.get("family"), rule.get("table")) != ("inet", "pveups_guard") or rule.get("chain") not in ("input", "output") or type(rule.get("handle")) is not int:
+                fail("Unexpected UI egress rule.")
+            rules.append(f'delete rule inet pveups_guard {rule["chain"]} handle {rule["handle"]}')
+        item = obj.get("set", {})
+        if item.get("name") in UI_FETCH_SETS:
+            if (item.get("family"), item.get("table")) != ("inet", "pveups_guard"):
+                fail("Unexpected UI egress set.")
+            sets.add(item["name"])
+    if rules or sets:
+        ui_update_nft("\n".join(rules + ["delete set inet pveups_guard " + name for name in sorted(sets)]) + "\n")
+
+
+def ui_update_open_egress(user):
+    ui_update_cleanup_rules()
+    batch = ["add set inet pveups_guard " + name + " { type ipv4_addr; flags timeout; timeout 90s; }"
+             for name in sorted(UI_FETCH_SETS)]
+    for name, ports in (("ui_theme_dns", (("udp", 53), ("tcp", 53))), ("ui_theme_https", (("tcp", 443),))):
+        for proto, port in ports:
+            batch.append(f'insert rule inet pveups_guard output meta skuid {user.pw_uid} ip daddr @{name} {proto} dport {port} accept comment "{UI_FETCH_TAG}"')
+            batch.append(f'insert rule inet pveups_guard input ip saddr @{name} {proto} sport {port} ct state established accept comment "{UI_FETCH_TAG}"')
+    dns = set()
+    for line in Path("/etc/resolv.conf").read_text().splitlines():
+        fields = line.split()
+        if len(fields) > 1 and fields[0] == "nameserver":
+            ip = ipaddress.ip_address(fields[1])
+            if ip.version == 4 and not ip.is_loopback and not ip.is_multicast and not ip.is_unspecified:
+                dns.add(str(ip))
+    if len(dns) > 8:
+        fail("Unexpected DNS configuration.")
+    if dns:
+        batch.append("add element inet pveups_guard ui_theme_dns { " + ", ".join(sorted(dns)) + " }")
+    ui_update_nft("\n".join(batch) + "\n")
+
+
+def ui_update_child(user, args, *, timeout=15):
+    return sp.run(args, check=True, stdout=sp.PIPE, stderr=sp.DEVNULL, stdin=sp.DEVNULL,
+                  user=user.pw_uid, group=user.pw_gid, extra_groups=[], umask=0o077, cwd="/",
+                  env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "HOME": "/nonexistent"},
+                  timeout=timeout).stdout
+
+
+def ui_update_addresses(user, child=ui_update_child):
+    result = {}
+    for host in ("api.github.com", "raw.githubusercontent.com"):
+        raw = child(user, ["/usr/bin/getent", "ahostsv4", host], timeout=10)
+        if len(raw) > 8192:
+            fail("Unexpected DNS result.")
+        candidates = []
+        for line in raw.decode("ascii").splitlines():
+            fields = line.split()
+            if len(fields) >= 2 and fields[1] == "STREAM":
+                ip = ipaddress.IPv4Address(fields[0])
+                if ip.is_global and not ip.is_multicast:
+                    candidates.append(str(ip))
+        if not candidates:
+            fail("No public IPv4 result for fixed update destination.")
+        result[host] = candidates[0]
+    return result
+
+
+def ui_update_download(user, addresses, path, limit, child=ui_update_child):
+    # Closed endpoint family: no user URLs, redirects, proxies or curl config.
+    api = "https://api.github.com/repos/Ghost47Killer/localpve-ups/"
+    raw = "https://raw.githubusercontent.com/Ghost47Killer/localpve-ups/"
+    if path == "head":
+        url = api + "git/ref/heads/main"
+    elif re.fullmatch(r"runs:[0-9a-f]{40}", path):
+        url = api + "actions/workflows/ui-theme.yml/runs?branch=main&event=push&head_sha=" + path[5:] + "&per_page=20"
+    elif re.fullmatch(r"[0-9a-f]{40}/ui/theme\.(?:json|sha256)", path):
+        url = raw + path
+    else:
+        fail("Unexpected UI update endpoint.")
+    args = ["/usr/bin/curl", "-q", "-4", "--fail", "--silent", "--show-error",
+            "--connect-timeout", "7", "--max-time", "15", "--max-filesize", str(limit),
+            "--proto", "=https", "--tlsv1.2", "--noproxy", "*"]
+    for host, address in sorted(addresses.items()):
+        args.extend(["--resolve", f"{host}:443:{address}"])
+    data = child(user, args + [url], timeout=18)
+    if len(data) > limit:
+        fail("UI download exceeds size limit.")
+    return data
+
+
+def ui_update_verified(fetch, phase):
+    head = json.loads(fetch("head", 8192))
+    sha = head.get("object", {}).get("sha", "")
+    if head.get("ref") != "refs/heads/main" or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        fail("Invalid main revision.")
+    phase("downloading", available=sha)
+    runs = [r for r in json.loads(fetch("runs:" + sha, 512 * 1024)).get("workflow_runs", [])
+            if r.get("head_sha") == sha and r.get("head_branch") == "main" and r.get("event") == "push"]
+    if not runs:
+        fail("No UI check for the exact revision.")
+    r = max(runs, key=lambda x: x["id"])
+    if (r.get("status") != "completed" or r.get("conclusion") != "success"
+            or r.get("name") != "PVEUPS UI theme checks" or r.get("path") != ".github/workflows/ui-theme.yml"
+            or r.get("repository", {}).get("full_name") != "Ghost47Killer/localpve-ups"
+            or type(r.get("id")) is not int or not 0 < r["id"] < 2**63):
+        fail("UI regression has not passed for the exact revision.")
+    phase("verifying", run=r["id"])
+    checksum = re.fullmatch(rb"([a-f0-9]{64})  ui/theme\.json\n", fetch(sha + "/ui/theme.sha256", 256))
+    raw = fetch(sha + "/ui/theme.json", 4096)
+    digest = hashlib.sha256(raw).hexdigest()
+    if checksum is None or checksum[1].decode() != digest:
+        fail("UI payload checksum mismatch.")
+    ui_theme_css(raw)
+    return sha, digest, raw, r["id"]
+
+
+def run_ui_update():
+    c = core()
+    c.root()
+    c.vm_only()
+    if not os.environ.get("INVOCATION_ID"):
+        fail("Start only through the fixed UI update service.")
+    with ui_update_lock(LIB, directory=True), ui_update_lock("/run/pveups-install.lock"):
+        try:
+            with ui_update_lock("/run/pveups-web-broker.lock"):
+                ui_update_guard()
+                user = ui_update_unit_ok()
+                status = ui_update_status()
+                if status["state"] != "queued" or not 0 <= time.time() - status["at"] < 90:
+                    fail("Missing or expired dashboard authorization.")
+                ui_update_record("checking")
+                ui_update_open_egress(user)
+            addresses = ui_update_addresses(user)
+            ui_update_nft("add element inet pveups_guard ui_theme_https { " + ", ".join(sorted(set(addresses.values()))) + " }\n")
+            sha, digest, raw, run = ui_update_verified(
+                lambda path, limit: ui_update_download(user, addresses, path, limit), ui_update_record)
+            # Egress is removed before committing the bounded data-only file.
+            with ui_update_lock("/run/pveups-web-broker.lock"):
+                ui_update_cleanup_rules()
+                ui_update_guard()
+                ui_update_record("installing")
+                target = WCFG / "ui-theme.json"
+                before = ui_update_read(target, 4096, 0o644) if os.path.lexists(target) else None
+                if before != raw:
+                    c.put(target, raw.decode("utf-8"), 0o644)
+                if ui_update_read(target, 4096, 0o644) != raw:
+                    fail("Installed theme readback differs.")
+                ui_update_record("unchanged" if before == raw else "applied",
+                                 available=sha, installed=sha, digest=digest, run=run)
+        except Exception:
+            ui_update_record("failed")
+            raise
+
+
+def finish_ui_update():
+    c = core()
+    c.root()
+    c.vm_only()
+    if not os.environ.get("INVOCATION_ID"):
+        fail("Cleanup only through the fixed UI update service.")
+    try:
+        ui_update_cleanup_rules()
+    finally:
+        if ui_update_status()["state"] in UI_FETCH_PENDING:
+            ui_update_record("failed")
+# END MODULE ui_theme_worker.py
+
 BROWSER_UPDATE_SERVICE = "pveups-browser-update.service"
 
 
@@ -1530,6 +1896,12 @@ def perform(action, f):
         out = sanitized(d)
         out["receiver_maintenance"] = c.receiver_maintenance_active() is True
         out["browser_update"] = browser_update_info()
+        out["ui_theme_update"] = ui_update_status()
+        try:
+            revision = ui_update_read(c.CFG / ".revision", 128).decode().strip()
+            out["application_revision"] = revision if re.fullmatch(r"[0-9a-f]{40}", revision) else ""
+        except (OSError, ValueError):
+            out["application_revision"] = ""
         out["notifications"] = notification_info(d)
         out["manual_job"] = manual_job_status() if manual_worker_available() else {"state":"disabled"}
         st = settings()
@@ -1568,6 +1940,8 @@ def perform(action, f):
         return check(json.loads(monitor_command(command, address, str(int(f["hours"])), timeout=5)), address)
     if action == "browser_update":
         return request_browser_update(d, f)
+    if action == "ui_theme_update":
+        return request_ui_update(d, f)
     if action == "notification_test":
         return request_notification_test(d, f)
     if action in ("save_management", "save_ssh"):
@@ -3084,7 +3458,7 @@ def ui_action_route(action, requested=""):
         ("ups", ("save_ups", "remove_ups")),
         ("nodes", ("save_node", "save_assignments", "remove_node", "enroll", "download_cleanup", "pin", "save_cluster", "remove_cluster", "verify_cluster")),
         ("policy", ("enable_protection", "disable_protection")),
-        ("settings", ("save_management", "save_ssh", "backup", "backups", "password", "browser_update", "notification_test")),
+        ("settings", ("save_management", "save_ssh", "backup", "backups", "password", "browser_update", "ui_theme_update", "notification_test")),
     ]:
         if action in actions:
             return route
@@ -3349,10 +3723,36 @@ def notification_panel(csrf, s):
     return out + "</section></div>"
 
 
+def ui_theme_update_panel(csrf, s):
+    d = s.get("ui_theme_update", {})
+    state = d.get("state", "unavailable")
+    messages = {"unavailable": "One-time trusted console setup required.", "idle": "Ready to check for UI updates.",
+                "queued": "Update queued.", "checking": "Checking the latest main revision.",
+                "downloading": "Downloading verified theme data.", "verifying": "Verifying checksum and theme schema.",
+                "installing": "Installing theme data.", "applied": "UI updated. Refresh the page to see changes.",
+                "unchanged": "UI theme is already current.", "failed": "UI update failed or not ready. Check service status and retry."}
+    state = state if state in messages else "unavailable"
+    pending = state in UI_FETCH_PENDING
+    out = ('<h3>Update UI</h3><p class="muted">Development-only theme data from GitHub main. No monitoring restart or protection changes.</p>'
+           '<div class="settingsrow"><span>Installed UI revision</span><strong id="ui-installed">'
+           + esc((d.get("installed") or "")[:12] or "Built-in / local") + '</strong></div>'
+           '<div class="settingsrow"><span>Available / last checked</span><strong id="ui-available">'
+           + esc((d.get("available") or "")[:12] or "Not checked") + '</strong></div>'
+           '<p id="ui-update-state" data-state="' + esc(state) + '" role="status">' + esc(messages[state]) + '</p>'
+           '<progress id="ui-update-progress" aria-label="UI update progress"' + ('' if pending else ' hidden') + '></progress>')
+    if state == "unavailable":
+        return out + '<p class="muted">Run once on the trusted VM console:</p><pre>sudo python3 -I /usr/local/libexec/pveups-web.py provision-ui-update</pre>'
+    if pending:
+        return out + '<p>Update in progress. The page refreshes on completion.</p>'
+    return out + form(csrf, "ui_theme_update", hidden("revision", s.get("revision", ""))
+                      + field("current", "Current administrator password", "", "password")
+                      + check("confirm", "Download and install the verified UI theme"), "Update UI", "primary")
+
+
 def browser_update_panel(csrf, s):
     update = s.get("browser_update", {})
     state = update.get("state")
-    out = '<h3>Software update</h3><p class="muted">Only independently signed, console-staged releases are accepted. The browser cannot supply code, URLs or signing keys.</p>'
+    out = '<h3>Update Application</h3><div class="settingsrow"><span>Installed application revision</span><strong>' + esc((s.get("application_revision") or "")[:12] or "Unknown") + '</strong></div><p class="muted">Only independently signed, console-staged releases are accepted. The browser cannot supply code, URLs or signing keys.</p>'
     if state == "ready":
         out += '<div class="settingsrow"><span>Staged version</span><strong>' + esc(update["version"]) + '</strong></div>'
         out += '<p class="muted">Commit: ' + esc(update["commit"][:12]) + ' · Sequence: ' + esc(str(update["sequence"])) + '</p>'
@@ -3895,7 +4295,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out += notification_panel(csrf, s)
     out += (
         '<div data-settings-tile="backups" id="backups"><section><h2>Backup &amp; updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.3</strong></div><div class="settingsrow"><span>Update source</span><strong>Verified signed staging / console</strong></div>'
-        + '<details id="software-update" open><summary>Update UPS Control</summary>' + browser_update_panel(csrf, s) + '</details>'
+        + '<details id="software-update" open><summary>Update UPS Control</summary>' + ui_theme_update_panel(csrf, s) + browser_update_panel(csrf, s) + '</details>'
         + '<div class="maintenance-block"><h3>Private local backups</h3><p class="settings-note">Root-only backups contain private configuration. Export and reviewed policy restore require the trusted VM console. Never restore power authorization from a backup.</p>'
         + form(csrf, "backup", "", "Create backup", "", True)
         + form(csrf, "backups", "", "List backups", "secondary", True)
@@ -4301,6 +4701,24 @@ if(!document.getElementById('events').hidden)load();
 UI_LAYOUT_JS = r"""(function(){
 'use strict';
 document.documentElement.classList.add('js-ready');
+const uiStatus=document.getElementById('ui-update-state');
+if(uiStatus&&['queued','checking','downloading','verifying','installing'].includes(uiStatus.dataset.state)){
+ const captions={queued:'Update queued.',checking:'Checking main revision.',downloading:'Downloading theme data.',verifying:'Verifying checksum and theme schema.',installing:'Installing theme data.'};
+ const refreshUI=async()=>{
+  try{
+   const res=await fetch('/ui-theme-update-status',{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(5000)});
+   if(!res.ok||res.redirected)return;
+   const d=await res.json();
+   if(!Object.hasOwn(captions,d.state)){location.reload();return}
+   const current=document.getElementById('ui-update-state');
+   if(current)current.textContent=captions[d.state];
+   const revision=document.getElementById('ui-available');
+   if(revision&&typeof d.available==='string'&&/^[0-9a-f]{40}$/.test(d.available))revision.textContent=d.available.slice(0,12);
+  }catch{}
+  setTimeout(refreshUI,2000);
+ };
+ setTimeout(refreshUI,1000);
+}
 const pages=['dashboard','ups','protection','testing','events','history','settings'];
 const sub={nodes:'protection',policy:'protection',network:'settings',security:'settings',monitoring:'settings',backups:'settings'};
 const defaults={protection:'nodes'};
@@ -4855,6 +5273,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path in ("/", "/action"):
                 return self.send(initial_password_page(csrf))
             return self.send("Password change required", 403)
+        if path == "/ui-theme-update-status" and self.path == path:
+            return self.send(json.dumps(ui_update_status()), json_body=True)
         if path in ("/pveups-history", "/pveups-history-view", "/pveups-history-events"):
             try:
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=2, strict_parsing=True)
@@ -4983,6 +5403,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "disable_protection",
             "password",
             "save_ssh",
+            "browser_update",
+            "ui_theme_update",
         ) and not self.server.sessions.attempt(self.client_address[0]):
             return self.send("Authorization rate limited. Wait one minute.", 429)
         if action == "logout":
@@ -4999,6 +5421,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if action == "password":
                 self.server.sessions.clear()
                 return self.send(login_page("Password updated. Sign in again."), cookie=self.cookie(""))
+            if action == "ui_theme_update":
+                return self.send("",303,location="/#backups")
             if action == "manual_shutdown":
                 key=self.server.sessions.remember_manual_result(token,self.ui_result_page,result,False)
                 return self.send("",303,location="/manual-result?id="+key)
@@ -5424,6 +5848,12 @@ if __name__ == "__main__":
             broker()
         elif mode == "manual-worker":
             run_manual_worker()
+        elif mode == "provision-ui-update":
+            provision_ui_update()
+        elif mode == "ui-theme-worker":
+            run_ui_update()
+        elif mode == "ui-theme-cleanup":
+            finish_ui_update()
         elif mode == "install":
             install(__file__)
         elif mode == "reset-password":
