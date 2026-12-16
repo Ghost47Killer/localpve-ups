@@ -25,4 +25,4 @@ Optional history yields to storage pressure below 256 MiB or 512 free inodes whe
 
 Receiver retirement and re-enrollment, historical decision replay and NUT transport have automated coverage. Installed lifecycle, full incident replay and hardware compatibility remain partial. See the [prior roadmap](../archive/v1.0.3/PROJECT-ROADMAP.md) for history.
 
-Production promotion requires MS-06 completion and separate owner approval. Follow the [release policy](RELEASE.md).
+Production promotion requires the MS-06 publication checks and separate owner approval. The [v1.0.4 physical testing deferral](RELEASE.md#v104-decision) leaves hardware validation open before automatic protection can be enabled.
