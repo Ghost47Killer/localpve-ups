@@ -65,7 +65,9 @@ def evaluate(c, history, addr, r, now):
     if r["battery_status"] in (3, 4):
         return True, "UPS reports low/depleted battery while on battery"
     limit = c.get("max_battery_seconds", 0)
-    if limit and h["confirmed"] and now - h["battery_since"] >= limit:
+    # Preserve the confirmed start, but require two fresh battery samples
+    # after a gap before the elapsed-time trigger may authorize shutdown.
+    if limit and h["battery_count"] >= 2 and now - h["battery_since"] >= limit:
         return True, "maximum time on battery reached"
     critical = r["charge"] <= c["charge"] or r["runtime"] <= c["runtime"]
     h["threshold_count"] = h["threshold_count"] + 1 if critical else 0

@@ -34,10 +34,12 @@ class Continuity(unittest.TestCase):
                 self.assertFalse(self.evaluate(stamp))
             self.assertTrue(self.evaluate(600))
 
-    def test_first_returning_sample_at_deadline(self):
+    def test_returning_samples_requalify_at_deadline(self):
         self.establish(590)
         self.assertFalse(self.evaluate(595, None))
-        self.assertTrue(self.evaluate(600))
+        self.assertFalse(self.evaluate(600))
+        self.assertEqual(self.state["history"][ADDR]["battery_since"], 0)
+        self.assertTrue(self.evaluate(605))
 
     def test_unconfirmed_and_long_gap_do_not_inherit_timer(self):
         self.assertFalse(self.evaluate(0))
@@ -91,8 +93,9 @@ class Continuity(unittest.TestCase):
         self.establish(590)
         c.incident_step(POLICY, self.state, [(ADDR, None)], 595, "cluster")
         inputs = [(ADDR, BATTERY)]
-        snapshot = c.capture_replay_input(POLICY, self.state, inputs, 600, False)
-        reasons = c.incident_step(POLICY, self.state, inputs, 600, "cluster")
+        self.assertEqual(c.incident_step(POLICY, self.state, inputs, 600, "cluster"), [])
+        snapshot = c.capture_replay_input(POLICY, self.state, inputs, 605, False)
+        reasons = c.incident_step(POLICY, self.state, inputs, 605, "cluster")
         self.assertEqual(reasons, [ADDR + " maximum time on battery reached"])
         record = c.capture_replay_result(snapshot, reasons, self.state)
         self.assertTrue(c.replay_node_trigger(record)["match"])

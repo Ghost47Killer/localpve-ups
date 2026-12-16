@@ -1619,10 +1619,15 @@ class Release(unittest.TestCase):
         cfg = dict(self.d, max_battery_seconds=10)
         high = dict(battery, charge=90, runtime=60)
         history = {}
-        for tick, reading in [(0, high), (5, high), (6, None), (10, high), (15, high)]:
+        for tick, reading in [(0, high), (5, high), (6, None), (10, high)]:
             self.assertFalse(c.evaluate(cfg, history, "a", reading, tick)[0])
+        # The original confirmed start survives the bounded interruption.
+        # The first fresh sample is insufficient; the second requalifies.
+        self.assertEqual(history["a"]["battery_since"], 0)
+        self.assertTrue(c.evaluate(cfg, history, "a", high, 15)[0])
         self.assertTrue(c.evaluate(cfg, history, "a", high, 20)[0])
         self.assertFalse(c.evaluate(cfg, history, "a", high, 100)[0])
+        self.assertEqual(history["a"]["battery_since"], 100)
 
     def test_readiness_retries_then_only_one_power_request(self):
         self.stub(c, "guarded_power", return_value=(0, "PVEUPS_ACCEPTED_V1"))
