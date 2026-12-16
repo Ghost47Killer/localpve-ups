@@ -3839,6 +3839,22 @@ body:not(.workspace) .login p:last-child{margin:14px 0 0}
 .workspace .settings-jump button{min-height:36px;font-size:14px}
 .workspace .settings-jump button[aria-pressed=true]{color:var(--accent);border-color:var(--accent)}
 
+
+/* Protection review and readable policy fields. */
+.workspace #policy .policy-readiness{align-items:center;flex-wrap:wrap}
+.workspace #policy .policy-readiness>div{flex:1;min-width:160px}
+.workspace #policy .policy-readiness.good>.nav-icon{color:var(--accent)}
+.workspace #policy .policy-readiness p{font-weight:650}
+.policy-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:12px 0}
+.policy-group{border:1px solid var(--line);border-radius:9px;padding:14px;min-width:0}
+.policy-group h3{margin-top:0}
+.policy-group label{display:grid;grid-template-columns:minmax(0,1fr) minmax(80px,110px);gap:12px;align-items:center;border-top:1px solid var(--line);padding:10px 0;margin:0}
+.policy-group input{width:100%}
+.readiness-list .settingsrow{gap:12px;flex-wrap:wrap}
+.event-technical{display:flex;align-items:center;gap:8px;margin:8px 0}
+.event-technical input{width:auto}
+@media(max-width:800px){.policy-grid{grid-template-columns:minmax(0,1fr)}}
+
 """
 
 
@@ -4248,12 +4264,16 @@ def ui_policy(csrf, s, monitor=False):
         ("health_interval", "Scheduled receiver check interval (seconds; 0 = disabled)"),
         ("history_days", "UPS history retention (days; 0 = disabled)"),
     ]
-    inside = '<div class="grid">'
+    inside = '<div class="grid">' if monitor else '<div class="policy-grid">'
     for k, label in fields:
         visible = (k in ("poll", "history_days")) if monitor else (k not in ("poll", "history_days"))
         value = p.get(k, 3600 if k == "health_interval" else 0)
+        if not monitor and k == "charge":
+            inside += '<div class="policy-group"><h3>Shutdown thresholds</h3>'
+        if not monitor and k == "loss_timeout":
+            inside += '</div><div class="policy-group"><h3>Connectivity &amp; recovery</h3>'
         inside += field(k, label, value, "number") if visible else hidden(k, value)
-    inside += "</div>"
+    inside += "</div>" + ("" if monitor else "</div>")
     return form(csrf, "policy", inside, "Save settings" if monitor else "Save policy")
 
 
@@ -4873,7 +4893,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         '<div data-page="ups" id="ups"><div class="toolbar"><h1>UPS management</h1><div class="actions">'
         + '<span id="ups-refresh-status" role="status" aria-live="polite"></span><button type="button" class="secondary" id="ups-refresh">Refresh</button>'
         + ui_button("+ Add UPS", "add-ups", True)
-        + '</div></div><section><div class="tablewrap"><table><thead><tr><th>Device</th><th>Brand</th><th>Location</th><th>Status</th><th>Battery</th><th>Runtime</th><th>Load</th><th>Actions</th></tr></thead><tbody>'
+        + '</div></div><section><div class="tablewrap"><table><thead><tr><th>Device</th><th>Brand</th><th>Location</th><th>Status</th><th>Battery</th><th>Runtime</th><th>Load</th><th>Output power</th><th>Input voltage</th><th>Output voltage</th><th>Actions</th></tr></thead><tbody>'
     )
     dialogs = ""
     for u in s["ups"]:
@@ -4891,7 +4911,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             + esc(u.get("brand") or "—")
             + "</td><td>"
             + esc(u.get("location") or "—")
-            + '</td><td data-reading="state">—</td><td data-reading="charge">—</td><td data-reading="runtime">—</td><td data-reading="load">—</td><td><div class="actions">'
+            + '</td><td data-reading="state">—</td><td data-reading="charge">—</td><td data-reading="runtime">—</td><td data-reading="load">—</td><td data-reading="watts">—</td><td data-reading="input">—</td><td data-reading="output">—</td><td><div class="actions">'
             + ui_button("Details", "details-" + a)
             + ui_button("Edit", "edit-" + a)
             + '<button type="button" class="ups-trash" data-dialog="remove-' + suffix
@@ -4918,6 +4938,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             ("input", "Input voltage"),
             ("output", "Output voltage"),
             ("load", "Output load"),
+            ("watts", "Measured output power"),
             ("seconds", "Seconds on battery"),
             ("query", "Last query"),
         ]:
@@ -4967,14 +4988,6 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + ("Enabled" if enabled else "Off")
         + "</span></div>"
         + ui_subnav([("nodes", "Proxmox nodes"), ("policy", "Shutdown policy")])
-    )
-    out += (
-        '<section class="readiness-card' + ('' if issues else ' ready') + '">' + ui_icon("protection") + '<div><h2>'
-        + ("Protection needs attention" if issues else "Protection active" if enabled else "Ready to enable protection")
-        + '</h2>'
-        + ('<p>' + esc(issues[0]) + '</p>' if issues else '')
-        + ('<details><summary>View all readiness issues</summary><ul>' + "".join("<li>" + esc(i) + "</li>" for i in issues) + "</ul></details>" if len(issues) > 1 else "")
-        + '<a href="#policy">Review shutdown policy</a></div></section>'
     )
     out += (
         '<div data-subpage="nodes" id="nodes"><div class="inventory-layout"><section class="node-inventory"><div class="panelhead inventory-toolbar"><div><h2>Proxmox management</h2><small>Manage secure connections and UPS assignments.</small></div>'
@@ -5059,32 +5072,39 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + actual_shutdown_panel(csrf, s)
         + '<details class="node-maintenance" id="node-maintenance"><summary>Host cleanup &amp; maintenance</summary>' + cleanup_panel(csrf) + '</details></div>'
     )
-    out += (
-        '<div data-subpage="policy" id="policy"><section><h2>Shutdown policy</h2><p>ANY UPS on battery can trigger nodes using global defaults. Individual assignments and thresholds are configured in Nodes. Charge or runtime at or below threshold requires consecutive samples. Low or depleted battery alarms act immediately on battery. A nonzero loss timeout applies after two battery samples.</p><p>Saving inventory, UPS assignments or shutdown policy resets automatic protection to off. Monitoring reloads the saved configuration. Review and enable protection again.</p>'
-        + ui_policy(csrf, s)
-        + "</section><section><h2>Automatic shutdown</h2>"
-    )
+    out += '<div data-subpage="policy" id="policy">'
+    tone = "good" if enabled or not issues else "critical" if not s.get("firewall") else "warn"
+    title = "Enabled" if enabled else "Needs attention" if issues else "Ready to enable"
+    out += '<section class="readiness-card policy-readiness ' + tone + '">' + ui_icon("protection") + '<div><h2>Automatic protection</h2><p class="' + tone + '">' + title + '</p><small>' + ("Automatic shutdown is authorized." if enabled else "Review readiness before authorizing real shutdown.") + '</small></div>'
     if s.get("protection"):
-        out += '<p class="good">Automatic shutdown authorized.</p><p class="warn">Disabling protection leaves servers without automatic UPS shutdown.</p>'
-        out += form(csrf, "disable_protection",
-                    hidden("revision", s.get("revision", ""))
-                    + field("current", "Current administrator password", "", "password"),
-                    "Disable protection", "danger")
-    elif issues:
-        out += '<p class="warn">' + esc(" ".join(issues)) + "</p>"
+        out += ui_button("Disable protection", "protection-review")
+        review = '<p class="warn">Disabling protection leaves servers without automatic UPS shutdown.</p>' + form(csrf, "disable_protection", hidden("revision", s.get("revision", "")) + field("current", "Current administrator password", "", "password"), "Disable protection", "danger")
     else:
-        out += form(
-            csrf,
-            "enable_protection",
-            protection_confirmation(s, "I authorize real graceful shutdown according to the configured node and cluster policies."),
-            "Enable protection",
-            "danger",
-        )
-    out += "</section></div></div>"
+        out += ui_button("Enable protection", "protection-review", True)
+        if issues:
+            review = '<p class="warn">Protection cannot be enabled until these requirements are resolved.</p><div class="readiness-list">'
+            for issue in issues:
+                target = next((n for n in ui_protection_targets(s) if issue.startswith(n["name"] + " — ")), None)
+                if target:
+                    action = '<button type="button" class="secondary" data-review-node="' + esc(target["ip"]) + '">Manage device</button>'
+                elif issue in ("Add a UPS.", "NUT is monitoring-only in this candidate."):
+                    action = '<a href="#ups" data-review-link>Open UPS</a>'
+                elif issue in ("Add a Proxmox node.", "No automatic shutdown targets enabled."):
+                    action = '<a href="#nodes" data-review-link>Open Proxmox</a>'
+                elif issue == "Restore the managed firewall.":
+                    action = '<a href="#security" data-review-link>Open security</a>'
+                else:
+                    action = '<a href="#dashboard" data-review-link>Open dashboard</a>'
+                review += '<div class="settingsrow"><span>' + esc(issue) + '</span>' + action + '</div>'
+            review += '</div><p class="muted">Refresh after resolving the listed items. The server independently checks readiness before enabling.</p>'
+        else:
+            review = form(csrf, "enable_protection", protection_confirmation(s, "I authorize real graceful shutdown according to the configured node and cluster policies."), "Confirm enable protection", "danger")
+    out += '</section>' + ui_details("protection-review", "Review automatic protection", review)
+    out += '<section><h2>Shutdown policy</h2><p>Charge or runtime at or below threshold requires consecutive samples. Low or depleted battery alarms act immediately on battery. A nonzero loss timeout applies after two battery samples. Individual UPS dependencies and cluster policies also apply.</p>' + ui_policy(csrf, s) + '<p class="muted">Saving inventory, UPS assignments or shutdown policy resets automatic protection to off. Review and enable protection again.</p></section></div></div>'
     out += (
         '<div data-page="events" id="events"><div class="toolbar"><h1>Events &amp; incidents</h1></div><section><div class="panelhead"><h2>System logs</h2>'
         + form(csrf, "logs", "", "Refresh logs", "secondary", True)
-        + '</div><div class="event-controls"><label>Category<select id="event-category"><option value="monitor">UPS monitoring</option><option value="shutdown">Shutdown &amp; protection</option><option value="web">Website &amp; management</option><option value="firewall">Firewall</option><option value="all">All application logs</option></select></label><label>Level<select id="event-level"><option value="all">All levels</option><option value="warning">Warnings</option><option value="error">Errors / critical</option><option value="info">Information</option></select></label><label>Search<input id="event-search" placeholder="Filter log lines" autocomplete="off"></label></div><p id="event-log-status" class="event-log-status" role="status">Load recent monitoring logs.</p><pre id="event-log" class="event-log" tabindex="0">No logs loaded.</pre></section><section><h2>Shutdown delivery and incident history</h2> <pre>'
+        + '</div><div class="event-controls"><label>Category<select id="event-category"><option value="monitor">UPS monitoring</option><option value="shutdown">Shutdown &amp; protection</option><option value="web">Website &amp; management</option><option value="firewall">Firewall</option><option value="all">All application logs</option></select></label><label>Level<select id="event-level"><option value="all">All levels</option><option value="warning">Warnings</option><option value="error">Errors / critical</option><option value="info">Information</option></select></label><label>Search<input id="event-search" placeholder="Filter log lines" autocomplete="off"></label></div><label class="event-technical"><input type="checkbox" id="event-routine"> Include routine telemetry</label><p id="event-log-status" class="event-log-status" role="status">Load recent monitoring logs.</p><pre id="event-log" class="event-log" tabindex="0">No logs loaded.</pre></section><section><h2>Shutdown delivery and incident history</h2> <pre>'
         + esc("No incident recorded" if s.get("incident") in (None, "null", "") else s.get("incident"))
         + "</pre>" + incident_detail_links(s) + "</section></div>"
     )
@@ -5376,8 +5396,8 @@ function render(d){
   const foot=document.createElement('div');foot.className='panelhead';box.appendChild(foot);add(foot,'small',(u.driver==='nut'?'NUT (monitoring only)':'SNMP v'+u.version)+' · Last poll: '+(fresh?timeText(t.at):'—'));
   const b=add(foot,'button','Details','secondary');b.type='button';b.dataset.dialog='details-'+u.ip;
   const row=document.getElementById('row-'+u.ip);
-  if(row){for(const [key,v] of [['state',st[0]],['charge',value(r?.charge,'%')],['runtime',value(r?.runtime,' min')],['load',value(m.load,'%')]]){const cell=row.querySelector('[data-reading="'+key+'"]');if(cell){cell.textContent=v;if(key==='state')cell.className='state '+st[1]}}}
-  for(const [k,v] of Object.entries({state:st[0],charge:value(r?.charge,'%'),runtime:value(r?.runtime,' min'),input:value(m.input_voltage,' V'),output:value(m.output_voltage,' V'),load:value(m.load,'%'),seconds:value(r?.seconds,' s'),query:fresh?timeText(t.at):'—'}))set('detail-'+u.ip+'-'+k,v);
+  if(row){for(const [key,v] of [['state',st[0]],['charge',value(r?.charge,'%')],['runtime',value(r?.runtime,' min')],['load',value(m.load,'%')],['watts',Number.isFinite(m.output_watts)&&m.output_watts>=0?value(m.output_watts,' W'):'—'],['input',value(m.input_voltage,' V')],['output',value(m.output_voltage,' V')]]){const cell=row.querySelector('[data-reading="'+key+'"]');if(cell){cell.textContent=v;if(key==='state')cell.className='state '+st[1]}}}
+  for(const [k,v] of Object.entries({state:st[0],charge:value(r?.charge,'%'),runtime:value(r?.runtime,' min'),input:value(m.input_voltage,' V'),output:value(m.output_voltage,' V'),load:value(m.load,'%'),watts:Number.isFinite(m.output_watts)&&m.output_watts>=0?value(m.output_watts,' W'):'—',seconds:value(r?.seconds,' s'),query:fresh?timeText(t.at):'—'}))set('detail-'+u.ip+'-'+k,v);
  }
  const alert=document.getElementById('power-alert');
  if(alert){
@@ -5594,12 +5614,13 @@ function filter(){
  const matches=lines.filter(line=>{
   const match=line.match(/\b(DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL)\b/);
   const type=match?match[1]:'';
+  if(!document.getElementById('event-routine')?.checked&&type==='INFO'&&/\bINFO\s+UPS\s+\d{1,3}(?:\.\d{1,3}){3}\s+\{/.test(line)&&line.includes("'battery_status'")&&line.includes("'runtime'")&&line.includes("'source'"))return false;
   return line.toLowerCase().includes(q)&&(l==='all'||(l==='warning'&&['WARN','WARNING'].includes(type))||(l==='error'&&['ERROR','CRITICAL'].includes(type))||(l==='info'&&type==='INFO'));
  });
  output.textContent=matches.join('\n')||'No matching log lines.';
- status.textContent=matches.length+' / '+lines.length+' lines · newest first';
+ status.textContent=matches.length+' / '+lines.length+' log lines · newest first · routine readings hidden unless selected';
 }
-search.addEventListener('input',filter);level.addEventListener('change',filter);
+search.addEventListener('input',filter);level.addEventListener('change',filter);document.getElementById('event-routine')?.addEventListener('change',filter);
 async function load(){
  if(busy){queued=true;return;}
  const selected=category.value;
@@ -5645,7 +5666,7 @@ if(uiPending){
  setTimeout(refreshUI,1000);
 }
 const pages=['dashboard','ups','protection','events','history','settings'];
-const sub={nodes:'protection',policy:'protection',network:'settings',security:'settings',monitoring:'settings',backups:'settings'};
+const sub={nodes:'protection',policy:'protection',network:'settings',security:'settings',monitoring:'settings',notifications:'settings',backups:'settings',updates:'settings'};
 const defaults={protection:'nodes'};
 let selection='dashboard',initial=true;
 const stickyHeader=document.querySelector('header');
@@ -5668,7 +5689,7 @@ function route(){
  initial=false;
  if(!pages.includes(target)&&!sub[target]){try{target=sessionStorage.getItem('pveups-page')||'dashboard'}catch{target='dashboard'}}
  if(!pages.includes(target)&&!sub[target])target='dashboard';
- if(sub[target]==='settings')target='settings';
+ if(sub[target]==='settings'){document.querySelector('[data-settings-jump="'+target+'"]')?.click();target='settings';}
  selection=target;const page=sub[target]||target,tab=sub[target]?target:defaults[page];
 
  for(const p of document.querySelectorAll('[data-page]'))p.hidden=p.dataset.page!==page;
@@ -5688,6 +5709,14 @@ function close(){if(!modal)return;if(modal.open)modal.close();restore();}
 function restore(){if(moved&&placeholder){placeholder.replaceWith(moved);moved.open=false;for(const input of moved.querySelectorAll('input[type=password]'))input.value='';for(const result of moved.querySelectorAll('.local-probe-result')){result.textContent='';result.hidden=true;}}moved=null;placeholder=null;slot.replaceChildren();if(trigger&&trigger.isConnected)trigger.focus();trigger=null}
 if(modal){modal.addEventListener('close',restore);document.getElementById('ui-dialog-close').addEventListener('click',close);}
 document.querySelector('[data-update-backups]')?.addEventListener('click',()=>{close();});
+document.addEventListener('click',e=>{
+ const review=e.target.closest('[data-review-link],[data-review-node]');
+ if(!review)return;
+ if(review.hasAttribute('data-review-node')){
+  e.preventDefault();const ip=review.dataset.reviewNode;close();location.hash='nodes';
+  document.querySelector('#nodes [data-dialog="node-'+CSS.escape(ip)+'"]')?.click();
+ }else{close();}
+});
 document.addEventListener('click',e=>{
  const b=e.target.closest('[data-dialog]');if(!b||!modal||typeof modal.showModal!=='function')return;
  const d=document.getElementById(b.dataset.dialog);if(!d)return;
