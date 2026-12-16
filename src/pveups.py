@@ -7691,7 +7691,11 @@ def main():
                         dropped=status["dropped_session"]
                 except (OSError,ValueError,TypeError,KeyError):
                     pass
-                result=history_read(STATE / "history.sqlite3", address, int(args[1]), runtime_wall(),
+                now = runtime_wall()
+                end = int(args[2]) if len(args) == 3 else int(now)
+                if len(args) not in (2,3) or not 0 <= now-end <= 300:
+                    fail("Invalid history anchor.")
+                result=history_read(STATE / "history.sqlite3", address, int(args[1]), end,
                                     retention=d["history_days"],dropped=dropped)
             say(json.dumps(result))
         except sqlite3.Error:

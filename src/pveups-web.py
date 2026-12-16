@@ -2550,6 +2550,11 @@ def perform(action, f):
     d = draft()
     if c.receiver_maintenance_active() is True and action not in ("status", "telemetry", "history", "history_events", "incident_detail"):
         fail("Receiver maintenance active; configuration and power actions blocked.")
+    if (d.get("protection") or d.get("authorization")) and (
+            action in {"remove_ups", "save_assignments", "save_cluster", "remove_cluster",
+                       "save_node", "pin", "remove_node", "policy"}
+            or action == "save_ups" and f.get("probe") != "yes"):
+        fail("Disable automatic protection with the administrator password before editing inventory or policy.")
     if action == "github_update_status":
         if f:
             fail("Unexpected update status fields.")
@@ -2598,14 +2603,20 @@ def perform(action, f):
             fail("Invalid incident detail.")
         return data
     if action in ("history","history_events"):
-        if set(f) != {"ip", "hours"} or not d.get("history_days", 0):
+        extra = []
+        if action == "history" and "end" in f:
+            anchor = f["end"]
+            if not re.fullmatch(r"[0-9]{1,12}", anchor) or not 0 <= time.time()-int(anchor) <= 300:
+                fail("Expired history window. Refresh comparison.")
+            extra.append(anchor)
+        if set(f) != ({"ip", "hours", "end"} if extra else {"ip", "hours"}) or not d.get("history_days", 0):
             fail("History is disabled or request is invalid.")
         address = addr(f["ip"])
         if address not in {u["ip"] for u in d["ups"]} or int(f["hours"]) not in HISTORY_WINDOWS:
             fail("Select a configured UPS and supported history window.")
         command = "web-history-events" if action == "history_events" else "web-history"
         check = checked_history_events if action == "history_events" else checked_history
-        return check(json.loads(monitor_command(command, address, str(int(f["hours"])), timeout=5)), address)
+        return check(json.loads(monitor_command(command, address, str(int(f["hours"])), *extra, timeout=5)), address)
     if action == "github_update":
         return request_github_update(d, f)
     if action == "browser_update":
@@ -5764,7 +5775,7 @@ class Server(http.server.ThreadingHTTPServer):
 LOCAL_DASHBOARD_JS = r"""(function(){
 'use strict';
 const live=document.getElementById('local-live-telemetry'),note=document.getElementById('local-telemetry-note');
-let last,expiry,refreshTimer;let probeBusy=false,refreshPending=null;
+let last,expiry,refreshTimer,refreshMs=5000;let probeBusy=false,refreshPending=null;
 function add(parent,tag,value,cls){const x=document.createElement(tag);x.textContent=value;if(cls)x.className=cls;parent.appendChild(x);return x;}
 function set(id,value){const x=document.getElementById(id);if(x)x.textContent=value}
 function status(r,fresh,running,known){
@@ -5847,19 +5858,22 @@ async function loadComparison(force=false){
  const scales={charge:100,runtime:1,load:100,input:1,output:1,watts:1};
  try{
   status.textContent='Loading recorded samples…';
+  let anchor=null;
   for(const card of cards){
    if(area.hidden||range.value!==hours||comparePending||document.hidden)break;
    const ip=card.dataset.compareIp,key=ip+'|'+hours,cached=historyPreviewCache.get(key);
    const link=card.querySelector('.history-open');link.href='/pveups-history-view?'+new URLSearchParams({ip,hours});link.textContent=range.selectedOptions[0].textContent;
    try{
     let data;
-    if(!force&&cached&&performance.now()-cached.at<60000)data=cached.data;
+    if(!force&&cached&&performance.now()-cached.at<60000&&(anchor===null||cached.data.end===anchor))data=cached.data;
     else{
-     const response=await fetch('/pveups-history-preview?'+new URLSearchParams({ip,hours}),{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(12000)});
+     const response=await fetch('/pveups-history-preview?'+new URLSearchParams(anchor===null?{ip,hours}:{ip,hours,end:anchor}),{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(12000)});
      if(response.redirected||response.status===401){window.location.replace('/login');return;}
      if(!response.ok)throw Error('History unavailable');
      data=await response.json();historyPreviewCache.set(key,{at:performance.now(),data});
     }
+    if(anchor===null)anchor=data.end;
+    if(data.end!==anchor||data.start!==loaded[0]?.[1].start&&loaded.length)throw Error('History window changed');
     loaded.push([card,data]);
     for(const [metric,[points]] of Object.entries(previewSeries(data)))for(const point of points)if(Number.isFinite(point[1]))scales[metric]=Math.max(scales[metric],point[1]);
    }catch{for(const host of card.querySelectorAll('[data-mini-metric]')){host.replaceChildren();add(host,'small','History unavailable · retry','muted');}for(const stat of card.querySelectorAll('[data-compare-stats]'))stat.textContent='—';}
@@ -6043,7 +6057,8 @@ function render(d){
   if(!ops.children.length)add(ops,'p','No recent shutdown activity.','muted');
  }
  set('online-count',online+' / '+d.ups.length);set('monitor-mode',d.monitor?'Active':'Stopped');const mb=document.getElementById('monitor-button');if(mb){mb.className='status-action '+(d.monitor?'good':'critical');mb.title=d.monitor?'Monitoring active':'Monitoring stopped';}
- note.textContent=d.monitor?'Poll interval '+d.poll+' s · Dashboard refresh 5 s · Last poll '+(fresh?timeText(t.at):Number.isFinite(age)?'stale / clock anomaly ('+age.toFixed(1)+' s)':'waiting for valid telemetry'):'Monitoring stopped. Start UPS monitoring to see live data.';
+ refreshMs=fresh&&(batteryCount||criticalCount)?2000:5000;
+ note.textContent=d.monitor?'Poll interval '+d.poll+' s · Dashboard refresh '+(refreshMs/1000)+' s · Last poll '+(fresh?timeText(t.at):Number.isFinite(age)?'stale / clock anomaly ('+age.toFixed(1)+' s)':'waiting for valid telemetry'):'Monitoring stopped. Start UPS monitoring to see live data.';
 }
 async function refresh(force=false){
  if(refreshPending){
@@ -6064,7 +6079,7 @@ async function refresh(force=false){
   render(await refreshPending);
   if(force&&refreshStatus)refreshStatus.textContent='Latest monitor readings loaded';
  }catch{if(force&&refreshStatus)refreshStatus.textContent='Refresh failed';if(last)render({...last,telemetry:{}});for(const id of ['dashboard-firewall','dashboard-protection','dashboard-protection-summary','protection-button-state','monitor-mode'])set(id,'Unknown');for(const id of ['monitor-button','protection-button']){const el=document.getElementById(id);if(el)el.className='status-action warn'}for(const el of document.querySelectorAll('[data-node-status],[data-map-node]')){if(el.hasAttribute('data-map-node')){el.setAttribute('class','warn');const title=el.querySelector('title');if(title)title.textContent='Receiver status unavailable';}else if(el.dataset.enrolled==='yes'){el.textContent='Attention';el.className='node-status warn'}}if(note)note.textContent='Live refresh unavailable; retrying. Readings hidden.';set('online-count','—');if(live)for(const card of live.querySelectorAll('.ups-card')){card.className='tile ups-card muted';const state=card.querySelector('.state');if(state)state.textContent='Refresh unavailable — stale';}for(const cell of document.querySelectorAll('[data-reading="state"]')){cell.textContent='Refresh unavailable — stale';cell.className='state muted';}for(const cell of document.querySelectorAll('[id^="detail-"][id$="-state"]'))cell.textContent='Refresh unavailable — stale';}
- finally{refreshPending=null;if(refreshButton)refreshButton.disabled=false;if(live)refreshTimer=setTimeout(refresh,5000);}
+ finally{refreshPending=null;if(refreshButton)refreshButton.disabled=false;if(live)refreshTimer=setTimeout(refresh,refreshMs);}
 }
 document.addEventListener('click',e=>{
  const jump=e.target.closest('[data-settings-jump]');
@@ -6892,11 +6907,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send("Update status temporarily unavailable", 503, plain=True)
         if path == "/pveups-history-preview":
             try:
-                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=2, strict_parsing=True)
-                if set(query) != {"ip","hours"} or len(query["hours"]) != 1 or query["hours"][0] not in {"1","6","24","168","336"} or len(query["ip"]) != 1:
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=3, strict_parsing=True, keep_blank_values=True)
+                if set(query) not in ({"ip","hours"},{"ip","hours","end"}) or len(query.get("end",[""]))!=1 or len(query["hours"]) != 1 or query["hours"][0] not in {"1","6","24","168","336"} or len(query["ip"]) != 1:
                     return self.send("Invalid history preview", 400, plain=True)
                 address = addr(query["ip"][0])
-                data = checked_history(ui_rpc("history", {"ip":address,"hours":query["hours"][0]}), address)
+                data = checked_history(ui_rpc("history", {k:v[0] for k,v in query.items()}), address)
                 return self.send(json.dumps(data, allow_nan=False), json_body=True)
             except (ValueError, OSError, KeyError, TypeError):
                 return self.send("History preview unavailable", 503, plain=True)

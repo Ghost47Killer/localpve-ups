@@ -499,7 +499,7 @@ class Release(unittest.TestCase):
         other = dict(node, ip="192.0.2.31", name="PVE2")
         self.d["nodes"].append(other)
         self.d["ups"].append(dict(ups, ip="192.0.2.11"))
-        self.d.update(protection=True, authorization="test")
+        w.disarm(self.d)
         before = copy.deepcopy(self.d)
         rows = [[node["ip"], "Home Lab", "selected", [ups["ip"]]], [other["ip"], "Home Lab", "all", []]]
         for invalid in (rows[:1], rows[:1]*2, [rows[0], [other["ip"], "Home Lab", "selected", []]], [rows[0], [other["ip"], "Home Lab", "selected", ["192.0.2.99"]]]):
@@ -520,7 +520,7 @@ class Release(unittest.TestCase):
 
     def test_node_ups_assignment_and_protection_reset(self):
         self.d["ups"].append(dict(ups, ip="192.0.2.11"))
-        self.d.update(protection=True, authorization="test")
+        w.disarm(self.d)
         before = copy.deepcopy(self.d)
         for changes in (dict(ups_assignment="selected"), dict(ups_assignment="invalid"),
                         {"ups_assignment": "selected", "assigned_ups_192.0.2.99": "yes"}):
@@ -1357,12 +1357,26 @@ class Release(unittest.TestCase):
         self.assertNotIn("Poweroff confirmed",page)
         self.assertIn("Recorded incident history unavailable",w.incident_cards(dict(incident="Unavailable")))
 
+    def test_no_implicit_disarm(self):
+        self.d.update(protection=True, authorization="a"*32)
+        for action in ("save_ups","remove_ups","save_assignments","save_cluster","remove_cluster",
+                       "save_node","pin","remove_node","policy"):
+            with self.assertRaisesRegex(ValueError, "administrator password"):
+                w.perform(action, {})
+        w.write_config.assert_not_called()
+
     def test_history_broker_read_only_and_sanitized(self):
         self.d["history_days"] = 30
         reply = dict(address=ups["ip"], start=1, end=100, bucket_seconds=1, rows=[[10,"battery",20,5,11,119]])
         w.monitor_command.return_value = json.dumps(reply)
         self.assertEqual(w.perform("history", dict(ip=ups["ip"], hours="24")), reply)
         w.monitor_command.assert_called_once_with("web-history", ups["ip"], "24", timeout=5)
+        with patch.object(w.time, "time", return_value=400):
+            w.perform("history", dict(ip=ups["ip"], hours="24", end="100"))
+            w.monitor_command.assert_called_with("web-history", ups["ip"], "24", "100", timeout=5)
+            for invalid in ("99","401","-1","1.5",""):
+                with self.assertRaises(ValueError):
+                    w.perform("history", dict(ip=ups["ip"], hours="24", end=invalid))
         with self.assertRaises(ValueError):
             w.perform("history", dict(ip=node["ip"], hours="24"))
         with self.assertRaises(ValueError):
