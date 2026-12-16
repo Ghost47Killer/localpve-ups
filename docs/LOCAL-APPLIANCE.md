@@ -2,7 +2,7 @@
 
 ## Update from GitHub in the dashboard
 
-**Coming from v1.0.4?** That version cannot download a standard application release from the dashboard. Use the [PowerShell bootstrap](#one-time-launcher-bootstrap-for-v100v104) once to reach v1.0.6. Signed-only installations must stay on the signed procedure. Never remove a trust marker or use a standard update to switch modes.
+**Coming from v1.0.4?** That version cannot download a standard application release from the dashboard. Use the [PowerShell bootstrap](#one-time-launcher-bootstrap-for-v100v104) once to reach v1.0.7. Signed-only installations must stay on the signed procedure. Never remove a trust marker or use a standard update to switch modes.
 
 For standard installations, choose the dashboard or SSH. Both trust GitHub and the repository maintainers. A compromised GitHub release could install privileged code. Neither accepts file uploads or alternate repositories. Back up first, keep independent console access and disable automatic protection before maintenance.
 
@@ -25,15 +25,15 @@ clear
 bash ~/pveups-update.sh
 ```
 
-The single Production updater reads the approved release manifest on main. Use the [live channel](../release-channel.json) to check availability. Standard updates trust GitHub and the maintainers. Signed-only installations must use signed staging. Never remove trust markers to run this launcher. `--check` compares without installing; `--repair` uses the normal verified synchronization path. The legacy development flag is rejected and saved preferences are ignored. Same-version code and unit changes are refreshed transactionally; application and launcher bytes are verified after deployment. Configuration and secrets are not synchronized from GitHub. A real migration disables protection and requires explicit re-enablement. A missing/unsafe firewall or configuration requires console recovery. The root-owned revision marker prevents older or divergent revisions once established. The v1.0.0–1.0.5 launchers have bounded target support and cannot install v1.0.6. Replace the launcher once using the verified bootstrap below. A v1 installation ahead of the approved release will refuse to downgrade. Older historical launchers may restrict versions to 0.x; use the direct deployment path below. The updater requires direct IPv4 DNS and GitHub HTTPS. It temporarily permits the invoking UID to use configured DNS servers and two resolved GitHub destinations. A timer reapplies the managed firewall after abnormal termination. Verify cleanup from the console if interrupted. Local DNS proxies that need separate outbound access can require administrator configuration.
+The single Production updater reads the approved release manifest on main. Use the [live channel](../release-channel.json) to check availability. Standard updates trust GitHub and the maintainers. Signed-only installations must use signed staging. Never remove trust markers to run this launcher. `--check` compares without installing; `--repair` uses the normal verified synchronization path. The legacy development flag is rejected and saved preferences are ignored. Same-version code and unit changes are refreshed transactionally; application and launcher bytes are verified after deployment. Configuration and secrets are not synchronized from GitHub. A real migration disables protection and requires explicit re-enablement. A missing/unsafe firewall or configuration requires console recovery. The root-owned revision marker prevents older or divergent revisions once established. The v1.0.0–1.0.6 launchers have bounded target support and cannot install v1.0.7. Replace the launcher once using the verified bootstrap below. A v1 installation ahead of the approved release will refuse to downgrade. Older historical launchers may restrict versions to 0.x; use the direct deployment path below. The updater requires direct IPv4 DNS and GitHub HTTPS. It temporarily permits the invoking UID to use configured DNS servers and two resolved GitHub destinations. A timer reapplies the managed firewall after abnormal termination. Verify cleanup from the console if interrupted. Local DNS proxies that need separate outbound access can require administrator configuration.
 
-The launcher validates ordered version history, a 40-character commit, successful push workflow and checksums from that commit. It closes download access before migration. Historical migrations in [updates](../updates/) remain available for local versions from 0.3.2 through 0.5.4. Upgrade and verify the old appliance at 0.5.4 before moving to 1.0.6. Future production releases must include a complete payload and a migration that explicitly supports their incoming versions.
+The launcher validates ordered version history, a 40-character commit, successful push workflow and checksums from that commit. It closes download access before migration. Historical migrations in [updates](../updates/) remain available for local versions from 0.3.2 through 0.5.4. Upgrade and verify the old appliance at 0.5.4 before moving to 1.0.7. Future production releases must include a complete payload and a migration that explicitly supports their incoming versions.
 
 <a id="one-time-launcher-bootstrap-for-v100v104"></a>
 
-## One-time launcher bootstrap for v1.0.0–v1.0.5
+## One-time launcher bootstrap for v1.0.0–v1.0.6
 
-The launcher below is fetched from the approved v1.0.6 commit after publication and checked against its manifest. It supports v1.0.6 and same-version synchronization. All existing v1.0.0–1.0.5 launchers must be replaced first; do not run their older version-selection logic against the new main payload. Fresh installs use the single Production updater; do not deploy this candidate as an approved release before publication.
+The launcher below is fetched from the approved v1.0.7 commit after publication and checked against its manifest. It supports v1.0.7 and same-version synchronization. All existing v1.0.0–1.0.6 launchers must be replaced first; do not run their older version-selection logic against the new main payload. Fresh installs use the single Production updater; do not deploy this candidate as an approved release before publication.
 
 Use a maintenance window, take a private VM snapshot, disable automatic protection, and keep independent console access. From a trusted Windows workstation with authorized SSH access and OpenSSH client installed, paste the following into PowerShell. Verify the VM's SSH host key independently before accepting it. The launcher is fetched from an immutable passing application commit resolved from main. Its SHA-256 is checked against that commit's manifest before transfer and again on the controller. This trusts GitHub and repository maintainers, not an independent signature. The managed firewall is not relaxed for this transfer.
 
@@ -44,7 +44,7 @@ Clear-Host
     $repo = 'Ghost47Killer/localpve-ups'
     $head = Invoke-RestMethod "https://raw.githubusercontent.com/$repo/main/release-channel.json"
     $commit = $head.commit
-    if ($head.version -ne "1.0.6" -or $commit -cnotmatch '^[a-f0-9]{40}$') { throw 'No approved v1.0.6 revision. Check the production pin.' }
+    if ($head.version -ne "1.0.7" -or $commit -cnotmatch '^[a-f0-9]{40}$') { throw 'No approved v1.0.7 revision. Check the production pin.' }
     $runs = Invoke-RestMethod "https://api.github.com/repos/$repo/actions/workflows/lab-regression.yml/runs?branch=main&event=push&head_sha=$commit&per_page=20"
     $ci = $runs.workflow_runs | Where-Object { $_.head_sha -eq $commit -and $_.head_branch -eq 'main' -and $_.event -eq 'push' } | Sort-Object id -Descending | Select-Object -First 1
     if ($null -eq $ci -or $ci.id -ne $head.run_id -or $ci.conclusion -ne 'success' -or $ci.status -ne 'completed' -or $ci.path -ne '.github/workflows/lab-regression.yml' -or $ci.repository.full_name -ne $repo) { throw 'Exact-main regression not verified.' }
@@ -79,7 +79,7 @@ printf '%s  %s\n' DIGEST "$f" | sha256sum --strict -c -
 bash -n "$f"
 bash "$f" --self-test
 sudo -v
-case "$(sudo cat /etc/pveups/.managed)" in 0.5.4-local-lab-web|1.0.0|1.0.1|1.0.2|1.0.3|1.0.4|1.0.5|1.0.6) ;; *) echo 'Unexpected installed version.' >&2; exit 1;; esac
+case "$(sudo cat /etc/pveups/.managed)" in 0.5.4-local-lab-web|1.0.0|1.0.1|1.0.2|1.0.3|1.0.4|1.0.5|1.0.6|1.0.7) ;; *) echo 'Unexpected installed version.' >&2; exit 1;; esac
 if [ -f "$HOME/pveups-update.sh" ] && [ ! -L "$HOME/pveups-update.sh" ]; then
     cp --backup=numbered "$HOME/pveups-update.sh" "$HOME/pveups-update.sh.previous"
 fi
@@ -99,7 +99,7 @@ bash "$HOME/pveups-update.sh"
 
 If the pinned main workflow is pending or failed, the bootstrap refuses to transfer the launcher. After a successful run, repeat the bootstrap. If SSH transfer is unavailable, use a trusted SFTP or console transfer of the exact launcher and verify the same SHA-256 before replacing it. Never disable the firewall to obtain the launcher.
 
-After the first successful update, run the normal updater as the same administrator. Same-version changes, including launcher revisions, synchronize from the newly approved and verified main release pin. A future version beyond v1.0.6 is not supported by this launcher until an appropriate migration-aware launcher is published. A passing main revision must be explicitly published before the ordinary updater installs it.
+After the first successful update, run the normal updater as the same administrator. Same-version changes, including launcher revisions, synchronize from the newly approved and verified main release pin. A future version beyond v1.0.7 is not supported by this launcher until an appropriate migration-aware launcher is published. A passing main revision must be explicitly published before the ordinary updater installs it.
 
 ## Direct deployment from v0.5.4 or earlier v1 releases
 
@@ -107,7 +107,7 @@ Use a maintenance window, private snapshot, trusted console and independent host
 
 For a managed v0.5.4 appliance, first use the verified launcher-transfer procedure above; the known local marker `0.5.4-local-lab-web` is accepted. Older 0.x appliances must reach the verified v0.5.4 baseline through their ordered historical migrations first.
 
-For an offline transfer instead, resolve the approved v1.0.6 commit with verified main push CI and obtain its source archive on a trusted workstation. Verify its SHA256SUMS against the same immutable revision and transfer the checkout privately. From the extracted repository, as the normal sudo administrator:
+For an offline transfer instead, resolve the approved v1.0.7 commit with verified main push CI and obtain its source archive on a trusted workstation. Verify its SHA256SUMS against the same immutable revision and transfer the checkout privately. From the extracted repository, as the normal sudo administrator:
 
 ```bash
 clear
@@ -120,7 +120,7 @@ clear
     sha256sum --strict -c SHA256SUMS
     bash pveups-install.sh --self-test
     previous=$(sudo cat /etc/pveups/.managed)
-    sudo -- /usr/bin/python3 -I updates/pveups-upgrade.py "$previous" 1.0.6
+    sudo -- /usr/bin/python3 -I updates/pveups-upgrade.py "$previous" 1.0.7
     if [[ -f ~/pveups-update.sh && ! -L ~/pveups-update.sh ]]; then
         cp --backup=numbered ~/pveups-update.sh ~/pveups-update.sh.previous
     fi
@@ -191,7 +191,7 @@ The final maintenance preflight and signed-idle check run after durable recovery
 
 ### Single-channel transition
 
-Before merging/publishing this launcher, complete the integrated backend regression and owner-reviewed release acceptance. Publish `release-channel.json` with the exact passing main application commit and push workflow receipt, version 1.0.6 and the unchanged historical migrations plus 1.0.0–1.0.6. Do not pin an unmerged PR head, a self-referential publication commit, a failed run or a stale release. Existing v1 controllers can receive the new launcher via the verified bootstrap after publication; the previous saved preference is ignored. Until publication, the updater will safely refuse a v1 downgrade. Signed installations continue to require independently owner-signed staging; changing a channel label does not convert their trust model.
+Before merging/publishing this launcher, complete the integrated backend regression and owner-reviewed release acceptance. Publish `release-channel.json` with the exact passing main application commit and push workflow receipt, version 1.0.7 and the unchanged historical migrations plus 1.0.0–1.0.7. Do not pin an unmerged PR head, a self-referential publication commit, a failed run or a stale release. Existing v1 controllers can receive the new launcher via the verified bootstrap after publication; the previous saved preference is ignored. Until publication, the updater will safely refuse a v1 downgrade. Signed installations continue to require independently owner-signed staging; changing a channel label does not convert their trust model.
 
 ## Encrypted export of private backups (candidate)
 

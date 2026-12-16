@@ -34,7 +34,7 @@ Inspect Actions logs. Missing/failed/pending/cancelled receipts retain the old p
 
 ## Security receipt for v1.0.7 and later
 
-For new application versions beginning with v1.0.7, a successful **PVEUPS security checks** main push run on the exact application SHA is required in addition to the existing regression and UI checks. The publication regression verifies this before a channel change can merge. The updated website verifies the same receipt on check and again on install; a changed receipt requires a new review. A missing, unsuccessful, incomplete or wrong-revision receipt refuses the update. Keep the existing four-field channel schema for older clients. v1.0.6 and earlier remain compatible with the legacy release procedure. This is GitHub-based assurance, not an independent owner signature. Older installed updaters gain client-side verification only after upgrading to a version containing this change; protected publication remains their gate. The console launcher's future migration support remains a separate release task.
+For new application versions beginning with v1.0.7, a successful **PVEUPS security checks** main push run on the exact application SHA is required in addition to the existing regression and UI checks. The publication regression verifies this before a channel change can merge. The updated website verifies the same receipt on check and again on install; a changed receipt requires a new review. A missing, unsuccessful, incomplete or wrong-revision receipt refuses the update. Keep the existing four-field channel schema for older clients. v1.0.6 and earlier remain compatible with the legacy release procedure. This is GitHub-based assurance, not an independent owner signature. Older installed updaters gain client-side verification only after upgrading to a version containing this change; protected publication remains their gate. The v1.0.7 console launcher explicitly supports the new migration; older launchers require the verified replacement.
 
 The automatic publisher also checks the exact application PR and main security job before preparing assets or changing the channel for v1.0.7 and later. The security workflow completion wakes the reconciler. Existing v1.0.6 remains valid.
 
@@ -45,6 +45,10 @@ Signature verification is mandatory for every signed installation. Follow [signe
 ## Deployment readiness
 
 [Independent and installed acceptance](NEXT-AUDIT-CHECKPOINT.md), recovery exercises, effective security checks, extended scale and soak measurements and [physical validation](VALIDATION.md) remain required before operational reliance on automatic protection. Track incomplete tests separately from standard publication. Never report an unperformed test as passed. Keep protection disabled until the applicable checks pass and the operator explicitly reviews and enables it. Publication does not authorize a shutdown test.
+
+## v1.0.7 candidate
+
+PR #43 consolidates electrical history, shutdown documentation and security hardening. The application advances to v1.0.7 with v1.0.6 upgrade and v1.0.7 repair coverage. Keep the existing production pin unchanged until exact PR/main regression, UI and security receipts and the standard publication checks succeed. Independent and installed acceptance remain separate; no physical shutdown is authorized by this release.
 
 ## v1.0.6 candidate
 

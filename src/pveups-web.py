@@ -4170,7 +4170,7 @@ def wrap(body, title="UPS Control", csrf=None):
         + CSS
         + (installed_ui_theme_css() if csrf else "")
         + '</style><script src="/appearance.js"></script></head><body' + (' class="workspace"' if csrf else '') + '><header>'
-        + ('<strong class="brand"><img src="/favicon.svg" alt=""><span>UPS Control <small>v1.0.6 · Workspace</small></span></strong><button type="button" class="secondary sidebar-toggle" id="sidebar-toggle" aria-label="Collapse sidebar" aria-expanded="true">☰</button>' if csrf else '<strong>◈ UPS Control <small>v1.0.6</small></strong>')
+        + ('<strong class="brand"><img src="/favicon.svg" alt=""><span>UPS Control <small>v1.0.7 · Workspace</small></span></strong><button type="button" class="secondary sidebar-toggle" id="sidebar-toggle" aria-label="Collapse sidebar" aria-expanded="true">☰</button>' if csrf else '<strong>◈ UPS Control <small>v1.0.7</small></strong>')
         + nav
         + right
         + "</header><main>"
@@ -4774,7 +4774,7 @@ def browser_update_panel(csrf, s):
     update = s.get("browser_update", {})
     state = update.get("state")
     out = ('<section class="update-card"><div class="update-card-head"><div><h3>Application update (signed)</h3>'
-           '<small class="muted">Installed: v1.0.6</small></div>')
+           '<small class="muted">Installed: v1.0.7</small></div>')
     if state == "ready" and not s.get("protection"):
         out += '</div><p>Version ' + esc(update["version"]) + ' ready to install.</p>'
         out += '<details class="update-auth"><summary>Update application</summary><p>Install the verified release? Monitoring may restart. Automatic protection stays off; review and re-enable after maintenance.</p>' + form(csrf, "browser_update", hidden("revision", s.get("revision", "")) + hidden("candidate", update["candidate"])
@@ -5312,7 +5312,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     )
     out += notification_panel(csrf, s)
     out += (
-        '<div data-settings-tile="updates" id="updates"><section><h2>Updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.6</strong></div>'
+        '<div data-settings-tile="updates" id="updates"><section><h2>Updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.7</strong></div>'
         + '<details id="software-update" open><summary>Update UPS Control</summary>' + (github_update_panel(csrf, s) or browser_update_panel(csrf, s)) + '</details></section></div>'
         + '<div data-settings-tile="backups" id="backups"><section><h2>Backups</h2>'
         + '<div class="maintenance-block" id="local-backups"><h3>Private local backups</h3><p class="settings-note">Root-only backups contain private configuration. Export and reviewed policy restore require the trusted VM console. Never restore power authorization from a backup.</p>'

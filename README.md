@@ -1,4 +1,4 @@
-# UPS Control v1.0.6
+# UPS Control v1.0.7
 
 PVEUPS monitors network UPS devices from a dedicated Debian 13 controller and requests graceful shutdown of standalone or clustered Proxmox hosts over restricted, pinned SSH. The website is called UPS Control.
 
@@ -7,7 +7,7 @@ PVEUPS monitors network UPS devices from a dedicated Debian 13 controller and re
 ## Getting started
 
 1. [Install on a dedicated controller](docs/INSTALL.md) using a normal sudo administrator. Do not install the controller on Proxmox itself.
-2. [Update from GitHub](docs/LOCAL-APPLIANCE.md) using **Update UPS Control → Check GitHub** or SSH. For SSH updates from v1.0.5 and earlier v1 builds, use the verified one-time PowerShell launcher replacement first. The provisioned standard v1.0.5 dashboard updater can discover v1.0.6 after publication.
+2. [Update from GitHub](docs/LOCAL-APPLIANCE.md) using **Update UPS Control → Check GitHub** or SSH. For SSH updates from v1.0.6 and earlier v1 builds, use the verified one-time PowerShell launcher replacement first. The provisioned standard v1.0.6 dashboard updater can discover v1.0.7 after publication.
 3. Add and test UPS devices; enter cluster IDs/names; add and enroll nodes, pin their host keys and attach UPS devices.
 4. Review the [operator guide](docs/UPS-ONLY.md) and [cluster shutdown guide](docs/CLUSTER-SHUTDOWN.md), verify all targets, and enable protection only after reviewing the saved configuration.
 5. Complete [physical acceptance](docs/VALIDATION.md) before production use.

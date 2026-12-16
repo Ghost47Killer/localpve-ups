@@ -16,6 +16,10 @@ class PublicationTests(unittest.TestCase):
         out = p.next_pin(old, "1.0.6", "a"*40, 123)
         self.assertEqual(out["migrations"][-3:], ["1.0.4", "1.0.5", "1.0.6"])
         self.assertEqual(old["migrations"][-2:], ["1.0.4", "1.0.5"])
+        next_release = p.next_pin(out, "1.0.7", "b"*40, 124)
+        self.assertEqual(next_release["migrations"][-3:], ["1.0.5", "1.0.6", "1.0.7"])
+        self.assertEqual(out["migrations"][-1], "1.0.6")
+        self.assertTrue(p.security_required("1.0.7"))
         for v in ["1.0.4", "1.0.5", "1.0.7", "1.1.0", "1.0.06"]:
             with self.subTest(v=v), self.assertRaises(RuntimeError):
                 p.next_pin(old, v, "a"*40, 123)
