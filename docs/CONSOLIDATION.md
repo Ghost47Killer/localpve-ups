@@ -8,3 +8,7 @@ Baseline: b71503061d8923b7cde4e9c091532bc50336ea80 (v1.0.6 published; automatic 
 - Keep original branch histories for traceability. Fresh integrated regression, security checks and independent review are required before merge; version advancement and automatic publication require a reviewed release transition.
 
 Current application and production pin remain v1.0.6 until explicit release preparation.
+
+## Integrated electrical history
+
+Measured watts, observation time and monitoring-session identity are stored in three nullable columns in the existing samples table. Existing history rows and CSV contracts remain readable; no second database or polling worker. The existing History page adds bounded output kWh estimates, peak watts, coverage and electrical CSV for ranges up to 14 days. Reused metric snapshots, unknown readings, missing intervals and session changes do not produce invented energy. The optional query has independent budgets. Longer ranges keep ordinary history. Per-line, vendor-specific and NUT optional electrical measurements remain unverified; no outlet control or unsupported metering is enabled.

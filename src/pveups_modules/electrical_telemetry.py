@@ -131,7 +131,7 @@ ELECTRICAL_RETENTION = 14 * 86400
 ELECTRICAL_SLOT_SECONDS = 30
 
 ELECTRICAL_GRAPH_MAX_POINTS=720
-ELECTRICAL_GRAPH_MAX_ROWS=ELECTRICAL_RETENTION//ELECTRICAL_SLOT_SECONDS+16
+ELECTRICAL_GRAPH_MAX_ROWS=ELECTRICAL_RETENTION//5+16
 
 
 def validate_graph_window(start,end,bucket_seconds,max_gap):
@@ -149,7 +149,7 @@ def validate_graph_window(start,end,bucket_seconds,max_gap):
     return bucket_seconds
 
 
-def power_graph(samples,start,end,*,bucket_seconds=None,max_gap=90):
+def power_graph(samples,start,end,*,bucket_seconds=None,max_gap=90,session_boundaries=False):
     """One bounded streaming pass. Buckets expose coverage and sample extrema.
 
     A partially covered bucket never claims a continuous line. Its mean is
@@ -163,9 +163,10 @@ def power_graph(samples,start,end,*,bucket_seconds=None,max_gap=90):
     count=0
     for sample in samples:
         count+=1
-        if count>ELECTRICAL_GRAPH_MAX_ROWS or not isinstance(sample,(list,tuple)) or len(sample)!=2:
+        if count>ELECTRICAL_GRAPH_MAX_ROWS or not isinstance(sample,(list,tuple)) or len(sample)!=(3 if session_boundaries else 2):
             raise ValueError("Electrical graph sample budget exceeded.")
-        at,watts=sample
+        at,watts=sample[:2]
+        session=sample[2] if session_boundaries else None
         if type(at) is not int or not 0<=at<2**53 or (previous is not None and at<=previous[0]):
             raise ValueError("Invalid electrical graph sample order.")
         watts=bounded(watts,MAX_WATTS)
@@ -178,10 +179,10 @@ def power_graph(samples,start,end,*,bucket_seconds=None,max_gap=90):
                 row["minimum"]=watts if row["minimum"] is None else min(row["minimum"],watts)
                 row["maximum"]=watts if row["maximum"] is None else max(row["maximum"],watts)
         if previous is not None:
-            before,old=previous
+            before,old,prior_session=previous
             delta=at-before
             lo,hi=max(start,before),min(end,at)
-            if lo<hi and delta<=max_gap and old is not None and watts is not None:
+            if lo<hi and delta<=max_gap and old is not None and watts is not None and session==prior_session:
                 while lo<hi:
                     row=bins[(lo-start)//width]
                     stop=min(hi,row["end"])
@@ -190,7 +191,7 @@ def power_graph(samples,start,end,*,bucket_seconds=None,max_gap=90):
                     row["energy"]+=(w0+w1)*Fraction(stop-lo,2)
                     row["covered"]+=stop-lo
                     lo=stop
-        previous=at,watts
+        previous=at,watts,session
     points=[]
     total_energy=Fraction(0)
     total_covered=0

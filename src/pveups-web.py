@@ -2096,7 +2096,82 @@ def checked_history(data, address):
                 or diag["estimated_days"] is not None and (type(diag["estimated_days"]) not in (int,float) or not 0<=diag["estimated_days"]<=250000)):
             raise ValueError("Invalid history diagnostics.")
         result["diagnostics"]=diag
+    if "power" in data:
+        result["power"] = checked_power_history(data["power"],start,end)
     return result
+
+
+def checked_power_history(power,start,end):
+    if (not isinstance(power,dict) or set(power)!={"schema","covered_seconds","output_kwh","points"}
+            or type(power["schema"]) is not int or power["schema"]!=1
+            or not 0<end-start<=14*86400 or type(power["covered_seconds"]) is not int
+            or not 0<=power["covered_seconds"]<=end-start
+            or not isinstance(power["points"],list) or not 1<=len(power["points"])<=720):
+        raise ValueError("Invalid electrical history.")
+    def number(v, maximum):
+        return type(v) in (int,float) and 0<=v<=maximum
+    prior, covered, energy = start, 0, 0.0
+    for row in power["points"]:
+        if not isinstance(row,list) or len(row)!=10:
+            raise ValueError("Invalid electrical history bucket.")
+        lo,hi,seconds,average,kwh,minimum,maximum,valid,missing,continuous=row
+        if (type(lo) is not int or type(hi) is not int or lo!=prior or not lo<hi<=end
+                or type(seconds) is not int or not 0<=seconds<=hi-lo
+                or type(continuous) is not bool or continuous!=(seconds==hi-lo)
+                or any(type(n) is not int or not 0<=n<=241936 for n in (valid,missing))
+                or (valid==0)!=(minimum is None and maximum is None)
+                or valid and (type(minimum) is not int or type(maximum) is not int
+                              or not 0<=minimum<=maximum<=10000000)
+                or (seconds==0 and (average is not None or kwh is not None))
+                or seconds and (not number(average,10000000) or not number(kwh,10000000*(hi-lo)/3600000)
+                                or abs(kwh-average*seconds/3600000)>1e-6)):
+            raise ValueError("Invalid electrical history value.")
+        prior=hi
+        covered+=seconds
+        energy+=kwh or 0
+    total=power["output_kwh"]
+    if (prior!=end or covered!=power["covered_seconds"]
+            or covered==0 and total is not None
+            or covered and (not number(total,10000000*(end-start)/3600000) or abs(total-energy)>1e-5)):
+        raise ValueError("Invalid electrical history totals.")
+    return power
+
+
+def history_power_csv(data):
+    out=io.StringIO()
+    writer=csv.writer(out)
+    writer.writerow(("start_utc_epoch","end_utc_epoch","covered_seconds","average_output_watts",
+                     "estimated_output_kwh","minimum_measured_watts","peak_measured_watts",
+                     "valid_samples","missing_samples","continuous"))
+    writer.writerows(data["power"]["points"])
+    return out.getvalue()
+
+
+def history_power_panel(data,query):
+    power=data.get("power")
+    if power is None:
+        return '<section><h2>Output energy</h2><p class="muted">No measured wattage history in this window. Electrical summaries support ranges up to 14 days. Older readings without watts are not estimated.</p></section>'
+    points=power["points"]
+    span=data["end"]-data["start"]
+    peak=max((r[6] for r in points if r[6] is not None),default=None)
+    maximum=max(1,peak or 0,max((r[3] or 0 for r in points),default=0))
+    total=power["output_kwh"]
+    out='<section><h2>Measured output power and estimated energy</h2><div class="history-current"><strong>'+esc("—" if total is None else f"{total:.3f} kWh")+'</strong><small>UPS output only · '+esc(f"{100*power['covered_seconds']/span:.1f}% time coverage")+' · Peak measured: '+esc("—" if peak is None else str(peak)+" W")+'</small></div>'
+    out+='<p class="muted">Energy integrates only adjacent valid measured samples from the same monitoring session, with gaps at most 180 seconds. No extrapolation or utility-bill estimate. Bars show covered-time average; faded bars indicate partial coverage; dots show observed peak watts.</p><a href="/pveups-history?'+esc(query)+'&amp;format=power">Export electrical CSV</a>'
+    out+='<svg class="history-plot" viewBox="0 0 720 183" width="100%" role="img" aria-label="Measured output watts"><defs><clipPath id="history-clip-power"><rect x="56" y="12" width="648" height="148"/></clipPath></defs>'
+    for ratio in (0,.25,.5,.75,1):
+        yy=160-148*ratio
+        out+=f'<path d="M56 {yy:.2f} H704" stroke="currentColor" opacity=".16"/><text x="49" y="{yy+4:.2f}" text-anchor="end" font-size="10" fill="currentColor">{ratio*maximum:g}</text>'
+    out+='<g clip-path="url(#history-clip-power)"><g data-history-plot="">'
+    for lo,hi,seconds,average,kwh,low,high,valid,missing,continuous in points:
+        x=56+648*(lo-data["start"])/span
+        width=648*(hi-lo)/span
+        if average is not None:
+            height=148*average/maximum
+            out+=f'<rect x="{x:.2f}" y="{160-height:.2f}" width="{width:.2f}" height="{height:.2f}" fill="#36c5ad" opacity="{1 if continuous else .42}"/>'
+        if high is not None:
+            out+=f'<ellipse cx="{x+width/2:.2f}" cy="{160-148*high/maximum:.2f}" rx="2.5" ry="2.5" fill="currentColor"/>'
+    return out+'</g></g><text data-history-edge="start" x="56" y="177" font-size="10" fill="currentColor">Start</text><text data-history-edge="end" x="704" y="177" text-anchor="end" font-size="10" fill="currentColor">End</text></svg></section>'
 
 
 def history_csv(data):
@@ -4781,6 +4856,7 @@ def history_page(data, hours, csrf=None, ups=()):
             summary = ('<div class="history-current"><strong>' + esc(str(latest[index]) + unit) + '</strong><small>Latest available sample · ' + esc(utc(latest[0])) + '</small></div>') if latest else '<p class="muted">No observed samples for this metric.</p>'
             out += '<section><h2>' + title + '</h2>' + summary + history_svg(data,index,maximum,title) + '</section>'
         out += '</div>'
+    out += history_power_panel(data,query)
     diag = data.get("diagnostics")
     if diag:
         oldest = utc(diag["address_oldest"]) if diag["address_oldest"] is not None else "None"
@@ -6292,12 +6368,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(json.dumps(ui_update_status()), json_body=True)
         if path in ("/pveups-history", "/pveups-history-view", "/pveups-history-events"):
             try:
-                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=2, strict_parsing=True)
-                if set(query) != {"ip", "hours"} or any(len(v) != 1 for v in query.values()):
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=3, strict_parsing=True)
+                power_export = path == "/pveups-history" and query.get("format") == ["power"]
+                expected_fields = {"ip","hours","format"} if power_export else {"ip","hours"}
+                if set(query) != expected_fields or any(len(v) != 1 for v in query.values()):
                     return self.send("Invalid history request", 400)
-                fields = {k: v[0] for k,v in query.items()}
+                fields = {k: query[k][0] for k in ("ip","hours")}
                 if path == "/pveups-history":
                     data = checked_history(ui_rpc("history", fields), addr(fields["ip"]))
+                    if power_export:
+                        if "power" not in data:
+                            return self.send("Measured power history unavailable", 503, plain=True)
+                        return self.send(history_power_csv(data), attachment="ups-power-history.csv", plain=True)
                     return self.send(history_csv(data), attachment="ups-history.csv", plain=True)
                 status = ui_rpc("status", {})
                 ups = status.get("ups", [])

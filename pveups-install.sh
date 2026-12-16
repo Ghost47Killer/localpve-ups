@@ -33,8 +33,8 @@ if [[ $mode == install ]]; then
 fi
 cat > "$work/pins" <<'PINS'
 61290649bd610ae1b65ad0cd81b0bdba1a026a2c912854210f3653564e8b4cd9  pveups-update.sh
-e69c3c6e48ecc8eb05e05d48a1d8fbcb72e7dd36128be9296a8db6691aa99ad1  src/pveups-web.py
-327e4bf8503da8f872c2dc52212ef4aa74d39de19532c696d35a47141bce359a  src/pveups.py
+ef238ee27b2678b402966776cde85b6a3f7130872bdd2030af65de0a8c6b16f1  src/pveups-web.py
+3513488f0418b0e9e3ea75ecb30e8cf16dd64280d64ba4ea305763fb4f3dd61f  src/pveups.py
 PINS
 if [[ -n ${PVEUPS_COMMIT:-} ]]; then
     [[ $PVEUPS_COMMIT =~ ^[a-f0-9]{40}$ ]]

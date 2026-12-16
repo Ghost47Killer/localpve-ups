@@ -27,3 +27,7 @@ Pure electrical decoding, energy integration, aligned aggregation, bounded graph
 ## Acceptance
 
 Retain the current restricted SSH and shutdown policies. Missing and stale readings remain unavailable, not zero. Cover configuration-generation changes, long gaps, genuine zero, retention/migration, 20-device load, storage pressure, read-only query bounds, authenticated dashboard access, responsive dark/light rendering and physical comparison with UPS display. Do not deploy or promote without exact integrated regression and separate installed acceptance.
+
+## Consolidated implementation
+
+The consolidated branch implements measured output wattage retention, bounded 14-day output energy and peak/coverage charts and electrical CSV in the existing database/UI. Metric snapshots are timestamped and tagged with a monitor-session identifier; no interpolation across unknown observations, excessive gaps or session boundaries. Historical rows before migration have null power. Per-line detail, facility aggregation, NUT optional metrics and hardware capability validation remain separate work. Existing raw telemetry export stays compatible.

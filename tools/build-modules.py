@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CORE = ROOT / "src/pveups.py"
 WEB = ROOT / "src/pveups-web.py"
 MODULES = ROOT / "src/pveups_modules"
-NAMES = ("runtime_clock.py", "configuration.py", "decision.py", "historical_replay.py", "delivery.py", "health.py", "state.py", "cluster.py", "operations.py", "stages.py", "deadlines.py", "notifications.py", "notification_events.py", "notification_policy.py", "history.py", "scoped_planner.py", "simulator.py", "receiver_client.py", "controller_maintenance.py", "incident_storage.py", "incident_recovery.py", "incident_admission.py", "incident_evidence.py", "incident_coordinator.py", "ups_drivers.py", "nut_transport.py")
+NAMES = ("runtime_clock.py", "configuration.py", "decision.py", "historical_replay.py", "delivery.py", "health.py", "state.py", "cluster.py", "operations.py", "stages.py", "deadlines.py", "notifications.py", "notification_events.py", "notification_policy.py", "electrical_telemetry.py", "history.py", "scoped_planner.py", "simulator.py", "receiver_client.py", "controller_maintenance.py", "incident_storage.py", "incident_recovery.py", "incident_admission.py", "incident_evidence.py", "incident_coordinator.py", "ups_drivers.py", "nut_transport.py")
 WEB_NAMES = ("topology.py", "stages.py", "notification_admin.py", "history_view.py", "manual_jobs.py", "ui_theme_worker.py", "github_update.py")
 
 
