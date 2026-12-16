@@ -125,5 +125,47 @@ class ElectricalTests(unittest.TestCase):
                 store.close()
 
 
+    def test_graph_bucket_boundaries_and_missing_intervals(self):
+        import csv
+        import io
+        graph=m["power_graph"]([(0,100),(30,300),(60,None),(90,200),(120,200)],
+                              0,120,bucket_seconds=30)
+        self.assertEqual(len(graph["points"]),4)
+        self.assertEqual(graph["covered_seconds"],60)
+        self.assertAlmostEqual(graph["output_kwh"],12000/3600000)
+        self.assertEqual([p["average_watts"] for p in graph["points"]],[200,None,None,200])
+        self.assertEqual([p["continuous"] for p in graph["points"]],[True,False,False,True])
+        self.assertEqual(graph["points"][2]["missing_samples"],1)
+        rows=list(csv.DictReader(io.StringIO(m["electrical_graph_csv"](graph))))
+        self.assertEqual(len(rows),4)
+        self.assertEqual(rows[1]["average_watts"],"")
+        self.assertEqual(rows[0]["average_watts"],"200.0")
+
+    def test_graph_budget_and_generation_gaps(self):
+        import tempfile
+        from pathlib import Path
+        duration=m["ELECTRICAL_RETENTION"]
+        graph=m["power_graph"]([],0,duration)
+        self.assertLessEqual(len(graph["points"]),720)
+        self.assertIsNone(graph["output_kwh"])
+        self.assertTrue(all(not p["continuous"] for p in graph["points"]))
+        with self.assertRaises(ValueError):
+            m["power_graph"]([],0,duration,bucket_seconds=30)
+        a="192.0.2.20"
+        g,h="a"*32,"b"*32
+        with tempfile.TemporaryDirectory() as tmp:
+            store=m["ElectricalHistory"](Path(tmp)/"electrical.sqlite3")
+            try:
+                for at,gen,watts in [(0,g,100),(30,g,300),(60,h,200),(90,g,0),(120,g,0)]:
+                    store.submit(at,gen,{a:watts})
+                graph=store.graph(a,g,0,120,bucket_seconds=30)
+                self.assertEqual(graph["covered_seconds"],60)
+                self.assertEqual([p["average_watts"] for p in graph["points"]],[200,None,None,0])
+                summary=store.summary(a,g,0,120)
+                self.assertAlmostEqual(graph["output_kwh"],summary["output_kwh"])
+            finally:
+                store.close()
+
+
 if __name__=="__main__":
     unittest.main()

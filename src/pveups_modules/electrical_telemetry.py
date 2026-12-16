@@ -268,3 +268,118 @@ class ElectricalHistory:
             (generation,address,max(0,start-max_gap),min(2**53-1,end+max_gap)))
         return summarize_power(rows,start,end,max_gap)
 
+
+    def graph(self,address,generation,start,end,*,bucket_seconds=None,max_gap=90):
+        address=electrical_address(address)
+        generation=electrical_generation(generation)
+        start,end=electrical_timestamp(start),electrical_timestamp(end)
+        validate_graph_window(start,end,bucket_seconds,max_gap)
+        rows=self.db.execute("""SELECT at,CASE WHEN generation=? THEN watts ELSE NULL END
+            FROM electrical_samples WHERE address=? AND at>=? AND at<=? ORDER BY at""",
+            (generation,address,max(0,start-max_gap),min(2**53-1,end+max_gap)))
+        return power_graph(rows,start,end,bucket_seconds=bucket_seconds,max_gap=max_gap)
+
+
+ELECTRICAL_GRAPH_MAX_POINTS=720
+ELECTRICAL_GRAPH_MAX_ROWS=ELECTRICAL_RETENTION//ELECTRICAL_SLOT_SECONDS+16
+
+
+def validate_graph_window(start,end,bucket_seconds,max_gap):
+    if (type(start) is not int or type(end) is not int or not 0<=start<end<2**53
+            or end-start>ELECTRICAL_RETENTION or type(max_gap) is not int
+            or not 1<=max_gap<=180):
+        raise ValueError("Invalid electrical graph window.")
+    duration=end-start
+    if bucket_seconds is None:
+        minimum=(duration+ELECTRICAL_GRAPH_MAX_POINTS-1)//ELECTRICAL_GRAPH_MAX_POINTS
+        bucket_seconds=max(30,((minimum+29)//30)*30)
+    if (type(bucket_seconds) is not int or not 30<=bucket_seconds<=ELECTRICAL_RETENTION
+            or (duration+bucket_seconds-1)//bucket_seconds>ELECTRICAL_GRAPH_MAX_POINTS):
+        raise ValueError("Electrical graph point budget exceeded.")
+    return bucket_seconds
+
+
+def power_graph(samples,start,end,*,bucket_seconds=None,max_gap=90):
+    """One bounded streaming pass. Buckets expose coverage and sample extrema.
+
+    A partially covered bucket never claims a continuous line. Its mean is
+    over covered seconds only, not the full requested bucket duration.
+    """
+    width=validate_graph_window(start,end,bucket_seconds,max_gap)
+    bins=[dict(start=lo,end=min(end,lo+width),energy=Fraction(0),covered=0,
+               minimum=None,maximum=None,samples=0,missing=0)
+          for lo in range(start,end,width)]
+    previous=None
+    count=0
+    for sample in samples:
+        count+=1
+        if count>ELECTRICAL_GRAPH_MAX_ROWS or not isinstance(sample,(list,tuple)) or len(sample)!=2:
+            raise ValueError("Electrical graph sample budget exceeded.")
+        at,watts=sample
+        if type(at) is not int or not 0<=at<2**53 or (previous is not None and at<=previous[0]):
+            raise ValueError("Invalid electrical graph sample order.")
+        watts=bounded(watts,MAX_WATTS)
+        if start<=at<end:
+            row=bins[(at-start)//width]
+            if watts is None:
+                row["missing"]+=1
+            else:
+                row["samples"]+=1
+                row["minimum"]=watts if row["minimum"] is None else min(row["minimum"],watts)
+                row["maximum"]=watts if row["maximum"] is None else max(row["maximum"],watts)
+        if previous is not None:
+            before,old=previous
+            delta=at-before
+            lo,hi=max(start,before),min(end,at)
+            if lo<hi and delta<=max_gap and old is not None and watts is not None:
+                while lo<hi:
+                    row=bins[(lo-start)//width]
+                    stop=min(hi,row["end"])
+                    w0=Fraction(old)+Fraction((watts-old)*(lo-before),delta)
+                    w1=Fraction(old)+Fraction((watts-old)*(stop-before),delta)
+                    row["energy"]+=(w0+w1)*Fraction(stop-lo,2)
+                    row["covered"]+=stop-lo
+                    lo=stop
+        previous=at,watts
+    points=[]
+    total_energy=Fraction(0)
+    total_covered=0
+    for row in bins:
+        covered=row["covered"]
+        duration=row["end"]-row["start"]
+        total_energy+=row["energy"]
+        total_covered+=covered
+        points.append(dict(start=row["start"],end=row["end"],covered_seconds=covered,
+                           average_watts=float(row["energy"]/covered) if covered else None,
+                           output_kwh=float(row["energy"]/3600000) if covered else None,
+                           minimum_sample_watts=row["minimum"],maximum_sample_watts=row["maximum"],
+                           valid_samples=row["samples"],missing_samples=row["missing"],
+                           continuous=covered==duration))
+    return dict(schema=1,start=start,end=end,bucket_seconds=width,
+                output_kwh=float(total_energy/3600000) if total_covered else None,
+                covered_seconds=total_covered,window_seconds=end-start,
+                coverage=total_covered/(end-start),points=points,
+                method="bounded-trapezoidal-estimate")
+
+
+def electrical_graph_csv(graph):
+    """Bounded export of this graph only; no raw secrets or configuration."""
+    import csv
+    import io
+    fields=("start","end","covered_seconds","average_watts","output_kwh",
+            "minimum_sample_watts","maximum_sample_watts","valid_samples","missing_samples","continuous")
+    points=graph["points"]
+    if not isinstance(points,list) or not 1<=len(points)<=ELECTRICAL_GRAPH_MAX_POINTS:
+        raise ValueError("Electrical graph export point budget exceeded.")
+    stream=io.StringIO(newline="")
+    writer=csv.writer(stream,lineterminator="\n")
+    writer.writerow(fields)
+    for row in points:
+        if not isinstance(row,dict) or set(row)!=set(fields):
+            raise ValueError("Invalid electrical graph export row.")
+        values=[row[k] for k in fields]
+        if any(v is not None and type(v) not in (int,float,bool) for v in values):
+            raise ValueError("Invalid electrical graph export value.")
+        writer.writerow(values)
+    return stream.getvalue()
+
