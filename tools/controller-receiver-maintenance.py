@@ -355,6 +355,193 @@ def begin_fresh(c, target, host_pin, retired_key_pin, *, key_stage=stage_fresh_k
                     handoff=handoff,protection=False,active=True,activation_authorized=False)
 
 
+
+
+def fresh_context(c, lease):
+    plan=fresh_plan_validate(c,c.r["safe_json"](c.cfg/".fresh-receiver-plan.json",0))
+    identity=c.t["digest"](plan)
+    fence=c.c["maintenance_record"](plan["revision"],plan["enrollment"],identity)
+    if lease.read()!=fence:
+        raise ValueError("Fresh enrollment fence differs.")
+    return plan,identity,fence
+
+
+def fresh_publication_plan(c, plan, receipt, hostkey, handoff):
+    import re
+    if (not isinstance(receipt,dict) or set(receipt)!={"status","enrollment","key_pin","stage_sha256",
+            "ledger_sha256","shutdown_access_enabled"}
+            or receipt["status"]!="staged_key_absent" or receipt["shutdown_access_enabled"] is not False
+            or receipt["enrollment"]!=plan["enrollment"] or receipt["key_pin"]!=handoff["key_pin"]
+            or any(not isinstance(receipt[k],str) or not re.fullmatch("[0-9a-f]{64}",receipt[k])
+                   for k in ("stage_sha256","ledger_sha256"))):
+        raise ValueError("Invalid staged host receipt.")
+    hostkey=c.c["keyline"](hostkey)
+    if c.pre["fingerprint"](hostkey)!=plan["host_pin"]:
+        raise ValueError("Host public key differs from independently reviewed pin.")
+    stage=runpy.run_path(str(ROOT/"tools/stage-receiver-v2-reenrollment.py"))
+    ticket=dict(schema=1,stage_sha256=receipt["stage_sha256"],
+                controller_revision=plan["revision"],enrollment=plan["enrollment"])
+    ticket["fence_identity"]=stage["activation_identity"](ticket["stage_sha256"],ticket["controller_revision"],ticket["enrollment"])
+    # A newly enrolled remote node starts without automatic protection or
+    # cluster membership. Old evidence is not modified or released.
+    node=dict(ip=plan["target"],name=plan["target"],local=False,hostkey=hostkey,
+              receiver="live",receiver_protocol=2,enrollment_id=plan["enrollment"],
+              cluster="",late_guests=False,policy_mode="disabled",ups_ips=[],ups_policy="any",stage=1)
+    return dict(schema=1,controller_fence=c.t["digest"](plan),ticket=ticket,
+                stage_receipt=receipt,node=node)
+
+
+def authorize_fresh(c, receipt, hostkey, *, reviewer=fresh_review, key_stage=stage_fresh_key):
+    """Bind an actual host stage receipt while the durable fence remains held."""
+    with c.locked() as lease:
+        plan,identity,fence=fresh_context(c,lease)
+        data=c.config()
+        reviewer(c,data,plan,identity,fence)
+        handoff=key_stage(c,plan)
+        publication=fresh_publication_plan(c,plan,receipt,hostkey,handoff)
+        updated=fresh_updated_config(c,data,plan,publication)
+        c.c["validate"](updated)
+        path=c.cfg/".fresh-receiver-publication.json"
+        prior=c.r["safe_json"](path,0,optional=True)
+        if prior is not None and prior!=publication:
+            raise ValueError("Existing publication plan differs.")
+        if prior is None:
+            c.c["put"](path,json.dumps(publication,sort_keys=True)+"\n",0o600)
+        reviewer(c,data,plan,identity,fence)
+        return dict(status="host_activation_reviewed",controller_fence=identity,
+                    ticket=publication["ticket"],protection=False,active=True)
+
+
+def fresh_updated_config(c, original, plan, publication):
+    if c.t["digest"](original)!=plan["config_sha256"]:
+        raise ValueError("Original controller configuration differs.")
+    updated=copy.deepcopy(original)
+    updated["nodes"].append(copy.deepcopy(publication["node"]))
+    updated["revision"]=c.t["digest"](dict(fresh=publication))[:32]
+    return updated
+
+
+def validate_activation_receipt(publication, receipt):
+    ticket=publication["ticket"]
+    stage=publication["stage_receipt"]
+    expected=dict(status="restricted_key_published",enrollment=ticket["enrollment"],
+                  fence_identity=ticket["fence_identity"],key_pin=stage["key_pin"],
+                  ledger_sha256=stage["ledger_sha256"],controller_must_remain_fenced=True,
+                  physical_poweroff_verified=False)
+    if receipt!=expected or any(type(receipt[k]) is not bool for k in
+                               ("controller_must_remain_fenced","physical_poweroff_verified")):
+        raise ValueError("Actual matching host activation receipt required.")
+
+
+def fresh_inventory_review(c, current, plan, publication, identity, fence):
+    node=publication["node"]
+    updated=copy.deepcopy(current)
+    updated["revision"]=c.t["digest"](dict(fresh=publication))[:32]
+    # Reconstruct exact original by removing only the appended reviewed node.
+    original=copy.deepcopy(current)
+    if current.get("revision")==updated["revision"]:
+        if not original["nodes"] or original["nodes"][-1]!=node:
+            raise ValueError("Published node inventory differs.")
+        original["nodes"].pop()
+        original["revision"]=plan["revision"]
+    desired=fresh_updated_config(c,original,plan,publication)
+    if current not in (original,desired) or c.source(plan["target"])!=plan["source"]:
+        raise ValueError("Controller configuration or route changed.")
+    c.c["validate"](desired)
+    c.r["inspect_snapshot"](c.cfg,c.state,WEB,UPDATE,current["revision"],plan["enrollment"],
+        identity,c.c,monitor_owner=c.owner,expected_fence=fence,
+        absent_target=plan["target"] if current==original else None)
+    if c.config()!=current:
+        raise ValueError("Controller configuration changed during review.")
+    return original,desired
+
+
+def publish_fresh_inventory(c, plan, original, desired, handoff):
+    """Exact roll-forward only; any interruption retains the maintenance fence."""
+    directory=c.cfg/(".fresh-receiver-"+plan["enrollment"])
+    c.r["safe_directory"](directory,0,private=True)
+    key=c.c["keypath"](plan["target"])
+    c.r["safe_directory"](key.parent,0)
+    if key.parent!=c.cfg/"keys" or key.name!=plan["target"]:
+        raise ValueError("Unexpected live key path.")
+    candidate=c.pre["regular_bytes"](directory/"identity",0)
+    public=(handoff["public_key"]+"\n").encode("ascii")
+    if not candidate or len(candidate)>16384:
+        raise ValueError("Invalid private key candidate.")
+    def exact_or_absent(path, raw, mode):
+        if not os.path.lexists(path):
+            return False
+        st=path.lstat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_gid!=c.gid
+                or st.st_nlink!=1 or stat.S_IMODE(st.st_mode)!=mode
+                or c.pre["regular_bytes"](path,0)!=raw):
+            raise ValueError("Unexpected existing live enrollment artifact.")
+        return True
+    live_pub=key.with_name(key.name+".pub")
+    present=exact_or_absent(key,candidate,0o440)
+    pub_present=exact_or_absent(live_pub,public,0o640)
+    if pub_present and not present:
+        raise ValueError("Invalid interrupted key publication order.")
+    known=lambda data:"".join(n["ip"]+" "+n["hostkey"]+"\n" for n in data["nodes"] if n.get("hostkey"))
+    old_known,new_known=known(original),known(desired)
+    current_known=c.pre["regular_bytes"](c.cfg/"known_hosts",0)
+    if current_known not in (old_known.encode(),new_known.encode()):
+        raise ValueError("Known-host inventory differs.")
+    current=c.config()
+    if current==desired and (not present or not pub_present or current_known!=new_known.encode()):
+        raise ValueError("Published inventory has missing key artifacts.")
+    if current not in (original,desired):
+        raise ValueError("Unexpected controller inventory.")
+    if not present:
+        c.c["put"](key,candidate.decode("ascii"),0o440,c.gid)
+    if not pub_present:
+        c.c["put"](live_pub,public.decode("ascii"),0o640,c.gid)
+    if not exact_or_absent(key,candidate,0o440) or not exact_or_absent(live_pub,public,0o640):
+        raise ValueError("Published key missing.")
+    if current_known!=new_known.encode():
+        c.c["put"](c.cfg/"known_hosts",new_known,0o640,c.gid)
+    # Apply the reviewed narrow endpoint firewall before the inventory commit;
+    # protection stays disarmed and the persistent fence blocks all dispatch.
+    c.c["firewall_apply_config"](desired)
+    if c.config()==original:
+        c.c["put"](c.cfg/"config.json",json.dumps(desired,indent=2)+"\n",0o640,c.gid)
+    if c.config()!=desired:
+        raise ValueError("Controller publication did not persist.")
+
+
+def publish_fresh(c, receipt, *, key_stage=stage_fresh_key, reviewer=fresh_inventory_review,
+                  publisher=publish_fresh_inventory):
+    """Publish exact reviewed identity, verify read-only, deliberately retain fence."""
+    with c.locked() as lease:
+        plan,identity,fence=fresh_context(c,lease)
+        publication=c.r["safe_json"](c.cfg/".fresh-receiver-publication.json",0)
+        if publication.get("controller_fence")!=identity:
+            raise ValueError("Publication fence differs.")
+        handoff=key_stage(c,plan)
+        if publication!=fresh_publication_plan(c,plan,publication["stage_receipt"],
+                                             publication["node"]["hostkey"],handoff):
+            raise ValueError("Publication plan differs from reviewed key and stage.")
+        validate_activation_receipt(publication,receipt)
+        original,desired=reviewer(c,c.config(),plan,publication,identity,fence)
+        publisher(c,plan,original,desired,handoff)
+        reviewer(c,c.config(),plan,publication,identity,fence)
+        node=c.node(desired,plan["target"])
+        if c.pins(desired,node)!=(plan["host_pin"],handoff["key_pin"]):
+            raise ValueError("Published controller pins differ.")
+        c.verify(plan["target"],2)
+        reviewer(c,c.config(),plan,publication,identity,fence)
+        verified=dict(schema=1,controller_fence=identity,publication_sha256=c.t["digest"](publication),
+                      receipt=receipt,revision=desired["revision"],enrollment=plan["enrollment"])
+        path=c.cfg/".fresh-receiver-verified.json"
+        prior=c.r["safe_json"](path,0,optional=True)
+        if prior is not None and prior!=verified:
+            raise ValueError("Existing verification receipt differs.")
+        if prior is None:
+            c.c["put"](path,json.dumps(verified,sort_keys=True)+"\n",0o600)
+        return dict(status="fresh_receiver_verified",revision=desired["revision"],enrollment=plan["enrollment"],
+                    protection=False,active=True,physical_poweroff_verified=False)
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     sub=parser.add_subparsers(dest="action",required=True)

@@ -178,5 +178,97 @@ class Tests(unittest.TestCase):
         self.assertTrue((self.cfg/".receiver-maintenance.json").exists())
 
 
+    def test_fresh_publication_receipt_and_disabled_policy(self):
+        from types import SimpleNamespace
+        from hashlib import sha256
+        adapter=runpy.run_path("tools/controller-receiver-maintenance.py")
+        digest=lambda value:sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()
+        host,key="SHA256:"+"H"*43,"SHA256:"+"N"*43
+        c=SimpleNamespace(c=dict(keyline=lambda s:s),t=dict(digest=digest),
+                          pre=dict(fingerprint=lambda s:host))
+        original=dict(self.config,nodes=[])
+        plan=dict(target="192.0.2.11",host_pin=host,enrollment=ENROLL,revision=REV,config_sha256=digest(original))
+        stage=dict(status="staged_key_absent",enrollment=ENROLL,key_pin=key,stage_sha256="a"*64,
+                   ledger_sha256="b"*64,shutdown_access_enabled=False)
+        publication=adapter["fresh_publication_plan"](c,plan,stage,"host-public",dict(key_pin=key))
+        updated=adapter["fresh_updated_config"](c,original,plan,publication)
+        self.assertEqual(original["nodes"],[])
+        self.assertFalse(updated["protection"])
+        node=updated["nodes"][0]
+        self.assertEqual(node["policy_mode"],"disabled")
+        self.assertEqual(node["receiver_protocol"],2)
+        self.assertFalse(node["local"])
+        self.assertEqual(node["cluster"],"")
+        receipt=dict(status="restricted_key_published",enrollment=ENROLL,
+                     fence_identity=publication["ticket"]["fence_identity"],key_pin=key,
+                     ledger_sha256=stage["ledger_sha256"],controller_must_remain_fenced=True,
+                     physical_poweroff_verified=False)
+        adapter["validate_activation_receipt"](publication,receipt)
+        for change in (dict(ledger_sha256="c"*64),dict(enrollment="d"*32),dict(physical_poweroff_verified=True)):
+            with self.assertRaises(ValueError):
+                adapter["validate_activation_receipt"](publication,dict(receipt,**change))
+        with self.assertRaises(ValueError):
+            adapter["fresh_publication_plan"](c,plan,dict(stage,shutdown_access_enabled=True),"host-public",dict(key_pin=key))
+        with self.assertRaises(ValueError):
+            adapter["fresh_updated_config"](c,dict(original,poll=20),plan,publication)
+
+    def test_fresh_publish_verification_failure_retains_fence(self):
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from hashlib import sha256
+        adapter=runpy.run_path("tools/controller-receiver-maintenance.py")
+        digest=lambda value:sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()
+        host,key="SHA256:"+"H"*43,"SHA256:"+"N"*43
+        original=dict(self.config,nodes=[])
+        plan=dict(schema=1,target="192.0.2.11",source="192.0.2.10",host_pin=host,
+                  retired_key_pin="SHA256:"+"K"*43,revision=REV,enrollment=ENROLL,
+                  config_sha256=digest(original),artifacts={"fixture":1})
+        self.write(self.cfg/".fresh-receiver-plan.json",plan)
+        broker,shutdown=self.root/"broker",self.root/"shutdown"
+        for p in (broker,shutdown):
+            p.touch(mode=0o600)
+        lease=core["MaintenanceLease"](self.cfg,broker,shutdown,owner=os.geteuid())
+        @contextmanager
+        def locked():
+            with lease.exclusive():
+                yield lease
+        with locked():
+            lease.begin(REV,ENROLL,digest(plan),lambda _:True)
+        stage=dict(status="staged_key_absent",enrollment=ENROLL,key_pin=key,stage_sha256="a"*64,
+                   ledger_sha256="b"*64,shutdown_access_enabled=False)
+        current=[original]
+        def safe_json(path,owner,optional=False):
+            return review["safe_json"](path,os.geteuid(),optional=optional)
+        c=SimpleNamespace(cfg=self.cfg,locked=locked,config=lambda:current[0],
+            c=dict(core,keyline=lambda s:s,put=lambda p,v,m:(p.write_text(v),p.chmod(m))),
+            t=dict(digest=digest,artifacts=lambda:plan["artifacts"]),r=dict(safe_json=safe_json),
+            pre=dict(fingerprint=lambda s:host),node=lambda d,a:d["nodes"][-1],
+            pins=lambda d,n:(host,key),verify=Mock(side_effect=ValueError("unverified")))
+        handoff=dict(key_pin=key)
+        publication=adapter["fresh_publication_plan"](c,plan,stage,"host-public",handoff)
+        self.write(self.cfg/".fresh-receiver-publication.json",publication)
+        desired=adapter["fresh_updated_config"](c,original,plan,publication)
+        receipt=dict(status="restricted_key_published",enrollment=ENROLL,
+                     fence_identity=publication["ticket"]["fence_identity"],key_pin=key,
+                     ledger_sha256=stage["ledger_sha256"],controller_must_remain_fenced=True,
+                     physical_poweroff_verified=False)
+        def reviewer(c,d,p,publication,identity,fence):
+            self.assertEqual(lease.read(),fence)
+            self.assertIn(d,(original,desired))
+            return original,desired
+        def publisher(c,p,o,d,h):
+            current[0]=d
+        with self.assertRaises(ValueError):
+            adapter["publish_fresh"](c,receipt,key_stage=lambda *a:handoff,reviewer=reviewer,publisher=publisher)
+        self.assertTrue((self.cfg/".receiver-maintenance.json").exists())
+        self.assertFalse((self.cfg/".fresh-receiver-verified.json").exists())
+        c.verify.side_effect=None
+        result=adapter["publish_fresh"](c,receipt,key_stage=lambda *a:handoff,reviewer=reviewer,publisher=publisher)
+        self.assertEqual(result["status"],"fresh_receiver_verified")
+        self.assertTrue(result["active"])
+        self.assertTrue((self.cfg/".receiver-maintenance.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
