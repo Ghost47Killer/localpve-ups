@@ -1792,7 +1792,87 @@ def checkpoint_battery_clock(c, state, boot, clock, wall):
     state["battery_cutoff_checkpoint"] = dict(boot=boot, mono=clock, wall=wall, reliable=reliable)
 
 
-def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked):
+def update_battery_record(c, rules, rec, assigned, feeds, by_address, clock, sample_started, blocked, epoch):
+    """Pure per-node battery retention; caller has already rebased the clock."""
+    valid = {}
+    for feed in assigned:
+        try:
+            valid[feed] = validate_reading(by_address.get(feed))
+        except RuntimeError:
+            pass
+    battery = {feed: r for feed, r in valid.items() if r["source"] == 5}
+    if rec is None:
+        if not battery:
+            return None
+        rec = dict(cutoff=None, feeds=sorted(feeds), recovery=0)
+    previous = rec.get("cutoff")
+    eligible = "stage_cutoff" in rec
+    previous_positive = rec.get("positive_estimate") is not False or rec.get("positive_cutoff") is not None
+    # Old scalar records lack per-feed provenance. Keep an already
+    # allocated limit; before first ALL eligibility a scalar from a
+    # partial outage cannot establish the redundant target's cutoff.
+    legacy = "feed_cutoffs" not in rec
+    if legacy and eligible and previous is not None:
+        rec.setdefault("positive_cutoff", previous)
+    estimates = rec.setdefault("feed_cutoffs", {})
+    for feed in assigned:
+        estimate = estimates.get(feed)
+        r = battery.get(feed)
+        if r is not None:
+            cutoff = sample_started + r["runtime"] * 60
+            if estimate is None:
+                estimate = estimates[feed] = dict(cutoff=cutoff, recovery=0,
+                                                 zero_only=r["runtime"] == 0)
+            elif r["runtime"] > 0:
+                if estimate.get("zero_only") is True:
+                    # No positive authority existed; a quantized zero is
+                    # not a hard bound on the first positive observation.
+                    estimate.update(cutoff=cutoff, zero_only=False)
+                else:
+                    estimate["cutoff"] = min(estimate["cutoff"], cutoff)
+                    estimate["zero_only"] = False
+            # A later zero never erases or tightens an established
+            # positive deadline. Legacy records without provenance are
+            # conservatively treated as hard bounds.
+        if estimate is None:
+            continue
+        if estimate.get("recovery_epoch") != epoch:
+            estimate.update(recovery=0, recovery_since=None, recovery_last=None,
+                            recovery_epoch=epoch)
+        if recovery_step(c, estimate, utility_reading(valid.get(feed))
+                         and not blocked, clock):
+            del estimates[feed]
+    redundant = rules.get("ups_policy", "any") == "all"
+    utility = redundant and any(utility_reading(r) for r in valid.values())
+    selected_estimates = [estimates[feed] for feed in (battery if redundant else assigned)
+                          if feed in estimates]
+    hard = [e["cutoff"] for e in selected_estimates if e.get("zero_only") is not True]
+    zero = [e["cutoff"] for e in selected_estimates if e.get("zero_only") is True]
+    candidates = hard or zero
+    candidate = (max(candidates) if redundant else min(candidates)) if candidates and not utility else None
+    if not eligible and utility:
+        rec["cutoff"] = None
+    elif candidate is not None:
+        # An allocated stage is never renewed. A retained zero-only
+        # observation can be replaced by the first actual positive bound,
+        # but a previously established hard bound cannot be extended.
+        retain_previous = (eligible and previous_positive) or (legacy and not redundant)
+        rec["cutoff"] = min(previous, candidate) if previous is not None and retain_previous else candidate
+    positive = candidate is not None and bool(hard)
+    rec["positive_estimate"] = positive
+    if eligible and positive:
+        current = rec.get("positive_cutoff")
+        rec["positive_cutoff"] = candidate if current is None else min(current, candidate)
+    rec["feeds"] = sorted(feeds)
+    restored = bool(feeds) and all(utility_reading(by_address.get(feed)) for feed in feeds)
+    if rec.get("recovery_epoch") != epoch:
+        rec.update(recovery=0, recovery_since=None, recovery_last=None, recovery_epoch=epoch)
+    if recovery_step(c, rec, restored and not blocked, clock):
+        return None
+    return rec
+
+
+def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked, replay_capture=None):
     """Keep per-feed estimates and a nonrenewable limit after eligibility.
 
     ALL-policy targets can use the last confirmed surviving battery path;
@@ -1822,84 +1902,27 @@ def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked):
         rec = records.get(address)
         if rec is not None:
             feeds.update(rec["feeds"])
-        valid = {}
-        for feed in assigned:
-            try:
-                valid[feed] = validate_reading(by_address.get(feed))
-            except RuntimeError:
-                pass
-        battery = {feed: r for feed, r in valid.items() if r["source"] == 5}
-        if rec is None:
-            if not battery:
-                continue
-            rec = records[address] = dict(cutoff=None, feeds=sorted(feeds), recovery=0)
-        previous = rec.get("cutoff")
-        eligible = "stage_cutoff" in rec
-        previous_positive = rec.get("positive_estimate") is not False or rec.get("positive_cutoff") is not None
-        # Old scalar records lack per-feed provenance. Keep an already
-        # allocated limit; before first ALL eligibility a scalar from a
-        # partial outage cannot establish the redundant target's cutoff.
-        legacy = "feed_cutoffs" not in rec
-        if legacy and eligible and previous is not None:
-            rec.setdefault("positive_cutoff", previous)
-        estimates = rec.setdefault("feed_cutoffs", {})
         epoch = state.get("coordinator_epoch")
-        for feed in assigned:
-            estimate = estimates.get(feed)
-            r = battery.get(feed)
-            if r is not None:
-                cutoff = sample_started + r["runtime"] * 60
-                if estimate is None:
-                    estimate = estimates[feed] = dict(cutoff=cutoff, recovery=0,
-                                                     zero_only=r["runtime"] == 0)
-                elif r["runtime"] > 0:
-                    if estimate.get("zero_only") is True:
-                        # No positive authority existed; a quantized zero is
-                        # not a hard bound on the first positive observation.
-                        estimate.update(cutoff=cutoff, zero_only=False)
-                    else:
-                        estimate["cutoff"] = min(estimate["cutoff"], cutoff)
-                        estimate["zero_only"] = False
-                # A later zero never erases or tightens an established
-                # positive deadline. Legacy records without provenance are
-                # conservatively treated as hard bounds.
-            if estimate is None:
-                continue
-            if estimate.get("recovery_epoch") != epoch:
-                estimate.update(recovery=0, recovery_since=None, recovery_last=None,
-                                recovery_epoch=epoch)
-            if recovery_step(c, estimate, utility_reading(valid.get(feed))
-                             and address not in blocked, clock):
-                del estimates[feed]
-        redundant = rules.get("ups_policy", "any") == "all"
-        utility = redundant and any(utility_reading(r) for r in valid.values())
-        selected_estimates = [estimates[feed] for feed in (battery if redundant else assigned)
-                              if feed in estimates]
-        hard = [e["cutoff"] for e in selected_estimates if e.get("zero_only") is not True]
-        zero = [e["cutoff"] for e in selected_estimates if e.get("zero_only") is True]
-        candidates = hard or zero
-        candidate = (max(candidates) if redundant else min(candidates)) if candidates and not utility else None
-        if not eligible and utility:
-            rec["cutoff"] = None
-        elif candidate is not None:
-            # An allocated stage is never renewed. A retained zero-only
-            # observation can be replaced by the first actual positive bound,
-            # but a previously established hard bound cannot be extended.
-            retain_previous = (eligible and previous_positive) or (legacy and not redundant)
-            rec["cutoff"] = min(previous, candidate) if previous is not None and retain_previous else candidate
-        positive = candidate is not None and bool(hard)
-        rec["positive_estimate"] = positive
-        if eligible and positive:
-            current = rec.get("positive_cutoff")
-            rec["positive_cutoff"] = candidate if current is None else min(current, candidate)
-        rec["feeds"] = sorted(feeds)
-        restored = bool(feeds) and all(utility_reading(by_address.get(feed)) for feed in feeds)
-        if rec.get("recovery_epoch") != epoch:
-            rec.update(recovery=0, recovery_since=None, recovery_last=None, recovery_epoch=epoch)
-        if recovery_step(c, rec, restored and address not in blocked, clock):
-            del records[address]
-        elif rec.get("cutoff") is not None:
-            result[address] = rec["cutoff"]
+        snapshot = None
+        if replay_capture is not None:
+            try:
+                snapshot = battery_replay_input(c, rules, rec, assigned, feeds, by_address,
+                                                clock, sample_started, address in blocked, epoch)
+            except Exception:
+                pass
+        rec = update_battery_record(c, rules, rec, assigned, feeds, by_address, clock,
+                                    sample_started, address in blocked, epoch)
+        if rec is None:
+            records.pop(address, None)
+        else:
+            records[address] = rec
+            if rec.get("cutoff") is not None:
+                result[address] = rec["cutoff"]
+        if snapshot is not None:
+            try:
+                replay_capture[address] = dict(input=snapshot, expected=battery_record_projection(rec, epoch))
+            except Exception:
+                pass
     return result
 
 
@@ -3247,7 +3270,9 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
     targets, reasons, attempts, selected_groups, readings = scoped_plan(
         c, state, readings, clock, recovery_blocked, replay_capture=replay_capture, planner_capture=planner_capture)
     scopes, cluster_scopes = state["node_scopes"], state["cluster_scopes"]
-    retained = retain_battery_cutoffs(c, state, readings, clock, sample_started, recovery_blocked)
+    battery_capture = {}
+    retained = retain_battery_cutoffs(c, state, readings, clock, sample_started, recovery_blocked,
+                                      replay_capture=battery_capture)
     targets = coordinator_available(c, targets)
     stage_capture = {}
     retained_stages = retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts, replay_capture=stage_capture)
@@ -3268,6 +3293,7 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
         record["observation"] = incident_observation(c, readings, targets, clock, sample_started, retained, retained_stages)
         attach_planner_trace(record["observation"], planner_capture, targets)
         attach_stage_trace(record["observation"], stage_capture, targets)
+        attach_battery_replay(record["observation"], battery_capture, targets)
         attach_decision_replay(record["observation"], targets, replay_capture)
     except Exception:
         # Diagnostic capture must not block otherwise authorized protection.
@@ -4200,9 +4226,10 @@ def replay_observation(observation):
         raise ValueError("Invalid historical observation.")
     planner = replay_planner_observation(observation)
     stage = replay_stage_observation(observation)
+    battery = replay_battery_observation(observation)
     block = observation.get("decision_replay")
     if block is None:
-        return dict(scope="node-trigger-only", status="unavailable", results={}, missing=[], planner=planner, stage=stage)
+        return dict(scope="node-trigger-only", status="unavailable", results={}, missing=[], planner=planner, stage=stage, battery=battery)
     if (not isinstance(block, dict) or set(block) != {"schema", "scope", "records", "missing"}
             or type(block["schema"]) is not int or block["schema"] != REPLAY_SCHEMA
             or block["scope"] != "node-trigger-only" or not isinstance(block["records"], dict)
@@ -4217,7 +4244,7 @@ def replay_observation(observation):
     results = {replay_address(a): replay_node_trigger(item) for a, item in block["records"].items()}
     status = ("mismatch" if any(not item["match"] for item in results.values()) else
               "partial" if missing else "matched")
-    return dict(scope="node-trigger-only", status=status, results=results, missing=missing, planner=planner, stage=stage)
+    return dict(scope="node-trigger-only", status=status, results=results, missing=missing, planner=planner, stage=stage, battery=battery)
 
 # Planner selection replay records exact inputs at the pure selection gates.
 # Runtime budget and readiness eligibility are observed inputs, not claims
@@ -4499,6 +4526,153 @@ def replay_stage_observation(observation):
     return dict(scope="stage-allocation-with-recorded-battery-cutoffs",
                 status="matched" if all(r["match"] for r in results.values()) else "mismatch",
                 results=results)
+
+# Replay one per-node retention step after clock checkpoint/rebase. Keep
+# exact floats, historical feed membership and epoch equality without IDs.
+BATTERY_REPLAY_EPOCH = "current"
+
+
+def battery_recovery_projection(record, epoch):
+    out = {}
+    if "recovery" in record:
+        out["recovery"] = replay_number(record["recovery"], 0, 2)
+    for key in ("recovery_since", "recovery_last"):
+        if key in record:
+            out[key] = stage_number(record[key], optional=True)
+    if "recovery_epoch" in record:
+        out["recovery_epoch"] = BATTERY_REPLAY_EPOCH if record["recovery_epoch"] == epoch else "previous"
+    elif epoch is None:
+        # Missing and None are equivalent in the actual retention algorithm.
+        out["recovery_epoch"] = BATTERY_REPLAY_EPOCH
+    return out
+
+
+def battery_addresses(values):
+    if not isinstance(values, (list, tuple, set)) or not 1 <= len(values) <= 64:
+        raise ValueError("Invalid battery replay feed inventory.")
+    values = [replay_address(a) for a in values]
+    if len(set(values)) != len(values):
+        raise ValueError("Duplicate battery replay feed.")
+    return sorted(values)
+
+
+def battery_record_projection(record, epoch):
+    if record is None:
+        return None
+    out = stage_record_projection(record)
+    out.update(battery_recovery_projection(record, epoch))
+    out["feeds"] = battery_addresses(record["feeds"])
+    if "feed_cutoffs" in record:
+        items = record["feed_cutoffs"]
+        if not isinstance(items, dict) or len(items) > 64:
+            raise ValueError("Invalid retained feed records.")
+        out["feed_cutoffs"] = {}
+        for address, item in items.items():
+            projected = dict(cutoff=stage_number(item["cutoff"]))
+            if "zero_only" in item:
+                if type(item["zero_only"]) is not bool:
+                    raise ValueError("Invalid zero-only flag.")
+                projected["zero_only"] = item["zero_only"]
+            projected.update(battery_recovery_projection(item, epoch))
+            out["feed_cutoffs"][replay_address(address)] = projected
+    return out
+
+
+@functools.lru_cache(maxsize=1)
+def battery_replay_kernel_id():
+    return hashlib.sha256("\n".join(inspect.getsource(fn) for fn in
+        (update_battery_record, recovery_step, validate_reading, utility_reading)).encode()).hexdigest()
+
+
+def battery_replay_input(c, rules, rec, assigned, feeds, by_address, clock, sampled, blocked, epoch):
+    assigned, feeds = battery_addresses(assigned), battery_addresses(feeds)
+    if len(assigned) > 20 or not set(assigned) <= set(feeds):
+        raise ValueError("Invalid assigned battery replay feeds.")
+    if type(blocked) is not bool or rules.get("ups_policy", "any") not in ("any", "all"):
+        raise ValueError("Invalid battery replay policy.")
+    clock, sampled = replay_time(clock), replay_time(sampled)
+    policy = dict(poll=replay_number(c["poll"], 5, 60),
+                  recovery_seconds=replay_number(c.get("recovery_seconds", 0), 0, 3600),
+                  ups_policy=rules.get("ups_policy", "any"))
+    if not 0 <= clock-sampled <= max(25, policy["poll"]*3+10):
+        raise ValueError("Battery replay requires a fresh original sample.")
+    readings = {}
+    for address in feeds:
+        try:
+            reading = validate_reading(by_address.get(address))
+        except RuntimeError:
+            readings[address] = None
+        else:
+            readings[address] = {key: reading[key] for key in REPLAY_READING_FIELDS}
+            replay_number(readings[address]["seconds"], 0, 2**53)
+    result = dict(schema=1, kernel=battery_replay_kernel_id(), policy=policy,
+                  before=battery_record_projection(rec, epoch), assigned=assigned, feeds=feeds,
+                  readings=readings, clock=clock, sampled=sampled, blocked=blocked)
+    if len(replay_bytes(result)) > REPLAY_INPUT_LIMIT:
+        raise ValueError("Battery replay input exceeds limit.")
+    return result
+
+
+def attach_battery_replay(observation, captured, targets):
+    addresses = [n["ip"] for n in targets]
+    block = dict(schema=1, scope="post-checkpoint-battery-retention", records={}, missing=addresses[:])
+    observation["battery_replay"] = block
+    if len(json.dumps(observation, allow_nan=False)) > REPLAY_OBSERVATION_LIMIT:
+        observation.pop("battery_replay", None)
+        return
+    for address in addresses:
+        if address not in captured:
+            continue
+        block["records"][address] = captured[address]
+        block["missing"].remove(address)
+        if len(json.dumps(observation, allow_nan=False)) > REPLAY_OBSERVATION_LIMIT:
+            del block["records"][address]
+            block["missing"].append(address)
+    block["missing"].sort()
+
+
+def replay_battery_record(record):
+    if not isinstance(record, dict) or set(record) != {"input", "expected"}:
+        raise ValueError("Invalid battery replay record.")
+    d = json.loads(replay_bytes(record["input"]))
+    if not isinstance(d, dict) or d.get("schema") != 1 or d.get("kernel") != battery_replay_kernel_id():
+        raise ValueError("Historical battery kernel differs or is unavailable.")
+    policy = d["policy"]
+    normalized = battery_replay_input(policy, policy, d["before"], d["assigned"], d["feeds"], d["readings"],
+                                      d["clock"], d["sampled"], d["blocked"], BATTERY_REPLAY_EPOCH)
+    if replay_bytes(normalized) != replay_bytes(d):
+        raise ValueError("Invalid battery replay projection.")
+    actual = update_battery_record(policy, policy, d["before"], set(d["assigned"]), set(d["feeds"]),
+                                   d["readings"], d["clock"], d["sampled"], d["blocked"], BATTERY_REPLAY_EPOCH)
+    expected = record["expected"]
+    if replay_bytes(battery_record_projection(expected, BATTERY_REPLAY_EPOCH)) != replay_bytes(expected):
+        raise ValueError("Invalid expected battery state.")
+    projected = battery_record_projection(actual, BATTERY_REPLAY_EPOCH)
+    return dict(match=replay_bytes(projected) == replay_bytes(expected),
+                cutoff=projected.get("cutoff") if projected else None,
+                positive_cutoff=projected.get("positive_cutoff") if projected else None,
+                recovered=projected is None)
+
+
+def replay_battery_observation(observation):
+    block = observation.get("battery_replay")
+    scope = "post-checkpoint-battery-retention"
+    if block is None:
+        return dict(scope=scope, status="unavailable", results={}, missing=[])
+    if (not isinstance(block, dict) or set(block) != {"schema", "scope", "records", "missing"}
+            or type(block["schema"]) is not int or block["schema"] != 1 or block["scope"] != scope
+            or not isinstance(block["records"], dict) or not isinstance(block["missing"], list)
+            or len(block["records"])+len(block["missing"]) > 32):
+        raise ValueError("Invalid battery replay envelope.")
+    missing = [replay_address(a) for a in block["missing"]]
+    if len(set(missing)) != len(missing) or set(missing) & set(block["records"]):
+        raise ValueError("Duplicate battery replay targets.")
+    if set(observation.get("planned", {})) != set(missing) | set(block["records"]):
+        raise ValueError("Battery replay targets differ from observation.")
+    results = {replay_address(a): replay_battery_record(item) for a, item in block["records"].items()}
+    status = ("mismatch" if any(not r["match"] for r in results.values()) else
+              "partial" if missing else "matched")
+    return dict(scope=scope, status=status, results=results, missing=missing)
 # END MODULE historical_replay.py
 
 

@@ -189,5 +189,55 @@ class Tests(unittest.TestCase):
         self.assertTrue(capture["invalid"])
 
 
+    def test_battery_retention_replay_all_and_zero_estimate(self):
+        from unittest.mock import patch
+        config=dict(self.p,nodes=[dict(ip=N,ups_policy="all")])
+        state=dict(clock_boot_id="boot",coordinator_epoch="private-epoch",battery_cutoffs={})
+        def run(clock, readings, blocked=()):
+            trace={}
+            with patch.dict(c["retain_battery_cutoffs"].__globals__,{"runtime_wall":lambda:10000+clock}):
+                actual=c["retain_battery_cutoffs"](config,state,readings,clock,clock-1,blocked,replay_capture=trace)
+            self.assertIn(N,trace)
+            observation={"planned":{N:{}}}
+            c["attach_battery_replay"](observation,trace,config["nodes"])
+            replay=c["replay_battery_observation"](observation)
+            self.assertEqual(replay["status"],"matched")
+            self.assertEqual(replay["results"][N]["cutoff"],actual.get(N))
+            self.assertNotIn("private-epoch",json.dumps(observation))
+            return actual,observation
+        zero=dict(R,runtime=0)
+        self.assertEqual(run(100,[(A,zero),(B,U)])[0],{})
+        self.assertEqual(run(105,[(A,zero),(B,dict(R,runtime=8))])[0][N],584)
+        self.assertEqual(run(110,[(A,dict(R,runtime=2)),(B,zero)])[0][N],584)
+        state["battery_cutoffs"][N]["stage_cutoff"]=140
+        state["battery_cutoffs"][N]["positive_cutoff"]=584
+        self.assertEqual(run(115,[(A,dict(R,runtime=15)),(B,dict(R,runtime=20))])[0][N],584)
+        # A recovery block prevents clearing the retained evidence.
+        run(120,[(A,U),(B,U)],(N,))
+        self.assertIn(N,state["battery_cutoffs"])
+        run(125,[(A,U),(B,U)])
+        actual,observation=run(130,[(A,U),(B,U)])
+        self.assertNotIn(N,actual)
+        self.assertNotIn(N,state["battery_cutoffs"])
+        bad=copy.deepcopy(observation)
+        bad["battery_replay"]["records"][N]["expected"]={"feeds":[A],"cutoff":100}
+        self.assertEqual(c["replay_battery_observation"](bad)["status"],"mismatch")
+
+    def test_battery_replay_invalid_or_missing_capture_not_authority(self):
+        from unittest.mock import patch
+        config=dict(self.p,nodes=[dict(ip=N)])
+        state=dict(clock_boot_id="boot",coordinator_epoch="private",battery_cutoffs={})
+        trace={}
+        with patch.dict(c["retain_battery_cutoffs"].__globals__,{
+                "battery_replay_input":lambda *a: (_ for _ in ()).throw(ValueError("capture unavailable")),
+                "runtime_wall":lambda:10000}):
+            actual=c["retain_battery_cutoffs"](config,state,[(A,R),(B,None)],100,99,(),replay_capture=trace)
+        self.assertEqual(actual,{N:519})
+        self.assertEqual(trace,{})
+        observation={"planned":{N:{}}}
+        c["attach_battery_replay"](observation,trace,config["nodes"])
+        self.assertEqual(c["replay_battery_observation"](observation)["status"],"partial")
+
+
 if __name__=="__main__":
     unittest.main()
