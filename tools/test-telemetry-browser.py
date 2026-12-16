@@ -149,9 +149,9 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         assert 'unknown,,,,' in export.text()
                         page.locator('a[href="/#history"]').click()
                         expect(page.locator('#history')).to_be_visible()
-                        page.locator('nav a[data-nav=testing]').click()
-                        page.get_by_role('button',name='Simulate topology').click()
-                        expect(page.locator('[data-result-route=testing]')).to_contain_text('SYNTHETIC')
+                        expect(page.locator('nav a[data-nav=testing]')).to_have_count(0)
+                        expect(page.locator('#testing')).to_have_count(0)
+                        expect(page.get_by_role('button',name='Simulate topology')).to_have_count(0)
                         assert 'manual_shutdown' not in calls
                         page.locator('nav a[data-nav=dashboard]').click()
                         node_tile=page.locator('#dashboard-nodes')
@@ -165,7 +165,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         page.locator('[data-settings-jump=backups]').click()
                         expect(page.locator('[data-settings-tile=backups] section')).to_be_focused()
                         page.locator('nav a[data-nav=dashboard]').click()
-                        page.locator('#dashboard [data-dialog=software-update]').click()
+                        page.locator('header [data-dialog=software-update]').click()
                         expect(page.locator('#ui-dialog')).to_be_visible()
                         expect(page.locator('#ui-dialog-title')).to_have_text('Update UPS Control')
                         expect(page.locator('#ui-dialog')).to_contain_text('Only independently signed')
@@ -180,13 +180,14 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(node_tile).to_be_visible()
                         for width in (390,1360):
                             page.set_viewport_size({'width':width,'height':844})
-                            for route in ('ups','protection','policy','testing','events','history','settings','dashboard'):
+                            for route in ('ups','nodes','protection','policy','events','history','settings','dashboard'):
                                 page.evaluate('route=>location.hash=route',route)
                                 area=page.locator('#'+route)
                                 expect(area).to_be_visible()
                                 assert area.evaluate('x=>x.getBoundingClientRect().top>=document.querySelector("header").getBoundingClientRect().bottom'), (width,route,area.bounding_box(),page.locator('header').bounding_box())
                                 assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
-                            assert page.locator('.topology small').first.evaluate('x=>getComputedStyle(x).display==="block"')
+                            expect(page.locator('#dashboard').get_by_text('Configured shutdown sequence')).to_have_count(0)
+                            expect(page.locator('#dashboard .section-links button')).to_have_count(2)
                         page.locator('#dashboard [data-dialog=add-ups]').click()
                         modal=page.locator('#ui-dialog')
                         expect(modal).to_be_visible()
@@ -287,15 +288,16 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         page.locator('nav a[data-nav=protection]').click()
                         page.locator('[data-subnav=policy]').click()
                         expect(page.get_by_role('button',name='Enable protection')).to_be_visible()
-                    page.locator('nav a[data-nav=testing]').click()
                     if production:
+                        page.locator('nav a[data-nav=nodes]').click()
                         page.set_viewport_size({'width':390,'height':844})
-                        assert page.locator('#testing').evaluate('x=>x.scrollWidth<=x.clientWidth+1')
+                        assert page.locator('#nodes').evaluate('x=>x.scrollWidth<=x.clientWidth+1')
+                    else:
+                        page.locator('nav a[data-nav=testing]').click()
+                    if production:
                         page.locator('#theme-toggle').click()
                         assert page.locator('html').get_attribute('data-theme')=='light'
                         page.locator('#theme-toggle').click()
-                        page.locator('#test-virtual-form select').select_option('custom')
-                        expect(page.locator('#test-virtual-form [name=charge]')).to_be_enabled()
                         panel=page.locator('#actual-shutdown')
                         panel.locator('#shutdown-open').click()
                         confirm=page.locator('#shutdown-dialog')
@@ -309,7 +311,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(confirm.get_by_role('button',name='Confirm shutdown')).to_be_visible()
                         expect(confirm.locator('[name=current]')).to_have_count(0)
                         confirm.get_by_role('button',name='Confirm shutdown').click()
-                        expect(page.locator('[data-result-route=testing]')).to_contain_text('SYNTHETIC')
+                        expect(page.locator('[data-result-route=nodes]')).to_contain_text('SYNTHETIC')
                         assert calls.count('manual_shutdown')==1
                         status['clusters']={'fixture':{'mode':'coordinated','deadline':180,'reserve':60,'fallback':'hold','outside':True}}
                         status['nodes'][0]['cluster']='fixture'
@@ -342,7 +344,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         assert confirm.locator('input[name=confirm]').input_value()==''
                         assert calls.count('manual_shutdown')==1,calls
                         assert calls.count('manual_shutdown')==1
-                        page.locator('nav a[data-nav=testing]').click()
+                        page.locator('nav a[data-nav=nodes]').click()
                         panel.locator('select[name=shutdown_target]').select_option('cluster:fixture')
                         panel.locator('#shutdown-open').click()
                         expect(confirm).to_contain_text('Fixture PVE')
@@ -354,7 +356,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(confirm.get_by_role('button',name='Confirm shutdown')).to_be_visible()
                         expect(confirm.locator('[name=current]')).to_have_count(0)
                         confirm.get_by_role('button',name='Confirm shutdown').click()
-                        expect(page.locator('[data-result-route=testing]')).to_contain_text('SYNTHETIC')
+                        expect(page.locator('[data-result-route=nodes]')).to_contain_text('SYNTHETIC')
                         assert calls.count('manual_shutdown')==2
                         page.set_viewport_size({'width':1440,'height':900})
                     if low_battery:
@@ -430,7 +432,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                     server.sessions.clear()
                     expect(page.locator('form[action="/login"]')).to_be_visible(timeout=12000)
                     assert not errors,errors
-                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry','manual_shutdown','save_ups','save_assignments','remove_node','logs','history','topology_simulation'} if production else {'status','telemetry'}),calls
+                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry','manual_shutdown','save_ups','save_assignments','remove_node','logs','history'} if production else {'status','telemetry'}),calls
                     browser.close()
             finally: server.shutdown();worker.join(5)
     print('PASS: actual authenticated HTTPS + browser DOM, clock skew, genuine staleness, missing reading, broker failure/recovery, stopped monitoring, session expiry; no physical transport.')
