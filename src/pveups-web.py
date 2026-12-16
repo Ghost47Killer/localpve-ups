@@ -4342,11 +4342,6 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + esc("No incident recorded" if s.get("incident") in (None, "null", "") else s.get("incident"))
         + "</pre>" + incident_detail_links(s) + "</section></div>"
     )
-    out = out.replace(
-        "<h2>Shutdown delivery and incident history</h2>",
-        "<h2>Shutdown delivery and incident history</h2>"
-        + form(csrf, "testing_history", "", "Manual test history", "secondary", True),
-    )
     out += history_panel(s)
     out += '<div data-page="settings" id="settings"><div class="toolbar"><h1>Settings</h1></div>'
     out += '<p class="muted">Choose a settings category. Configuration changes may disarm protection; review status after saving.</p><div class="settings-jump" aria-label="Settings sections">'
@@ -5726,11 +5721,16 @@ def selftest():
                 "UPS management",
                 "Proxmox management",
                 "Shutdown policy",
-                "Actual shutdown",
+                "Manual shutdown",
                 "TOKEN",
             ):
                 self.assertIn(t, p)
             self.assertNotIn("<script>", p)
+            self.assertNotIn('data-nav="testing"', p)
+            self.assertNotIn('data-page="testing"', p)
+            self.assertNotIn("Configured shutdown sequence", p)
+            self.assertNotIn("Manual test history", p)
+            self.assertIn('data-dialog="software-update"', p)
 
         def test_https_login_and_csrf(self):
             import http.client
