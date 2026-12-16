@@ -1,0 +1,33 @@
+name: PVEUPS automatic production publication
+on:
+  workflow_run:
+    workflows: ["PVEUPS regression checks", "PVEUPS UI theme checks"]
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: pveups-standard-production-publication
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    if: github.repository == 'Ghost47Killer/localpve-ups' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Reconcile approved standard production publication
+        env:
+          GH_TOKEN: ${{ secrets.PVEUPS_RELEASE_TOKEN }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::error::Configure the restricted PVEUPS_RELEASE_TOKEN; publication remains disabled."
+            exit 1
+          fi
+          python3 -I tools/auto-publish.py
