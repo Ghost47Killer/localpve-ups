@@ -1170,7 +1170,7 @@ def ui_update_record(state, **changes):
     return d
 
 
-def ui_update_guard():
+def ui_update_guard(*, theme_only=True):
     c = core()
     c.root()
     c.vm_only()
@@ -1178,8 +1178,15 @@ def ui_update_guard():
                  ".signed-release.json", ".signed-provision.json", ".removal"):
         if os.path.lexists(c.CFG / name):
             fail("Theme download blocked by maintenance or signed-only installation.")
-    if ui_update_read(c.CFG / ".managed", 128).strip() != b"1.0.5" or not firewall_ok():
-        fail("Require the v1.0.5 production baseline and active managed firewall.")
+    installed = ui_update_read(c.CFG / ".managed", 128).strip()
+    if theme_only:
+        if installed != b"1.0.5":
+            fail("Legacy theme-only update requires the v1.0.5 baseline; use full application update.")
+    elif (not re.fullmatch(rb"1\.0\.(0|[1-9][0-9]?)", installed)
+            or installed != c.VERSION.encode("ascii")):
+        fail("Installed version marker does not match the controller; inspect the console.")
+    if not firewall_ok():
+        fail("Active managed firewall required for updates.")
     st = WCFG.lstat()
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
         fail("Unsafe web configuration directory.")
@@ -1241,11 +1248,11 @@ def ui_update_lock(path, wait=15, directory=False):
         os.close(fd)
 
 
-def provision_ui_update():
+def provision_ui_update(*, theme_only=True):
     c = core()
     c.administrator()
     with ui_update_lock(LIB, directory=True), ui_update_lock("/run/pveups-web-broker.lock"):
-        ui_update_guard()
+        ui_update_guard(theme_only=theme_only)
         if setup_required(auth_record()) or draft().get("protection") or draft().get("authorization"):
             fail("Change the initial password and disarm protection for one-time UI service provisioning.")
         path = Path("/etc/systemd/system") / UI_FETCH_UNIT
@@ -1586,7 +1593,7 @@ ExecStart=/usr/bin/python3 -I /usr/local/libexec/pveups-web.py github-update-wor
 
 
 def gh_guard():
-    ui_update_guard()
+    ui_update_guard(theme_only=False)
     c = core()
     if os.path.lexists(c.CFG / "update-signing-public.pem"):
         fail("Use the signed update procedure.")
@@ -1619,7 +1626,7 @@ def provision_github_update():
     c = core()
     c.administrator()
     gh_guard()
-    provision_ui_update()
+    provision_ui_update(theme_only=False)
     with ui_update_lock(LIB, directory=True), ui_update_lock("/run/pveups-web-broker.lock"):
         gh_guard()
         d = draft()
@@ -4170,7 +4177,7 @@ def wrap(body, title="UPS Control", csrf=None):
         + CSS
         + (installed_ui_theme_css() if csrf else "")
         + '</style><script src="/appearance.js"></script></head><body' + (' class="workspace"' if csrf else '') + '><header>'
-        + ('<strong class="brand"><img src="/favicon.svg" alt=""><span>UPS Control <small>v1.0.7 · Workspace</small></span></strong><button type="button" class="secondary sidebar-toggle" id="sidebar-toggle" aria-label="Collapse sidebar" aria-expanded="true">☰</button>' if csrf else '<strong>◈ UPS Control <small>v1.0.7</small></strong>')
+        + ('<strong class="brand"><img src="/favicon.svg" alt=""><span>UPS Control <small>v1.0.8 · Workspace</small></span></strong><button type="button" class="secondary sidebar-toggle" id="sidebar-toggle" aria-label="Collapse sidebar" aria-expanded="true">☰</button>' if csrf else '<strong>◈ UPS Control <small>v1.0.8</small></strong>')
         + nav
         + right
         + "</header><main>"
@@ -4774,7 +4781,7 @@ def browser_update_panel(csrf, s):
     update = s.get("browser_update", {})
     state = update.get("state")
     out = ('<section class="update-card"><div class="update-card-head"><div><h3>Application update (signed)</h3>'
-           '<small class="muted">Installed: v1.0.7</small></div>')
+           '<small class="muted">Installed: v1.0.8</small></div>')
     if state == "ready" and not s.get("protection"):
         out += '</div><p>Version ' + esc(update["version"]) + ' ready to install.</p>'
         out += '<details class="update-auth"><summary>Update application</summary><p>Install the verified release? Monitoring may restart. Automatic protection stays off; review and re-enable after maintenance.</p>' + form(csrf, "browser_update", hidden("revision", s.get("revision", "")) + hidden("candidate", update["candidate"])
@@ -5312,7 +5319,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     )
     out += notification_panel(csrf, s)
     out += (
-        '<div data-settings-tile="updates" id="updates"><section><h2>Updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.7</strong></div>'
+        '<div data-settings-tile="updates" id="updates"><section><h2>Updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.8</strong></div>'
         + '<details id="software-update" open><summary>Update UPS Control</summary>' + (github_update_panel(csrf, s) or browser_update_panel(csrf, s)) + '</details></section></div>'
         + '<div data-settings-tile="backups" id="backups"><section><h2>Backups</h2>'
         + '<div class="maintenance-block" id="local-backups"><h3>Private local backups</h3><p class="settings-note">Root-only backups contain private configuration. Export and reviewed policy restore require the trusted VM console. Never restore power authorization from a backup.</p>'

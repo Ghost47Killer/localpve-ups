@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.8 — candidate (publication pending)
+
+- Separate the full application update guard from the v1.0.5 theme-only guard; retain all maintenance and firewall checks.
+- Support later compatible 1.0.x releases directly, with ordered migration history, downgrade refusal and exact-main security receipts for CLI updates.
+- Remove fixed version checks in installation and bootstrap instructions. Add single-command release preparation and immediate trusted publication reconciliation on channel PR regression completion.
+- Existing blocked installations require a verified launcher replacement once. Publish v1.0.7 first; installed and physical acceptance remain separate.
+
 ## 1.0.7 — candidate (publication pending)
 
 - Consolidates PRs #21, #41 and #43: measured electrical history, coverage-aware output energy and peak values, authenticated electrical CSV, shutdown evidence and outage requalification.

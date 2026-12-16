@@ -95,14 +95,17 @@ jobs:
           python3 tools/test-signed-update-recovery.py
           python3 tools/test-controller-effective.py
       - name: Test automatic production publication gates
-        run: python3 tools/test-auto-publish.py
+        run: |
+          python3 tools/test-auto-publish.py
+          python3 tools/prepare-release.py --self-test
+          python3 tools/test-bootstrap-docs.py
       - name: Verify release updater launcher
         if: ${{ steps.scope.outputs.scope == 'full' }}
         run: |
           bash -n pveups-update.sh
           bash pveups-update.sh --self-test
           python3 -m json.tool release-channel.json >/dev/null
-      - name: Build v1.0.7 and check archived v0.5.4 without privileges
+      - name: Build current release and check archived v0.5.4 without privileges
         if: ${{ steps.scope.outputs.scope == 'full' }}
         run: |
           python3 tools/build-modules.py --check
@@ -627,3 +630,9 @@ jobs:
       - name: Exercise production dashboard and authorization forms over loopback HTTPS
         if: ${{ steps.scope.outputs.scope == 'full' }}
         run: python3 tools/test-telemetry-browser.py
+
+      # Run every functional test before enforcing sequential release admission.
+      # The required regression job must still fail if the prior release is unpublished.
+      - name: Enforce sequential application release and synchronized version contracts
+        if: ${{ always() }}
+        run: python3 tools/prepare-release.py --check

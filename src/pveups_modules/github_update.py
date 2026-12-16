@@ -21,7 +21,7 @@ ExecStart=/usr/bin/python3 -I /usr/local/libexec/pveups-web.py github-update-wor
 
 
 def gh_guard():
-    ui_update_guard()
+    ui_update_guard(theme_only=False)
     c = core()
     if os.path.lexists(c.CFG / "update-signing-public.pem"):
         fail("Use the signed update procedure.")
@@ -54,7 +54,7 @@ def provision_github_update():
     c = core()
     c.administrator()
     gh_guard()
-    provision_ui_update()
+    provision_ui_update(theme_only=False)
     with ui_update_lock(LIB, directory=True), ui_update_lock("/run/pveups-web-broker.lock"):
         gh_guard()
         d = draft()

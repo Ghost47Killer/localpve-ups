@@ -1,18 +1,18 @@
-# Installing UPS Control v1.0.7
+# Installing UPS Control — latest approved production
 
 ## Before you start
 
-**Check the production version first.** A passing build or draft release alone cannot enable installation. Check the [live channel](https://raw.githubusercontent.com/Ghost47Killer/localpve-ups/main/release-channel.json). Its first field must show `"version": "1.0.7"`. The installer also checks the commit, GitHub Actions run and installer checksum.
+**Check the production version first.** A passing build or draft release alone cannot enable installation. Check the [live channel](https://raw.githubusercontent.com/Ghost47Killer/localpve-ups/main/release-channel.json). The channel identifies the approved release. The installer checks its migration history, exact commit, GitHub Actions receipts and installer checksum.
 
-If you see **No approved v1.0.7 release**, the channel names another version or lacks a valid commit. The command stops before running the UPS Control installer. It may already have installed download prerequisites. Reinstalling Debian will not change this result. Keep the checks in place and retry after [publication](RELEASE.md). If the error persists, report the channel version and commit.
+If you see **No compatible approved production release**, the channel names another version or lacks a valid commit. The command stops before running the UPS Control installer. It may already have installed download prerequisites. Reinstalling Debian will not change this result. Keep the checks in place and retry after [publication](RELEASE.md). If the error persists, report the channel version and commit.
 
-**Already running v1.0.0 through v1.0.6?** Leave the existing installation in place. After publication, use the [one-time launcher replacement](LOCAL-APPLIANCE.md#one-time-launcher-bootstrap-for-v100v104). Keep protection off during maintenance and verify receiver readiness and utility power before considering rearming. A controller configured for signed-only updates requires the signed procedure in that guide.
+**Already running UPS Control?** Leave the existing installation in place. After publication, use the [one-time launcher replacement](LOCAL-APPLIANCE.md#one-time-launcher-bootstrap-for-v100v104). Keep protection off during maintenance and verify receiver readiness and utility power before considering rearming. A controller configured for signed-only updates requires the signed procedure in that guide.
 
 ## Fresh installation — copy and paste
 
 Use a fresh dedicated Debian 13 VM or physical PC with a normal sudo administrator, trusted console and temporary internet access. Do not use a Proxmox host or container. Take a snapshot or backup first. A physical PC requires an additional DEDICATED confirmation in the installer.
 
-The following block selects the approved v1.0.7 commit after publication, requires its successful push regression, obtains its installer and SHA-256 manifest from that same immutable revision, and runs the verified installer. This trusts GitHub and repository maintainers; it is not an independent signature.
+The following block selects the latest compatible approved production commit, requires its successful push regression, obtains its installer and SHA-256 manifest from that same immutable revision, and runs the verified installer. This trusts GitHub and repository maintainers; it is not an independent signature.
 
 ```bash
 clear
@@ -38,13 +38,17 @@ clear
 import json,re,sys
 d=json.load(open(sys.argv[1]))
 s=d.get("commit","")
-if d.get("version")!="1.0.7" or not re.fullmatch(r"[a-f0-9]{40}",s):
-    sys.exit("No approved v1.0.7 release")
+v=d.get("version","")
+if not isinstance(v,str) or not re.fullmatch(r"1\.0\.(0|[1-9][0-9]?)",v) or not re.fullmatch(r"[a-f0-9]{40}",s):
+    sys.exit("No compatible approved production release")
+anchors=([f"0.3.{i}" for i in range(2,6)]+[f"0.4.{i}" for i in range(11)]+
+         [f"0.5.{i}" for i in range(5)]+[f"1.0.{i}" for i in range(int(v[4:])+1)])
+if len(anchors)>100 or d.get("migrations")!=anchors: sys.exit("Invalid migration history")
 if type(d.get("run_id")) is not int or d["run_id"] <= 0: sys.exit("Invalid regression run")
-print(s,d["run_id"])
+print(s,d["run_id"],v)
 PY
 )
-    read -r PVEUPS_COMMIT run_id <<< "$identity"
+    read -r PVEUPS_COMMIT run_id target_version <<< "$identity"
     export PVEUPS_COMMIT
     curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 60 \
         "https://api.github.com/repos/$REPO/actions/workflows/lab-regression.yml/runs?branch=main&event=push&head_sha=$PVEUPS_COMMIT&per_page=20" -o "$WORK/ci.json"
@@ -61,6 +65,21 @@ if not (r.get("id")==int(sys.argv[4]) and r.get("repository",{}).get("full_name"
         and r.get("status")=="completed" and r.get("conclusion")=="success"):
     sys.exit("Exact-main regression not successful. Installation stopped.")
 PY
+    if (( ${target_version##*.} >= 7 )); then
+        curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 60 \
+            "https://api.github.com/repos/$REPO/actions/workflows/security.yml/runs?branch=main&event=push&head_sha=$PVEUPS_COMMIT&per_page=20" -o "$WORK/security.json"
+        python3 -I - "$WORK/security.json" "$PVEUPS_COMMIT" "$REPO" <<'PYSEC'
+import json,sys
+runs=[r for r in json.load(open(sys.argv[1])).get("workflow_runs",[])
+      if r.get("head_sha")==sys.argv[2] and r.get("head_branch")=="main"
+      and r.get("event")=="push" and type(r.get("id")) is int and r["id"]>0
+      and r.get("name")=="PVEUPS security checks" and r.get("path")==".github/workflows/security.yml"
+      and r.get("repository",{}).get("full_name")==sys.argv[3]]
+if not runs: sys.exit("No exact-main security receipt.")
+r=max(runs,key=lambda r:r["id"])
+if r.get("status")!="completed" or r.get("conclusion")!="success": sys.exit("Exact-main security check not successful.")
+PYSEC
+    fi
     for file in SHA256SUMS pveups-install.sh; do
         curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 120 \
             "https://raw.githubusercontent.com/$REPO/$PVEUPS_COMMIT/$file" -o "$WORK/$file"
@@ -84,7 +103,7 @@ Open the printed HTTPS URL on port 8443 and compare the certificate SHA-256 fing
 
 ### Check the installed version
 
-The fresh installer installs v1.0.7 directly and configures the single Production updater without a channel preference file. It does not install 0.5.4 first or silently retain an incompatible home-directory launcher. Protection starts off. The candidate does not advance the production channel; use only after publication.
+The fresh installer installs the approved version directly and configures the single Production updater without a channel preference file. It does not install 0.5.4 first or silently retain an incompatible home-directory launcher. Protection starts off. The candidate does not advance the production channel; use only after publication.
 
 From the normal controller administrator account, with console access and protection off:
 
@@ -97,7 +116,7 @@ The updater refuses pending/failed exact-main CI. Check the resulting revision a
 
 ### Dedicated physical controller
 
-The same verified installer supports a dedicated Debian 13 physical PC with explicit local confirmation. Alternatively transfer the approved, CI-verified v1.0.7 source checkout privately, verify its SHA256SUMS and run `bash pveups-install.sh install` as the normal sudo administrator. Never run the controller installer on Proxmox or inside an LXC. Keep the controller, UPS management interfaces and switches powered until shutdown completes.
+The same verified installer supports a dedicated Debian 13 physical PC with explicit local confirmation. Alternatively transfer the approved, CI-verified production source checkout privately, verify its SHA256SUMS and run `bash pveups-install.sh install` as the normal sudo administrator. Never run the controller installer on Proxmox or inside an LXC. Keep the controller, UPS management interfaces and switches powered until shutdown completes.
 
 ### Management access
 

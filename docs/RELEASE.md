@@ -17,7 +17,17 @@ The trusted main workflow `auto-publish.yml` reconciles production after the mai
 
 Ask the repository-connected chat to implement and test a change on a branch, open a PR, watch required checks and merge the exact tested head when authorized. For a production release, request the next sequential version in the application PR and leave the live channel unchanged. Same-version changes do not publish. Keep the installer banner, dashboard installed label and changelog heading consistent with the controller version. Verify the migration and launcher support the new target.
 
-After merge, monitor both main runs and automatic publication. The publication PR may wait for the next scheduled run after its own regression passes. Check the publication merge regression and subsequent audit before reporting success. Verify fresh installer and PowerShell discovery and the previous standard dashboard verifier against the live channel. Report any tests that require equipment separately. Controller updates remain operator initiated.
+After merge, monitor exact-main regression, UI and security checks and automatic publication. The trusted main reconciler also wakes on completed regression of its auto-publish branch; scheduled reconciliation remains the fallback. Check the publication merge regression and subsequent audit before reporting success. Verify fresh installer and PowerShell discovery and the previous standard dashboard verifier against the live channel. Report any tests that require equipment separately. Controller updates remain operator initiated.
+
+### Single-command version preparation
+
+On a feature branch after the preceding release has been published and incorporated:
+
+```bash
+python3 tools/prepare-release.py --summary "Describe this PR"
+```
+
+The tool increments the patch version, aligns controller, website, installer and README, adds a changelog entry and regenerates source bundles and SHA-256 pins. It refuses to prepare another version while the previous release is unpublished. Review and commit the output; protected merge, exact-head checks, independent review and automatic publication remain required. Do not edit the production pin manually. The current schema family remains bounded; future incompatible schemas need explicit migration design.
 
 ### Initial setup (owner)
 

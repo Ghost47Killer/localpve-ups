@@ -20,6 +20,11 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(next_release["migrations"][-3:], ["1.0.5", "1.0.6", "1.0.7"])
         self.assertEqual(out["migrations"][-1], "1.0.6")
         self.assertTrue(p.security_required("1.0.7"))
+        for patch_version in range(8, 80):
+            next_release = p.next_pin(next_release, f"1.0.{patch_version}", "c"*40, 125)
+        self.assertEqual(next_release["migrations"][-1], "1.0.79")
+        with self.assertRaises(RuntimeError):
+            p.next_pin(next_release, "1.0.80", "d"*40, 126)
         for v in ["1.0.4", "1.0.5", "1.0.7", "1.1.0", "1.0.06"]:
             with self.subTest(v=v), self.assertRaises(RuntimeError):
                 p.next_pin(old, v, "a"*40, 123)

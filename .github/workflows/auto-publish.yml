@@ -3,7 +3,7 @@ on:
   workflow_run:
     workflows: ["PVEUPS regression checks", "PVEUPS UI theme checks", "PVEUPS security checks"]
     types: [completed]
-    branches: [main]
+    branches: [main, 'auto-publish/v*']
   schedule:
     - cron: '17,47 * * * *'
   workflow_dispatch:
@@ -24,7 +24,7 @@ jobs:
           persist-credentials: false
       - name: Reconcile approved standard production publication
         env:
-          PUBLICATION_AUDIT_SHA: ${{ github.event.workflow_run.name == 'PVEUPS regression checks' && github.event.workflow_run.head_sha || '' }}
+          PUBLICATION_AUDIT_SHA: ${{ github.event.workflow_run.name == 'PVEUPS regression checks' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_sha || '' }}
           GH_TOKEN: ${{ secrets.PVEUPS_RELEASE_TOKEN }}
         run: |
           if [[ -z "$GH_TOKEN" ]]; then
