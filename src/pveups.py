@@ -1555,7 +1555,7 @@ def live_dispatch(c, deliver_one=deliver):
     def target(n):
         journal = c.get("_journal")
         deadline = c.get("_poweroff_deadline")
-        refresh = None
+        refresh = c.get("_poweroff_refresh")
         if c.get("_native_battery_limit") and deadline is not None:
             deadline, refresh = native_runtime_deadline(c, n, deadline)
         if deliver_one is not deliver:
@@ -2125,7 +2125,17 @@ def coordinated_dispatch(c, name, nodes, readings=()):
     power_end = final_dispatch_deadline(start, end, runtime_monotonic(), emergency=not complete)
     if stage_end is not None:
         power_end = min(power_end, stage_end)
-    results = live_dispatch(dict(c, nodes=nodes, _poweroff_deadline=power_end))
+    final_config = dict(c, nodes=nodes, _poweroff_deadline=power_end)
+    if complete and auth is not None:
+        # Final readiness can consume up to three SSH probes. A newer
+        # group-wide battery estimate must still constrain the final send.
+        # Each bounded_delivery retains the tightest observed cutoff.
+        # Preserve the separate expressly authorized emergency fallback.
+        def refresh_poweroff_deadline():
+            cutoff = latest_battery_cutoff(c, nodes, reserve)
+            return power_end if cutoff is None else min(power_end, cutoff)
+        final_config["_poweroff_refresh"] = refresh_poweroff_deadline
+    results = live_dispatch(final_config)
     if not complete:
         results = [(a, "NATIVE DEADLINE FALLBACK — " + result) for a, result in results]
     return results
@@ -2580,7 +2590,13 @@ def coordinator_recover(config, readings, clock, epoch, sample_started=None, blo
     This releases same-outage suppression, not unresolved evidence. Enrollment
     and both old/current feed dependencies must still match or recover.
     """
-    by_address=dict(readings)
+    # Both armed and disarmed monitor paths use this recovery authority.
+    # A delayed collection must break continuity, not establish utility
+    # recovery merely because its final response was successful.
+    fresh = (sample_started is None or
+             (type(sample_started) in (int, float) and math.isfinite(sample_started)
+              and 0 <= clock - sample_started <= max(25, config.get("poll", 5) * 3 + 10)))
+    by_address = dict(readings) if fresh else {}
     boot=coordinator_boot()
     for n in config.get("nodes",[]):
         r=coordinator_read(n["ip"])
@@ -2605,7 +2621,7 @@ def coordinator_recover(config, readings, clock, epoch, sample_started=None, blo
                 # A sample that began before orphan classification is not recovery evidence.
                 if sample_started is not None:
                     continue
-            if sample_started is not None and r["boot_id"]==boot and sample_started <= r["completed_mono"]:
+            if fresh and sample_started is not None and r["boot_id"]==boot and sample_started <= r["completed_mono"]:
                 continue
             # A crash after intent is ambiguous, but verified fresh utility
             # establishes a new outage boundary; its evidence remains on disk.
@@ -2859,6 +2875,13 @@ def legacy_manual_candidates(addresses):
         result = scan_legacy_manual_candidates(addresses)
         if generation.fd is not None and generation.changed():
             fail("Legacy manual evidence changed during reconciliation; retry after it is stable.")
+    # Definite non-deliveries cannot seed a legacy latch. Treat a scan
+    # containing only those outcomes as negative, without discarding any
+    # accepted, uncertain, unknown or otherwise non-definite evidence.
+    # Reuse is still guarded by the same filesystem generation and leases.
+    result = {address: [item for item in entries
+                        if item[2].get("state") not in COORDINATOR_DEFINITE]
+              for address, entries in result.items()}
     if generation.fd is not None:
         if len(generation.clean) + len(result) > 64:
             generation.clean.clear()
@@ -3529,10 +3552,16 @@ def operation_reconcile(path):
     retained; all other unfinished targets become explicitly uncertain.
     """
     record=operation_read(path)
-    if record.get("status")!="running" or operation_active(record):
-        return record
     identity=record.get("id")
     operation_owner_path(identity)
+    # Bind an archived journal to its filename before consulting its owner
+    # lease or rewriting any evidence, including terminal records.
+    if path.name not in ("manual-operation.json",
+                         "manual-operation-"+identity+".json",
+                         "automatic-operation-"+identity+".json"):
+        fail("Operation journal identity differs; evidence preserved.")
+    if record.get("status")!="running" or operation_active(record):
+        return record
     nodes=record.get("nodes")
     if not isinstance(nodes,dict) or not nodes or any(not isinstance(n,dict) for n in nodes.values()):
         fail("Invalid orphan operation inventory.")
