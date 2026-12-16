@@ -29,3 +29,5 @@ MS-03 continuation: retired v2 privilege removal candidate with a durable exact-
 MS-03 continuation: retired receiver account/group and exact forced-shell removal candidate, with resumable identity-bound plan and old-UID drain. Retains root-owned enrollment tombstone to block legacy v1 re-enrollment; all request and migration evidence preserved. Fresh v2 enrollment still pending. Prior NUT/privilege-removal push regression 49681755104 passed. No live changes.
 
 MS-03 continuation: host-only fresh v2 staging candidate binds retired identity, fresh controller key and enrollment, exact removal receipts and unchanged resolved request ledger; recreates restricted account and reviewed artifacts without publishing an authorized key. Controller handoff, activation/abort and repeated lifecycle generations remain pending. No live changes.
+
+Parallel UI-01 main changes at 64724678 integrated without overwriting lifecycle work. Restored consistency of the embedded fresh-installer web source pin with the updated web bytes and manifest (main run 49683169736 failed at that pin). No change to approved channel or main. Previous account-removal regression 49682818180 passed.
