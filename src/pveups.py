@@ -5014,6 +5014,26 @@ def rollback_install(files, units, dirs, forwarding):
     sp.run(["systemctl", "daemon-reload"])
 
 
+def local_output_watts(u, reader=None):
+    """Optional RFC 1628 true output watts; never used for shutdown decisions.
+
+    Sum only a complete, bounded set of output lines. An unsupported or
+    incomplete measurement is absent, not zero or estimated from load.
+    """
+    reader = snmp if reader is None else reader
+    try:
+        counts = reader(u, [PREFIX + "4.3.0"])
+        if len(counts) != 1 or type(counts[0]) is not int or not 1 <= counts[0] <= 3:
+            return None
+        count = counts[0]
+        values = reader(u, [PREFIX + "4.4.1.4." + str(i) for i in range(1, count + 1)])
+        if len(values) != count or any(type(v) is not int or not 0 <= v <= 10000000 for v in values):
+            return None
+        return sum(values)
+    except Exception:
+        return None
+
+
 def local_read_metrics(u):
     metrics = {}
     driver=ups_driver(u)
@@ -5027,6 +5047,9 @@ def local_read_metrics(u):
                 metrics[name] = values[0]//scale
         except Exception:
             pass
+    watts = local_output_watts(u)
+    if watts is not None:
+        metrics["output_watts"] = watts
     return metrics
 
 
@@ -5522,6 +5545,26 @@ def selftest():
                         self.assertEqual(path.stat().st_mode & 0o777, mode)
                 finally:
                     os.umask(previous)
+
+        def test_optional_output_watts(self):
+            def measure(replies):
+                it = iter(replies)
+                calls = []
+                def reader(u, oids):
+                    calls.append(oids)
+                    value = next(it)
+                    if isinstance(value, Exception):
+                        raise value
+                    return value
+                return local_output_watts({}, reader), calls
+            value, calls = measure([[1], [172]])
+            self.assertEqual(value, 172)
+            self.assertEqual(calls, [[PREFIX + "4.3.0"], [PREFIX + "4.4.1.4.1"]])
+            self.assertEqual(measure([[3], [100, 200, 300]])[0], 600)
+            self.assertEqual(measure([[1], [0]])[0], 0)
+            for replies in ([[0]], [[4]], [[True]], [[3], [100, 200]], [[1], [4294967295]],
+                            [[1], [-1]], [[1], [False]], [RuntimeError("unsupported")]):
+                self.assertIsNone(measure(replies)[0])
 
         def test_snmp_token(self):
             for v in ('a# b"c\\d', " leading trailing ", "!$%^&*()"):
