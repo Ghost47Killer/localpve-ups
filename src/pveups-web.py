@@ -3691,7 +3691,7 @@ def ups_form(csrf, u=None, version="3"):
         + select(
             "auth",
             "Authentication",
-            [(k, k) for k in ["SHA-256", "SHA", "MD5"]],
+            [("SHA-256", "SHA-256"), ("SHA", "SHA"), ("MD5", "MD5 (Legacy)")],
             u.get("auth", "SHA-256"),
         )
         + secret("authpass", "Authentication passphrase")
@@ -3700,7 +3700,7 @@ def ups_form(csrf, u=None, version="3"):
         select(
             "privacy",
             "Privacy encryption",
-            [("AES", "AES-128"), ("DES", "DES")],
+            [("AES", "AES-128"), ("DES", "DES (Legacy)")],
             u.get("privacy", "AES"),
         )
         + secret("privpass", "Privacy passphrase")

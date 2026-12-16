@@ -588,6 +588,22 @@ def verify_ssh_policy(lines):
         fail("Custom SSH AcceptEnv policy requires review.")
 
 
+def sudo_listing_matches(listing):
+    # sudo -l may escape '=' when rendering command arguments. Accept only
+    # the known alternate spelling, not general unescaping or wider grants.
+    commands = listing.split("may run the following commands", 1)
+    if len(commands) != 2:
+        return False
+    body = commands[1].split(":", 1)[-1].strip()
+    if not body.startswith("(root) NOPASSWD:"):
+        return False
+    actual = [re.sub(r"^\(root\)\s+NOPASSWD:\s*", "", x.strip())
+              for x in re.split(r",\s*|\n\s*", body)]
+    escaped = SUDO_COMMANDS.copy()
+    escaped[1] = escaped[1].replace("=", r"\=")
+    return actual == SUDO_COMMANDS or actual == escaped
+
+
 def host_verify(src):
     run(["sshd", "-t"])
     verify_ssh_policy(capture(["sshd", "-T", "-C", f"user={HOST},host={src},addr={src}"]).splitlines())
@@ -618,12 +634,7 @@ def host_verify(src):
     run(["visudo", "-c"])
     listing = capture(["sudo", "-l", "-U", HOST])
     say(listing)
-    commands = listing.split("may run the following commands", 1)
-    if (
-        len(commands) != 2
-        or not commands[1].split(":", 1)[-1].strip().startswith("(root) NOPASSWD:")
-        or [re.sub(r"^\(root\)\s+NOPASSWD:\s*", "", x.strip()) for x in re.split(r",\s*|\n\s*", commands[1].split(":", 1)[-1].strip())] != SUDO_COMMANDS
-    ):
+    if not sudo_listing_matches(listing):
         fail("Unexpected effective sudo permissions; refusing setup.")
     for command in SUDO_COMMANDS:
         capture(["sudo", "-l", "-U", HOST, "--", *command.split()])
@@ -918,6 +929,7 @@ ARM=Path('/run/pveups-host-armed')
         keyline,
         put,
         verify_ssh_policy,
+        sudo_listing_matches,
         host_verify,
         ensure_host_sudo,
         show_host_identity,

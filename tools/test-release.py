@@ -166,6 +166,45 @@ class Release(unittest.TestCase):
             )
         w.cmd.assert_not_called()
 
+    def test_enrollment_sudo_listing_escaped_equals(self):
+        header = ("Matching Defaults entries for pveups on test03:\n"
+                  "    env_reset, use_pty\n\n"
+                  "User pveups may run the following commands on test03:\n    ")
+        expected = c.SUDO_COMMANDS.copy()
+        escaped = expected.copy()
+        escaped[1] = escaped[1].replace("=", r"\=")
+        # The Release fixture mocks keyline; the script generator inspects real functions.
+        fresh = module("src/pveups")
+        payload = fresh.enrollment_text("192.0.2.6", "192.0.2.2", "ssh-ed25519 TESTKEY")
+        embedded = payload.split("<<'PVEUPS_HOST_PY'\n", 1)[1].split("\nPVEUPS_HOST_PY", 1)[0]
+        namespace = {"__name__": "enrollment_test"}
+        exec(compile(embedded, "enroll.py", "exec"), namespace)
+        for matches in (c.sudo_listing_matches, namespace["sudo_listing_matches"]):
+            for commands in (expected, escaped):
+                self.assertTrue(matches(header + "(root) NOPASSWD: " + ", ".join(commands)))
+                self.assertTrue(matches(header + "\n    ".join("(root) NOPASSWD: " + x for x in commands)))
+                for altered in (
+                    commands + ["/bin/sh"],
+                    commands + ["ALL"],
+                    commands[:-1],
+                    ["/usr/bin/systemctl poweroff --force"] + commands[1:],
+                    ["/usr/bin/systemctl reboot"] + commands[1:],
+                    [commands[0], commands[1].replace("--force-stop 0", "--force-stop 1")] + commands[2:],
+                ):
+                    self.assertFalse(matches(header + "(root) NOPASSWD: " + ", ".join(altered)))
+                self.assertFalse(matches(header + "(ALL) NOPASSWD: " + ", ".join(commands)))
+                self.assertFalse(matches(header + "(root) PASSWD: " + ", ".join(commands)))
+                self.assertFalse(matches(header + "(root) NOPASSWD: " + ", ".join(commands[:-1]) +
+                                         "\n    (root) PASSWD: " + commands[-1]))
+            self.assertFalse(matches("unexpected output"))
+
+    def test_legacy_snmp_option_labels_keep_protocol_values(self):
+        html = w.ups_form("TOKEN", ups)
+        self.assertIn('<option value="MD5" selected>MD5 (Legacy)</option>', html)
+        self.assertIn('<option value="DES" selected>DES (Legacy)</option>', html)
+        saved = w.ups_from_form(self.d, ups)
+        self.assertEqual((saved["auth"], saved["privacy"]), ("MD5", "DES"))
+
     def test_profiles(self):
         for level in ("authPriv", "authNoPriv", "noAuthNoPriv"):
             u = w.ups_from_form(self.d, dict(ups, level=level, port="1161"))
