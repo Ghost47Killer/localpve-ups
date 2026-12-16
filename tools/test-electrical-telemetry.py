@@ -70,5 +70,60 @@ class ElectricalTests(unittest.TestCase):
             agg(["a","b"],{"a":100})
 
 
+    def test_electrical_history_generation_gaps_and_retention(self):
+        import tempfile
+        from pathlib import Path
+        a="192.0.2.20"
+        g,h="a"*32,"b"*32
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/"electrical.sqlite3"
+            store=m["ElectricalHistory"](p)
+            try:
+                self.assertEqual(store.submit(100,g,{a:100}),1)
+                self.assertEqual(store.submit(101,g,{a:900}),0)
+                self.assertEqual(store.submit(130,g,{a:300}),1)
+                self.assertEqual(store.submit(160,h,{a:400}),1)
+                self.assertEqual(store.submit(190,g,{a:200}),1)
+                self.assertEqual(store.submit(220,g,{a:None}),1)
+                result=store.summary(a,g,100,220)
+                self.assertEqual(result["covered_seconds"],30)
+                self.assertAlmostEqual(result["output_kwh"],6000/3600000)
+                with self.assertRaises(ValueError):
+                    store.submit(219,g,{a:10})
+                with self.assertRaises(ValueError):
+                    store.submit(250,"unknown",{a:10})
+                later=220+m["ELECTRICAL_RETENTION"]+1
+                self.assertEqual(store.submit(later,g,{a:0}),1)
+                self.assertEqual(store.db.execute("SELECT COUNT(*) FROM electrical_samples").fetchone()[0],1)
+                self.assertIsNone(store.summary(a,g,100,220)["output_kwh"])
+            finally:
+                store.close()
+            reopened=m["ElectricalHistory"](p)
+            try:
+                self.assertEqual(reopened.db.execute("SELECT watts FROM electrical_samples").fetchone()[0],0)
+            finally:
+                reopened.close()
+
+    def test_electrical_history_refuses_symlink_and_oversized_inventory(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/"electrical.sqlite3"
+            target=Path(tmp)/"unrelated"
+            target.write_text("preserve")
+            p.symlink_to(target)
+            with self.assertRaises(ValueError):
+                m["ElectricalHistory"](p)
+            self.assertEqual(target.read_text(),"preserve")
+            p.unlink()
+            store=m["ElectricalHistory"](p)
+            try:
+                with self.assertRaises(ValueError):
+                    store.submit(100,"a"*32,{"192.0.2."+str(i):100 for i in range(1,22)})
+                self.assertEqual(store.db.execute("SELECT COUNT(*) FROM electrical_samples").fetchone()[0],0)
+            finally:
+                store.close()
+
+
 if __name__=="__main__":
     unittest.main()
