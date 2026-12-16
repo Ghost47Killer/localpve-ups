@@ -137,7 +137,8 @@ def discover_candidate(verifier, current, public_key, fetch, progress=lambda _: 
     if version_tuple(meta["version"]) < version_tuple(current["version"]):
         raise ValueError("Refusing a signed version downgrade.")
     main = head("main")
-    ancestor(commit, main)
+    if commit != main:
+        raise ValueError("Current main has no matching owner-signed release. Do not install an older candidate.")
     ancestor(current["commit"], commit)
     ci = obj("ci", str(run))
     verifier["verify_ci_record"](ci, commit, run)
@@ -158,6 +159,8 @@ def discover_candidate(verifier, current, public_key, fetch, progress=lambda _: 
         if hashlib.sha256(raw).hexdigest() != meta["payloads"][name]:
             raise ValueError("Signed release payload hash mismatch.")
         files[name] = raw
+    if head("main") != commit:
+        raise ValueError("Main changed during release verification. Retry.")
     progress("verified")
     return meta, ci, files
 

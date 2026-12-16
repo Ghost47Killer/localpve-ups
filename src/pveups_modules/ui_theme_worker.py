@@ -3,8 +3,8 @@ UI_FETCH_USER = "pveups-ui-fetch"
 UI_FETCH_UNIT = "pveups-ui-theme-update.service"
 UI_FETCH_TAG = "pveups-ui-theme-fetch-v1"
 UI_FETCH_SETS = {"ui_theme_dns", "ui_theme_https"}
-UI_FETCH_STATES = {"idle", "queued", "checking", "downloading", "verifying", "installing", "applied", "unchanged", "failed"}
-UI_FETCH_PENDING = {"queued", "checking", "downloading", "verifying", "installing"}
+UI_FETCH_PENDING = {"queued", "checking", "downloading", "verifying", "backing_up", "installing", "validating", "rolling_back"}
+UI_FETCH_STATES = UI_FETCH_PENDING | {"idle", "applied", "unchanged", "rolled_back", "failed"}
 UI_FETCH_UNIT_TEXT = """[Unit]
 Description=UPS Control development theme update
 After=network-online.target pveups-firewall.service
@@ -83,6 +83,8 @@ def ui_update_guard():
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
         fail("Unsafe web configuration directory.")
     ui_update_read(LIB / "pveups-web.py", 4 * 1024 * 1024)
+    if os.path.lexists(WCFG / ".ui-theme-pending.json"):
+        fail("Previous UI update requires recovery; inspect the trusted console.")
 
 
 def ui_update_identity():
@@ -173,11 +175,11 @@ def provision_ui_update():
 
 
 def request_ui_update(d, f):
-    if (set(f) != {"revision", "current", "confirm"} or not d.get("revision")
-            or f["revision"] != d["revision"] or f["confirm"] != "yes"):
-        fail("Confirm the UI update from the latest dashboard.")
-    if not check_password(f["current"], auth_record()):
-        fail("Current administrator password required.")
+    # The authenticated, CSRF-protected admin session and restricted web
+    # broker socket authorize bounded theme data only. Application updates
+    # retain their independent password and confirmation requirements.
+    if set(f) != {"revision"} or not d.get("revision") or f["revision"] != d["revision"]:
+        fail("Refresh the dashboard before updating the UI.")
     ui_update_guard()
     ui_update_unit_ok()
     state = ui_update_status()["state"]
@@ -309,7 +311,101 @@ def ui_update_verified(fetch, phase):
     if checksum is None or checksum[1].decode() != digest:
         fail("UI payload checksum mismatch.")
     ui_theme_css(raw)
+    latest = json.loads(fetch("head", 8192))
+    if latest.get("ref") != "refs/heads/main" or latest.get("object", {}).get("sha") != sha:
+        fail("Main changed while checking for UI updates. Retry.")
     return sha, digest, raw, r["id"]
+
+
+def ui_update_sync_directory():
+    fd = os.open(WCFG, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def ui_update_restore(path=None):
+    """Restore only bounded theme data from a private, fixed recovery journal."""
+    path = path or WCFG / ".ui-theme-pending.json"
+    journal = json.loads(ui_update_read(path, 32768, 0o600))
+    if (not isinstance(journal, dict) or set(journal) != {"before", "installed", "digest"}
+            or journal["before"] is not None and not isinstance(journal["before"], str)
+            or not isinstance(journal["installed"], str) or not isinstance(journal["digest"], str)
+            or not re.fullmatch(r"(?:[0-9a-f]{40})?", journal["installed"])
+            or not re.fullmatch(r"(?:[0-9a-f]{64})?", journal["digest"])
+            or bool(journal["installed"]) != bool(journal["digest"])):
+        fail("Invalid UI recovery journal.")
+    before = journal["before"]
+    if before is not None:
+        raw = before.encode("utf-8")
+        if len(raw) > 4096:
+            fail("Invalid UI recovery data.")
+        ui_theme_css(raw)
+        if journal["digest"] and hashlib.sha256(raw).hexdigest() != journal["digest"]:
+            fail("UI recovery digest differs.")
+    elif journal["installed"]:
+        fail("Missing UI recovery data.")
+    ui_update_record("rolling_back")
+    target = WCFG / "ui-theme.json"
+    if before is None:
+        if os.path.lexists(target):
+            ui_update_read(target, 4096, 0o644)
+            target.unlink()
+            ui_update_sync_directory()
+        if os.path.lexists(target):
+            fail("UI rollback could not restore built-in theme.")
+    else:
+        core().put(target, before, 0o644)
+        if ui_update_read(target, 4096, 0o644) != before.encode("utf-8"):
+            fail("UI rollback readback differs.")
+    ui_update_record("rolled_back", installed=journal["installed"], digest=journal["digest"])
+    pending = WCFG / ".ui-theme-pending.json"
+    if os.path.lexists(pending):
+        pending.unlink()
+        ui_update_sync_directory()
+
+
+def ui_update_apply(sha, digest, raw, run):
+    """Called with the installer and broker locks held and egress removed."""
+    target = WCFG / "ui-theme.json"
+    pending = WCFG / ".ui-theme-pending.json"
+    previous = WCFG / ".ui-theme-previous.json"
+    if os.path.lexists(pending):
+        fail("Previous UI update requires recovery.")
+    ui_theme_css(raw)
+    if hashlib.sha256(raw).hexdigest() != digest:
+        fail("Theme changed before installation.")
+    before = ui_update_read(target, 4096, 0o644) if os.path.lexists(target) else None
+    if before == raw:
+        ui_update_record("unchanged", available=sha, installed=sha, digest=digest, run=run)
+        return
+    if before is not None:
+        ui_theme_css(before)
+    status = ui_update_status()
+    journal = json.dumps(dict(before=before.decode("utf-8") if before is not None else None,
+                              installed=status["installed"], digest=status["digest"]), sort_keys=True) + "\n"
+    ui_update_record("backing_up")
+    # Keep one private recovery snapshot. The separate pending journal is a
+    # durable fence for interrupted writes; neither contains credentials.
+    core().put(previous, journal, 0o600)
+    core().put(pending, journal, 0o600)
+    try:
+        ui_update_record("installing")
+        core().put(target, raw.decode("utf-8"), 0o644)
+        ui_update_record("validating")
+        actual = ui_update_read(target, 4096, 0o644)
+        if actual != raw:
+            fail("Installed theme readback differs.")
+        ui_theme_css(actual)
+        ui_update_record("applied", available=sha, installed=sha, digest=digest, run=run)
+        pending.unlink()
+        ui_update_sync_directory()
+    except BaseException:
+        # If the final unlink succeeded but its directory fsync failed, the
+        # retained snapshot still contains this transaction's old bytes.
+        ui_update_restore(pending if os.path.lexists(pending) else previous)
+        raise
 
 
 def run_ui_update():
@@ -336,17 +432,10 @@ def run_ui_update():
             with ui_update_lock("/run/pveups-web-broker.lock"):
                 ui_update_cleanup_rules()
                 ui_update_guard()
-                ui_update_record("installing")
-                target = WCFG / "ui-theme.json"
-                before = ui_update_read(target, 4096, 0o644) if os.path.lexists(target) else None
-                if before != raw:
-                    c.put(target, raw.decode("utf-8"), 0o644)
-                if ui_update_read(target, 4096, 0o644) != raw:
-                    fail("Installed theme readback differs.")
-                ui_update_record("unchanged" if before == raw else "applied",
-                                 available=sha, installed=sha, digest=digest, run=run)
+                ui_update_apply(sha, digest, raw, run)
         except Exception:
-            ui_update_record("failed")
+            if ui_update_status()["state"] != "rolled_back":
+                ui_update_record("failed")
             raise
 
 
@@ -359,5 +448,14 @@ def finish_ui_update():
     try:
         ui_update_cleanup_rules()
     finally:
-        if ui_update_status()["state"] in UI_FETCH_PENDING:
-            ui_update_record("failed")
+        # The fixed stop-post service also runs after worker interruption.
+        # Serialize recovery with every application/installer writer.
+        with ui_update_lock(LIB, wait=3, directory=True), ui_update_lock("/run/pveups-install.lock", wait=3), ui_update_lock("/run/pveups-web-broker.lock", wait=3):
+            if os.path.lexists(WCFG / ".ui-theme-pending.json"):
+                try:
+                    ui_update_restore()
+                except Exception:
+                    ui_update_record("failed")
+                    raise
+            elif ui_update_status()["state"] in UI_FETCH_PENDING:
+                ui_update_record("failed")

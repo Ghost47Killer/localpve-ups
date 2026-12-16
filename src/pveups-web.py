@@ -1091,8 +1091,8 @@ UI_FETCH_USER = "pveups-ui-fetch"
 UI_FETCH_UNIT = "pveups-ui-theme-update.service"
 UI_FETCH_TAG = "pveups-ui-theme-fetch-v1"
 UI_FETCH_SETS = {"ui_theme_dns", "ui_theme_https"}
-UI_FETCH_STATES = {"idle", "queued", "checking", "downloading", "verifying", "installing", "applied", "unchanged", "failed"}
-UI_FETCH_PENDING = {"queued", "checking", "downloading", "verifying", "installing"}
+UI_FETCH_PENDING = {"queued", "checking", "downloading", "verifying", "backing_up", "installing", "validating", "rolling_back"}
+UI_FETCH_STATES = UI_FETCH_PENDING | {"idle", "applied", "unchanged", "rolled_back", "failed"}
 UI_FETCH_UNIT_TEXT = """[Unit]
 Description=UPS Control development theme update
 After=network-online.target pveups-firewall.service
@@ -1171,6 +1171,8 @@ def ui_update_guard():
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
         fail("Unsafe web configuration directory.")
     ui_update_read(LIB / "pveups-web.py", 4 * 1024 * 1024)
+    if os.path.lexists(WCFG / ".ui-theme-pending.json"):
+        fail("Previous UI update requires recovery; inspect the trusted console.")
 
 
 def ui_update_identity():
@@ -1261,11 +1263,11 @@ def provision_ui_update():
 
 
 def request_ui_update(d, f):
-    if (set(f) != {"revision", "current", "confirm"} or not d.get("revision")
-            or f["revision"] != d["revision"] or f["confirm"] != "yes"):
-        fail("Confirm the UI update from the latest dashboard.")
-    if not check_password(f["current"], auth_record()):
-        fail("Current administrator password required.")
+    # The authenticated, CSRF-protected admin session and restricted web
+    # broker socket authorize bounded theme data only. Application updates
+    # retain their independent password and confirmation requirements.
+    if set(f) != {"revision"} or not d.get("revision") or f["revision"] != d["revision"]:
+        fail("Refresh the dashboard before updating the UI.")
     ui_update_guard()
     ui_update_unit_ok()
     state = ui_update_status()["state"]
@@ -1397,7 +1399,101 @@ def ui_update_verified(fetch, phase):
     if checksum is None or checksum[1].decode() != digest:
         fail("UI payload checksum mismatch.")
     ui_theme_css(raw)
+    latest = json.loads(fetch("head", 8192))
+    if latest.get("ref") != "refs/heads/main" or latest.get("object", {}).get("sha") != sha:
+        fail("Main changed while checking for UI updates. Retry.")
     return sha, digest, raw, r["id"]
+
+
+def ui_update_sync_directory():
+    fd = os.open(WCFG, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def ui_update_restore(path=None):
+    """Restore only bounded theme data from a private, fixed recovery journal."""
+    path = path or WCFG / ".ui-theme-pending.json"
+    journal = json.loads(ui_update_read(path, 32768, 0o600))
+    if (not isinstance(journal, dict) or set(journal) != {"before", "installed", "digest"}
+            or journal["before"] is not None and not isinstance(journal["before"], str)
+            or not isinstance(journal["installed"], str) or not isinstance(journal["digest"], str)
+            or not re.fullmatch(r"(?:[0-9a-f]{40})?", journal["installed"])
+            or not re.fullmatch(r"(?:[0-9a-f]{64})?", journal["digest"])
+            or bool(journal["installed"]) != bool(journal["digest"])):
+        fail("Invalid UI recovery journal.")
+    before = journal["before"]
+    if before is not None:
+        raw = before.encode("utf-8")
+        if len(raw) > 4096:
+            fail("Invalid UI recovery data.")
+        ui_theme_css(raw)
+        if journal["digest"] and hashlib.sha256(raw).hexdigest() != journal["digest"]:
+            fail("UI recovery digest differs.")
+    elif journal["installed"]:
+        fail("Missing UI recovery data.")
+    ui_update_record("rolling_back")
+    target = WCFG / "ui-theme.json"
+    if before is None:
+        if os.path.lexists(target):
+            ui_update_read(target, 4096, 0o644)
+            target.unlink()
+            ui_update_sync_directory()
+        if os.path.lexists(target):
+            fail("UI rollback could not restore built-in theme.")
+    else:
+        core().put(target, before, 0o644)
+        if ui_update_read(target, 4096, 0o644) != before.encode("utf-8"):
+            fail("UI rollback readback differs.")
+    ui_update_record("rolled_back", installed=journal["installed"], digest=journal["digest"])
+    pending = WCFG / ".ui-theme-pending.json"
+    if os.path.lexists(pending):
+        pending.unlink()
+        ui_update_sync_directory()
+
+
+def ui_update_apply(sha, digest, raw, run):
+    """Called with the installer and broker locks held and egress removed."""
+    target = WCFG / "ui-theme.json"
+    pending = WCFG / ".ui-theme-pending.json"
+    previous = WCFG / ".ui-theme-previous.json"
+    if os.path.lexists(pending):
+        fail("Previous UI update requires recovery.")
+    ui_theme_css(raw)
+    if hashlib.sha256(raw).hexdigest() != digest:
+        fail("Theme changed before installation.")
+    before = ui_update_read(target, 4096, 0o644) if os.path.lexists(target) else None
+    if before == raw:
+        ui_update_record("unchanged", available=sha, installed=sha, digest=digest, run=run)
+        return
+    if before is not None:
+        ui_theme_css(before)
+    status = ui_update_status()
+    journal = json.dumps(dict(before=before.decode("utf-8") if before is not None else None,
+                              installed=status["installed"], digest=status["digest"]), sort_keys=True) + "\n"
+    ui_update_record("backing_up")
+    # Keep one private recovery snapshot. The separate pending journal is a
+    # durable fence for interrupted writes; neither contains credentials.
+    core().put(previous, journal, 0o600)
+    core().put(pending, journal, 0o600)
+    try:
+        ui_update_record("installing")
+        core().put(target, raw.decode("utf-8"), 0o644)
+        ui_update_record("validating")
+        actual = ui_update_read(target, 4096, 0o644)
+        if actual != raw:
+            fail("Installed theme readback differs.")
+        ui_theme_css(actual)
+        ui_update_record("applied", available=sha, installed=sha, digest=digest, run=run)
+        pending.unlink()
+        ui_update_sync_directory()
+    except BaseException:
+        # If the final unlink succeeded but its directory fsync failed, the
+        # retained snapshot still contains this transaction's old bytes.
+        ui_update_restore(pending if os.path.lexists(pending) else previous)
+        raise
 
 
 def run_ui_update():
@@ -1424,17 +1520,10 @@ def run_ui_update():
             with ui_update_lock("/run/pveups-web-broker.lock"):
                 ui_update_cleanup_rules()
                 ui_update_guard()
-                ui_update_record("installing")
-                target = WCFG / "ui-theme.json"
-                before = ui_update_read(target, 4096, 0o644) if os.path.lexists(target) else None
-                if before != raw:
-                    c.put(target, raw.decode("utf-8"), 0o644)
-                if ui_update_read(target, 4096, 0o644) != raw:
-                    fail("Installed theme readback differs.")
-                ui_update_record("unchanged" if before == raw else "applied",
-                                 available=sha, installed=sha, digest=digest, run=run)
+                ui_update_apply(sha, digest, raw, run)
         except Exception:
-            ui_update_record("failed")
+            if ui_update_status()["state"] != "rolled_back":
+                ui_update_record("failed")
             raise
 
 
@@ -1447,8 +1536,17 @@ def finish_ui_update():
     try:
         ui_update_cleanup_rules()
     finally:
-        if ui_update_status()["state"] in UI_FETCH_PENDING:
-            ui_update_record("failed")
+        # The fixed stop-post service also runs after worker interruption.
+        # Serialize recovery with every application/installer writer.
+        with ui_update_lock(LIB, wait=3, directory=True), ui_update_lock("/run/pveups-install.lock", wait=3), ui_update_lock("/run/pveups-web-broker.lock", wait=3):
+            if os.path.lexists(WCFG / ".ui-theme-pending.json"):
+                try:
+                    ui_update_restore()
+                except Exception:
+                    ui_update_record("failed")
+                    raise
+            elif ui_update_status()["state"] in UI_FETCH_PENDING:
+                ui_update_record("failed")
 # END MODULE ui_theme_worker.py
 
 BROWSER_UPDATE_SERVICE = "pveups-browser-update.service"
@@ -3149,6 +3247,106 @@ body.workspace{--sidebar-width:224px;--topbar-height:66px}
 @media(max-width:720px){.workspace .dashboard-secondary{grid-template-columns:minmax(0,1fr)}.workspace .dashboard-primary .ups-card .ups-metrics{gap:8px}.workspace .dashboard-primary .ups-card .stats{padding-left:8px}.workspace .dashboard-primary .ups-card .stats strong{font-size:15px}.workspace>header .right{gap:5px}.workspace>header .right button{padding:5px 6px}}
 @media(max-width:360px){.workspace .dashboard-primary .ups-card .ups-metrics{grid-template-columns:minmax(0,1fr)}.workspace .dashboard-primary .ups-card .stats{border:0;padding:8px 0 0}}
 
+
+/* UI-04: reviewed visual layout. Operational controls remain unchanged. */
+:root{--bg:#0d1521;--panel:#172435;--field:#101c2b;--fg:#e6edf5;--mut:#94a8be;--line:#2b3c51;--accent:#59c8aa;--primary:#187c70;--sidebar-panel:#111c2b;--soft:#18333a}
+:root[data-theme=light]{--bg:#edf2f6;--panel:#fff;--field:#f4f7fa;--fg:#22354b;--mut:#5b7188;--line:#d5dfe9;--accent:#137b63;--primary:#187c70;--sidebar-panel:#f9fbfd;--soft:#e6f3ef}
+body.workspace{--sidebar-width:210px;--topbar-height:59px}
+.workspace>header{background:var(--bg)}
+.workspace>header nav{background:var(--sidebar-panel)}
+.workspace>header nav a{border-radius:8px}
+.workspace>header nav a[aria-current=page]{background:var(--soft)}
+.workspace>main{padding-top:24px}
+.workspace .toolbar{margin-bottom:14px}
+.workspace .summary-grid .tile{padding:14px 16px}
+.workspace .summary-grid .metric{font-variant-numeric:tabular-nums;letter-spacing:-.5px}
+.workspace .dashboard-primary{gap:16px}
+.workspace .dashboard-primary>div>.panelhead,.workspace .dashboard-primary #dashboard-nodes>.panelhead{min-height:32px;margin:0 0 9px;align-items:center}
+.workspace .dashboard-primary .section-links{gap:8px}
+.workspace .dashboard-primary .section-links button{padding:6px 10px;border:1px solid var(--line);border-radius:6px;background:var(--field)}
+.workspace .dashboard-primary .ups-card,.workspace .dashboard-primary .ups-card:only-child{padding:14px 16px;border-radius:10px;container-type:inline-size;min-width:0}
+.workspace .dashboard-primary .ups-card .panelhead:first-child,.workspace .dashboard-primary .ups-card:only-child .panelhead:first-child{display:flex;grid-area:auto;align-items:flex-start;margin:0 0 8px;gap:8px}
+.workspace .dashboard-primary .ups-card .panelhead:first-child h3,.workspace .dashboard-primary .ups-card:only-child .panelhead:first-child h3{font-size:15px;line-height:1.4;margin:0 0 2px}
+.workspace .dashboard-primary .ups-card .panelhead h3 small{font-weight:400}
+.workspace .dashboard-primary .ups-card:only-child .panelhead:first-child .state{margin:0;display:inline-block}
+.workspace .dashboard-primary .ups-card .ups-metrics{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,2fr);gap:14px;align-items:center;border-block:1px solid var(--line);padding:12px 0;margin:10px 0 0}
+.workspace .dashboard-primary .ups-card .battery-meter{min-width:0;grid-area:auto}
+.workspace .dashboard-primary .ups-card .battery-line,.workspace .dashboard-primary .ups-card:only-child .battery-line{grid-area:auto;display:block;margin:0 0 6px}
+.workspace .dashboard-primary .ups-card .battery-line .metric{font-size:27px;line-height:1.2;letter-spacing:-.6px}
+.workspace .dashboard-primary .ups-card progress,.workspace .dashboard-primary .ups-card:only-child progress{grid-area:auto;width:100%;height:6px;margin:0;appearance:none;-webkit-appearance:none;border:0;border-radius:8px;background:var(--line);overflow:hidden}
+.workspace .dashboard-primary .ups-card .stats,.workspace .dashboard-primary .ups-card:only-child .stats{grid-area:auto;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px 12px;align-items:start;margin:0;padding:6px 0 6px 14px;border:0;border-left:1px solid var(--line);min-width:0}
+.workspace .dashboard-primary .ups-card .stats>div{background:none;padding:0;min-width:0}
+.workspace .dashboard-primary .ups-card .stats strong,.workspace .dashboard-primary .ups-card:only-child .stats strong{font-size:17px;line-height:1.3;white-space:nowrap}
+.workspace .dashboard-primary .ups-card .stats .load-bar{height:5px;margin:5px 0 0}
+.workspace .dashboard-primary .ups-card .panelhead:last-child,.workspace .dashboard-primary .ups-card:only-child .panelhead:last-child{grid-area:auto;border:0;margin:0;padding:10px 0 0;align-items:center}
+@container(max-width:580px){.workspace .dashboard-primary .ups-card .stats,.workspace .dashboard-primary .ups-card:only-child .stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@container(max-width:310px){.workspace .dashboard-primary .ups-card .ups-metrics{grid-template-columns:minmax(0,1fr)}.workspace .dashboard-primary .ups-card .stats,.workspace .dashboard-primary .ups-card:only-child .stats{border-left:0;border-top:1px solid var(--line);padding:8px 0 0}}
+.workspace #dashboard-nodes .dashboard-group{margin:0 0 10px;padding:10px 14px;border-radius:10px}
+.workspace #dashboard-nodes .dashboard-group>.panelhead{margin:0 0 5px;align-items:center;gap:6px;flex-wrap:wrap}
+.workspace #dashboard-nodes .dashboard-group h3{margin:0;font-size:14px}
+.workspace #dashboard-nodes .node-list{gap:0}
+.workspace #dashboard-nodes .node-mini{padding:8px 0;gap:8px;min-height:0;line-height:1.3}
+.workspace #dashboard-nodes .node-mini strong{font-size:13px}
+.workspace #dashboard-nodes .node-mini small{font-size:11px}
+.workspace #dashboard-nodes .node-mini>div:first-child{padding-left:23px;position:relative}
+.workspace #dashboard-nodes .node-mini>div:first-child::before{content:"▤";position:absolute;left:2px;top:50%;transform:translateY(-50%);color:var(--mut);font-size:16px}
+.workspace #dashboard-nodes .node-mini-actions button{padding:6px 9px}
+.workspace #dashboard-nodes .cluster-actions{display:flex;justify-content:flex-end;margin-top:7px}
+.workspace #dashboard-nodes .cluster-actions button{padding:6px 10px}
+.workspace #power-topology .power-map-scroll{max-height:none;overflow-x:auto;overflow-y:hidden;background:transparent;border:0;margin:8px 0}
+.workspace #power-topology .power-map{width:100%;min-width:480px;max-width:1100px;height:auto;max-height:320px;margin:0 auto;display:block}
+.workspace #power-topology .power-map-scroll.large-map{max-height:520px;overflow:auto}
+.workspace #power-topology .large-map .power-map{max-height:none;max-width:900px}
+.workspace .power-map .map-group{fill:var(--field);stroke:var(--line);stroke-width:1}
+.workspace .power-map .map-node,.workspace .power-map .map-source{fill:var(--field)}
+.workspace .power-map .map-link{opacity:1}
+.workspace .map-key{gap:12px;font-size:11px;margin:6px 0}
+.workspace .dashboard-secondary{grid-template-columns:repeat(3,minmax(0,1fr));align-items:stretch}
+.workspace .dashboard-secondary>section{margin:0;min-width:0}
+.workspace .dashboard-secondary .timing-detail{grid-column:auto}
+.workspace .dashboard-secondary .timing-detail details{border:0;padding:0}
+.workspace .dashboard-secondary .timing-detail summary{font-size:16px}
+.workspace .dashboard-secondary .timing-detail details[open] summary{margin-bottom:8px}
+.workspace #dashboard>.dashboard-secondary{margin-bottom:14px}
+.workspace .power-alert.good small{display:block;margin:0;font-size:11px}
+.workspace .power-alert.good{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.workspace .power-alert strong{font-size:14px}
+.workspace .settings-grid{align-items:start}
+.workspace .settings-grid>div>section{border-radius:10px}
+.workspace .settings-grid .settingsrow{padding:9px 0}
+.workspace .settings-grid h2{font-size:16px}
+body:not(.workspace){min-height:100dvh;display:flex;flex-direction:column}
+body:not(.workspace)>main{flex:1;width:100%;display:grid;place-items:center;padding:24px}
+body:not(.workspace)>header{background:var(--bg)}
+body:not(.workspace) .login{width:min(100%,410px);max-width:410px;margin:0;padding:28px;border-radius:14px;box-shadow:0 18px 60px #0002}
+body:not(.workspace) .login .login-brand{display:flex;align-items:center;gap:10px;margin-bottom:22px;font-size:15px;font-weight:650}
+body:not(.workspace) .login .login-brand img{width:34px;height:34px}
+body:not(.workspace) .login h1{font-size:24px;margin:0 0 6px}
+body:not(.workspace) .login form{margin-top:18px}
+body:not(.workspace) .login label{margin:10px 0;font-size:13px}
+body:not(.workspace) .login input{padding:11px 12px;border-radius:7px}
+body:not(.workspace) .login input:autofill{box-shadow:0 0 0 1000px var(--field) inset;-webkit-text-fill-color:var(--fg);color:var(--fg)}
+body:not(.workspace) .login input:-webkit-autofill{box-shadow:0 0 0 1000px var(--field) inset;-webkit-text-fill-color:var(--fg)}
+body:not(.workspace) .login button{min-height:42px;border-radius:7px;font-size:14px}
+body:not(.workspace) .login p:last-child{margin:14px 0 0}
+@media(max-width:1000px){.workspace .dashboard-secondary{grid-template-columns:repeat(2,minmax(0,1fr))}.workspace .dashboard-secondary .timing-detail{grid-column:1/-1}}
+@media(max-width:720px){.workspace .dashboard-secondary{grid-template-columns:minmax(0,1fr)}.workspace .dashboard-primary .ups-card,.workspace .dashboard-primary .ups-card:only-child{padding:12px}.workspace #power-topology .power-map{max-height:none}.workspace #power-topology .power-map-scroll{overflow-x:auto}.workspace .power-alert.good{align-items:flex-start}.workspace .summary-grid .tile{padding:12px}}
+
+
+/* UI-05: compact update dialog, optional setup and version details. */
+#ui-dialog #software-update>summary{display:none}
+#software-update .update-card{padding:14px;margin:0 0 10px;background:var(--field);border:1px solid var(--line);border-radius:9px}
+#software-update .update-card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+#software-update .update-card h3{margin:0 0 3px;font-size:15px}
+#software-update .update-card p{margin:9px 0;font-size:13px}
+#software-update .update-card form.inline{margin:0}
+#software-update .update-card button{min-height:34px;white-space:nowrap}
+#software-update .update-card progress{width:100%;height:7px;accent-color:var(--accent)}
+#software-update .update-info{margin:9px 0 0;padding:7px 0 0;font-size:12px}
+#software-update .update-info summary{font-weight:400;color:var(--mut)}
+#software-update .update-auth{margin-top:8px}
+#software-update .update-card:last-child{margin-bottom:0}
+
 """
 
 
@@ -3351,7 +3549,7 @@ def wrap(body, title="UPS Control", csrf=None):
 def login_page(error=""):
     msg = '<p class="warn">' + esc(error) + "</p>" if error else ""
     return wrap(
-        '<section class="login"><h1>Sign in</h1><p class="muted">Restricted local UPS management</p>'
+        '<section class="login"><div class="login-brand"><img src="/favicon.svg" alt="">UPS Control</div><h1>Sign in</h1><p class="muted">Manage your power infrastructure.</p>'
         + msg
         + '<form method="post" action="/login">'
         + field("username", "Username", "admin")
@@ -3728,8 +3926,7 @@ def dashboard_nodes(s):
         name, nodes = group["name"], group["nodes"]
         out += '<div class="dashboard-group"><div class="panelhead"><h3>' + esc(name or "Standalone") + '</h3>'
         if name:
-            out += '<small>' + esc(group["mode"].title()) + ' · ' + str(len(nodes)) + ' nodes</small>'
-            out += dashboard_shutdown_button("cluster:" + name, "Shut down cluster", bool(s.get("firewall") and all(map(ready, nodes))))
+            out += '<small>' + esc(group["mode"].title()) + ' · ' + str(len(nodes)) + (' node' if len(nodes) == 1 else ' nodes') + '</small>'
         out += '</div><div class="node-list">'
         for n in nodes:
             status = ({"live": "Verified for shutdown", "legacy": "Legacy · re-enroll"}.get(
@@ -3740,7 +3937,10 @@ def dashboard_nodes(s):
                     + '</small><small class="' + ("good" if ready(n) else "muted") + '">' + esc(status)
                     + '</small></div><div class="node-mini-actions">' + ui_button("Manage", "node-" + n["ip"])
                     + dashboard_shutdown_button(n["ip"], "Shutdown", bool(s.get("firewall") and ready(n))) + "</div></div>")
-        out += '</div></div>'
+        out += '</div>'
+        if name:
+            out += '<div class="cluster-actions">' + dashboard_shutdown_button("cluster:" + name, "Shut down cluster", bool(s.get("firewall") and all(map(ready, nodes)))) + '</div>'
+        out += '</div>'
     return out + '<small class="muted">Enrollment status, not live host power or reachability.</small></section>'
 
 
@@ -3758,9 +3958,17 @@ def power_map(s):
     def short(value):
         return esc(value if len(value) <= 27 else value[:26] + "…")
     positions = {u["ip"]: y(i, len(sources)) for i, u in enumerate(sources)}
-    out = ('<div class="power-map-scroll"><svg class="power-map" viewBox="0 0 760 ' + str(height)
+    out = ('<div class="power-map-scroll' + (' large-map' if max(len(sources), len(nodes)) > 8 else '') + '"><svg class="power-map" viewBox="0 0 760 ' + str(height)
            + '" role="img" aria-label="Configured UPS to node trigger feeds">'
-           '<text x="16" y="21" class="map-caption">UPS sources</text><text x="482" y="21" class="map-caption">Proxmox targets</text>')
+           '<text x="16" y="21" class="map-caption">UPS sources</text><text x="482" y="21" class="map-caption">Proxmox clusters</text>')
+    offset = 0
+    for group in topology_groups(s):
+        count = len(group["nodes"])
+        if count:
+            top = y(offset, len(nodes)) - 25
+            bottom = y(offset + count - 1, len(nodes)) + 25
+            out += '<rect class="map-group" x="476" y="' + str(top) + '" width="274" height="' + str(bottom - top) + '" rx="8"/>'
+            offset += count
     for i, node in enumerate(nodes):
         dest = y(i, len(nodes))
         for feed in topology_feeds(s, node):
@@ -3780,7 +3988,11 @@ def power_map(s):
         center = y(i, len(nodes))
         mode = "AND" if node.get("ups_policy", "any") == "all" else "OR"
         stage = effective_stage(s, node)
-        label = (node.get("cluster") or "Standalone") + " · " + mode + " · " + ("Last" if stage == 9 else "Stage " + str(stage))
+        feeds = topology_feeds(s, node)
+        feed_label = "Single feed" if len(feeds) == 1 else mode + " · " + str(len(feeds)) + " feeds"
+        label = (node.get("cluster") or "Standalone") + " · " + feed_label
+        if node.get("local"):
+            label += " · Controller"
         out += ('<g><title>' + esc(node["name"] + " · " + label) + '</title>'
                 '<rect class="map-node" x="482" y="' + str(center-21) + '" width="262" height="42" rx="6"/>'
                 '<text x="492" y="' + str(center-3) + '">' + short(node["name"]) + '</text>'
@@ -3794,7 +4006,7 @@ def power_topology(s):
     if not s.get("ups") or not s.get("nodes"):
         return ""
     out = '<section id="power-topology"><div class="panelhead"><h2>Power dependencies</h2><a href="#nodes">Manage assignments</a></div>'
-    out += '<p class="muted">Configured trigger feeds, not a physical cabling diagram. Unknown readings are not evidence of utility.</p>' + power_map(s) + '<details class="topology-details"><summary>Complete feed assignments and policy details</summary><div class="grid topology-grid">'
+    out += power_map(s) + '<details class="topology-details"><summary>Complete feed assignments and policy details</summary><div class="grid topology-grid">'
     for u in s["ups"]:
         out += '<div class="tile"><strong>' + esc(u["name"]) + '</strong><small>' + esc(u["ip"]) + '</small><div class="state muted" id="topology-ups-' + esc(u["ip"]) + '">Unknown</div></div>'
     out += '</div>'
@@ -3813,7 +4025,7 @@ def power_topology(s):
             out += '</div><div class="dependency-flow">↓ ' + esc(mode) + ' · ' + esc("Selected feeds" if node.get("ups_ips") else "All configured UPS devices") + '</div>'
             out += '<small>' + esc(policy) + ' · ' + esc("Controller host · last" if stage == 9 else "Stage " + str(stage)) + '</small></article>'
         out += '</div></div>'
-    return out + '</details><small>Monitor-only members of an active coordinated cluster may still be included in group shutdown. Feed colors report observations, not shutdown authorization.</small></section>'
+    return out + '<p class="muted small">Monitor-only members of an active coordinated cluster may still be included in group shutdown. Feed colors report observations, not shutdown authorization.</p></details><small>Configured trigger feeds, not physical wiring. Unknown readings are not evidence of utility.</small></section>'
 
 
 
@@ -3882,46 +4094,56 @@ def notification_panel(csrf, s):
 def ui_theme_update_panel(csrf, s):
     d = s.get("ui_theme_update", {})
     state = d.get("state", "unavailable")
-    messages = {"unavailable": "One-time trusted console setup required.", "idle": "Ready to check for UI updates.",
-                "queued": "Update queued.", "checking": "Checking the latest main revision.",
-                "downloading": "Downloading verified theme data.", "verifying": "Verifying checksum and theme schema.",
-                "installing": "Installing theme data.", "applied": "UI updated. Refresh the page to see changes.",
-                "unchanged": "UI theme is already current.", "failed": "UI update failed or not ready. Check service status and retry."}
+    messages = {"unavailable": "Setup required", "idle": "Ready to update",
+                "queued": "Queued…", "checking": "Checking for updates…",
+                "downloading": "Downloading…", "verifying": "Verifying…",
+                "backing_up": "Creating recovery backup…", "installing": "Installing…",
+                "validating": "Validating installation…", "rolling_back": "Restoring previous UI…",
+                "applied": "UI updated", "rolled_back": "Update failed — previous appearance restored.",
+                "unchanged": "Already up to date", "failed": "Update failed — retry or inspect the console."}
     state = state if state in messages else "unavailable"
     pending = state in UI_FETCH_PENDING
-    out = ('<h3>Update UI</h3><p class="muted">Development-only theme data from GitHub main. No monitoring restart or protection changes.</p>'
+    out = ('<section class="update-card"><div class="update-card-head"><div><h3>Interface update</h3>'
+           '<small class="muted">Appearance only · No service restart</small></div>'
+           + (form(csrf, "ui_theme_update", hidden("revision", s.get("revision", "")), "Update UI", "primary", True)
+              if state != "unavailable" and not pending else '<button disabled type="button">Update UI</button>')
+           + '</div><p id="ui-update-state" data-state="' + esc(state) + '" role="status">' + esc(messages[state]) + '</p>'
+           '<progress id="ui-update-progress" aria-label="UI update progress"' + ('' if pending else ' hidden') + '></progress>'
+           '<details class="update-info"><summary>' + ('Setup instructions' if state == "unavailable" else 'Version details') + '</summary>'
            '<div class="settingsrow"><span>Installed UI revision</span><strong id="ui-installed">'
            + esc((d.get("installed") or "")[:12] or "Built-in / local") + '</strong></div>'
            '<div class="settingsrow"><span>Available / last checked</span><strong id="ui-available">'
-           + esc((d.get("available") or "")[:12] or "Not checked") + '</strong></div>'
-           '<p id="ui-update-state" data-state="' + esc(state) + '" role="status">' + esc(messages[state]) + '</p>'
-           '<progress id="ui-update-progress" aria-label="UI update progress"' + ('' if pending else ' hidden') + '></progress>')
+           + esc((d.get("available") or "")[:12] or "Not checked") + '</strong></div>')
     if state == "unavailable":
-        return out + '<p class="muted">Run once on the trusted VM console:</p><pre>sudo python3 -I /usr/local/libexec/pveups-web.py provision-ui-update</pre>'
-    if pending:
-        return out + '<p>Update in progress. The page refreshes on completion.</p>'
-    return out + form(csrf, "ui_theme_update", hidden("revision", s.get("revision", ""))
-                      + field("current", "Current administrator password", "", "password")
-                      + check("confirm", "Download and install the verified UI theme"), "Update UI", "primary")
+        out += '<p class="muted">On the trusted VM console, temporarily disable automatic protection and run once:</p><pre>sudo python3 -I /usr/local/libexec/pveups-web.py provision-ui-update</pre><p class="muted">Review and re-enable protection afterward.</p>'
+    out += '<p class="muted">Verified development theme data from GitHub main. No application code or protection changes.</p></details></section>'
+    return out
 
 
 def browser_update_panel(csrf, s):
     update = s.get("browser_update", {})
     state = update.get("state")
-    out = '<h3>Update Application</h3><div class="settingsrow"><span>Installed application revision</span><strong>' + esc((s.get("application_revision") or "")[:12] or "Unknown") + '</strong></div><p class="muted">Only independently signed, console-staged releases are accepted. The browser cannot supply code, URLs or signing keys.</p>'
-    if state == "ready":
-        out += '<div class="settingsrow"><span>Staged version</span><strong>' + esc(update["version"]) + '</strong></div>'
-        out += '<p class="muted">Commit: ' + esc(update["commit"][:12]) + ' · Sequence: ' + esc(str(update["sequence"])) + '</p>'
-        if s.get("protection"):
-            return out + '<p class="warn">Disable automatic protection before updating.</p>'
-        return out + form(csrf, "browser_update", hidden("revision", s.get("revision", "")) + hidden("candidate", update["candidate"])
+    out = ('<section class="update-card"><div class="update-card-head"><div><h3>Application update</h3>'
+           '<small class="muted">Installed: v1.0.3</small></div>')
+    if state == "ready" and not s.get("protection"):
+        out += '</div><p>Version ' + esc(update["version"]) + ' ready to install.</p>'
+        out += '<details class="update-auth"><summary>Update application</summary><p>Install the verified release? Monitoring may restart. Automatic protection stays off; review and re-enable after maintenance.</p>' + form(csrf, "browser_update", hidden("revision", s.get("revision", "")) + hidden("candidate", update["candidate"])
                           + field("current", "Current administrator password", "", "password")
-                          + check("confirm", "Install the staged signed release; protection stays off"), "Update UPS Control", "primary")
-    if state == "queued":
-        return out + '<p>Update authorized; reconnect after maintenance.</p>'
-    if state == "inspect_console":
-        return out + '<p class="warn">Prior maintenance requires trusted console inspection. No new update can be started.</p>'
-    return out + '<p class="muted">Signed update not available. The trusted console must provision the maintenance service, owner public key and staged release.</p><button disabled type="button">Update UPS Control</button>'
+                          + hidden("confirm", "yes"), "Confirm and update", "primary") + '</details>'
+    else:
+        out += '<button disabled type="button">Update application</button></div>'
+        if state == "ready":
+            out += '<p class="warn">Disable automatic protection before updating.</p>'
+        elif state == "queued":
+            out += '<p>Update in progress. Reconnect after maintenance.</p>'
+        elif state == "inspect_console":
+            out += '<p class="warn">Maintenance requires console inspection.</p>'
+        else:
+            out += '<p class="muted">No signed release staged.</p>'
+    out += '<details class="update-info"><summary>Update requirements</summary><p class="muted">Only independently signed, console-staged releases are accepted. The browser cannot supply code, URLs or signing keys. Provision the maintenance service and owner public key from the trusted console.</p><p>Installed revision: ' + esc((s.get("application_revision") or "")[:12] or "Unknown") + '</p>'
+    if state == "ready":
+        out += '<p class="muted">Commit: ' + esc(update["commit"][:12]) + ' · Sequence: ' + esc(str(update["sequence"])) + '</p>'
+    return out + '</details></section>'
 
 
 HISTORY_RANGE_OPTIONS = ((1,"1 hour"),(6,"6 hours"),(24,"24 hours"),(168,"7 days"),
@@ -4073,7 +4295,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + "</div></div>"
     )
     out += (
-        '<div class="grid summary-grid"><a class="tile summary-link" href="#ups"><small>UPS online / configured</small><div class="metric" id="online-count">— / '
+        '<div class="grid summary-grid"><a class="tile summary-link" href="#ups"><small>UPS online</small><div class="metric" id="online-count">— / '
         + str(len(s["ups"]))
         + '</div></a><a class="tile summary-link" href="#nodes"><small>Proxmox nodes</small><div class="metric">'
         + str(len(s["nodes"]))
@@ -4100,8 +4322,8 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out += dashboard_nodes(s) + '</div></div>'
     out += '<div class="dashboard-secondary">' + power_topology(s)
     out += '<section><h2>Shutdown operation status</h2><div id="operation-progress" aria-live="polite">No recent operation loaded.</div><small class="muted">Accepted is not proof of physical poweroff. A running record may survive interruption; check timestamps and host console.</small></section>'
-    out += '<section class="timing-detail"><details><summary>Shutdown timing diagnostics</summary><div id="deadline-diagnostics" aria-live="polite">Waiting for retained timing evidence.</div><small class="muted">Estimates from the last valid decision, not authorization or guaranteed battery life. Readiness, cluster checks and new samples may shorten dispatch time.</small><p id="startup-reconciliation" class="muted small"></p></details></section>'
     out += '<section><h2>Operational health</h2><p id="receiver-health">Waiting for scheduled receiver checks.</p><p id="incident-storage-health" role="status">Checking incident storage capacity.</p><small class="muted">UPS data is checked continuously. Receiver checks are read-only and scheduled when utility is stable. Authorization alone does not prove readiness.</small></section>'
+    out += '<section class="timing-detail"><details><summary>Shutdown timing diagnostics</summary><div id="deadline-diagnostics" aria-live="polite">Waiting for retained timing evidence.</div><small class="muted">Estimates from the last valid decision, not authorization or guaranteed battery life. Readiness, cluster checks and new samples may shorten dispatch time.</small><p id="startup-reconciliation" class="muted small"></p></details></section>'
     out += '</div>'
     out += (
         '<section><div class="panelhead"><h2>Shutdown protection</h2><span id="dashboard-protection" class="badge">'
@@ -4430,8 +4652,8 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out += notification_panel(csrf, s)
     out += (
         '<div data-settings-tile="backups" id="backups"><section><h2>Backup &amp; updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.3</strong></div><div class="settingsrow"><span>Update source</span><strong>Verified signed staging / console</strong></div>'
-        + '<details id="software-update" open><summary>Update UPS Control</summary>' + ui_theme_update_panel(csrf, s) + browser_update_panel(csrf, s) + '</details>'
-        + '<div class="maintenance-block"><h3>Private local backups</h3><p class="settings-note">Root-only backups contain private configuration. Export and reviewed policy restore require the trusted VM console. Never restore power authorization from a backup.</p>'
+        + '<details id="software-update" open><summary>Update UPS Control</summary>' + ui_theme_update_panel(csrf, s) + browser_update_panel(csrf, s) + '<section class="update-card"><div class="update-card-head"><div><h3>Backups</h3><small class="muted">Configuration and recovery</small></div><a href="#backups" data-update-backups>Manage backups</a></div></section></details>'
+        + '<div class="maintenance-block" id="local-backups"><h3>Private local backups</h3><p class="settings-note">Root-only backups contain private configuration. Export and reviewed policy restore require the trusted VM console. Never restore power authorization from a backup.</p>'
         + form(csrf, "backup", "", "Create backup", "", True)
         + form(csrf, "backups", "", "List backups", "secondary", True)
         + "</div></section></div></div></div>"
@@ -4620,13 +4842,13 @@ function render(d){
   if(r){online++;if(r.source===5)batteryCount++;else if(r.source===3)utilityCount++;else otherCount++;if(r.battery_status===4||r.battery_status===3)criticalCount++;}
   const box=document.createElement('article');box.className='tile ups-card '+st[1];live.appendChild(box);
   const head=document.createElement('div');head.className='panelhead';box.appendChild(head);
-  const identity=document.createElement('div');head.appendChild(identity);add(identity,'h3',u.name);add(identity,'small',u.ip+' · SNMP v'+u.version);const metadata=[u.brand,u.location].filter(Boolean).join(' · ');if(metadata)add(identity,'div',metadata,'muted small');
+  const identity=document.createElement('div');head.appendChild(identity);const deviceTitle=add(identity,'h3',u.name);if(u.brand)add(deviceTitle,'small',' · '+u.brand,'muted');add(identity,'small',[u.ip,u.location].filter(Boolean).join(' · '));
   add(head,'span',st[0],'state '+st[1]);
   const layout=document.createElement('div');layout.className='ups-metrics';box.appendChild(layout);const meter=document.createElement('div');meter.className='battery-meter';layout.appendChild(meter);const battery=document.createElement('div');battery.className='battery-line';meter.appendChild(battery);add(battery,'small','Battery charge');add(battery,'strong',value(r?.charge,'%'),'metric');
   const progress=document.createElement('progress');progress.max=100;if(Number.isFinite(r?.charge)&&r.charge>=0&&r.charge<=100)progress.value=r.charge;else{progress.hidden=true;progress.value=0;}progress.setAttribute('aria-label','Battery charge');meter.appendChild(progress);
   const stats=document.createElement('div');stats.className='stats';layout.appendChild(stats);
-  for(const [label,v] of [['Remaining runtime',value(r?.runtime,' min')],['Load',value(m.load,'%')],['Input voltage',value(m.input_voltage,' V')],['Output voltage',value(m.output_voltage,' V')]]){const x=document.createElement('div');stats.appendChild(x);add(x,'small',label);add(x,'strong',v);if(label==='Load'&&Number.isFinite(m.load)&&m.load>=0&&m.load<=100){const p=document.createElement('progress');p.className='load-bar';p.max=100;p.value=m.load;p.setAttribute('aria-label','UPS load');x.appendChild(p);}}
-  const foot=document.createElement('div');foot.className='panelhead';box.appendChild(foot);add(foot,'small','Last poll: '+(fresh?timeText(t.at):'—'));
+  for(const [label,v] of [['Runtime',value(r?.runtime,' min')],['Load',value(m.load,'%')],['Input',value(m.input_voltage,' V')],['Output',value(m.output_voltage,' V')]]){const x=document.createElement('div');stats.appendChild(x);add(x,'small',label);add(x,'strong',v);if(label==='Load'&&Number.isFinite(m.load)&&m.load>=0&&m.load<=100){const p=document.createElement('progress');p.className='load-bar';p.max=100;p.value=m.load;p.setAttribute('aria-label','UPS load');x.appendChild(p);}}
+  const foot=document.createElement('div');foot.className='panelhead';box.appendChild(foot);add(foot,'small','SNMP v'+u.version+' · Last poll: '+(fresh?timeText(t.at):'—'));
   const b=add(foot,'button','Details','secondary');b.type='button';b.dataset.dialog='details-'+u.ip;
   const row=document.getElementById('row-'+u.ip);
   if(row){for(const [key,v] of [['state',st[0]],['charge',value(r?.charge,'%')],['runtime',value(r?.runtime,' min')],['load',value(m.load,'%')]]){const cell=row.querySelector('[data-reading="'+key+'"]');if(cell){cell.textContent=v;if(key==='state')cell.className='state '+st[1]}}}
@@ -4853,8 +5075,9 @@ UI_LAYOUT_JS = r"""(function(){
 'use strict';
 document.documentElement.classList.add('js-ready');
 const uiStatus=document.getElementById('ui-update-state');
-if(uiStatus&&['queued','checking','downloading','verifying','installing'].includes(uiStatus.dataset.state)){
- const captions={queued:'Update queued.',checking:'Checking main revision.',downloading:'Downloading theme data.',verifying:'Verifying checksum and theme schema.',installing:'Installing theme data.'};
+const uiPending=uiStatus&&['queued','checking','downloading','verifying','backing_up','installing','validating','rolling_back'].includes(uiStatus.dataset.state);
+if(uiPending){
+ const captions={queued:'Queued…',checking:'Checking for updates…',downloading:'Downloading…',verifying:'Verifying…',backing_up:'Creating recovery backup…',installing:'Installing…',validating:'Validating installation…',rolling_back:'Restoring previous UI…'};
  const refreshUI=async()=>{
   try{
    const res=await fetch('/ui-theme-update-status',{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(5000)});
@@ -4912,6 +5135,7 @@ let moved=null,placeholder=null,trigger=null;
 function close(){if(!modal)return;if(modal.open)modal.close();restore();}
 function restore(){if(moved&&placeholder){placeholder.replaceWith(moved);moved.open=false;for(const input of moved.querySelectorAll('input[type=password]'))input.value='';for(const result of moved.querySelectorAll('.local-probe-result')){result.textContent='';result.hidden=true;}}moved=null;placeholder=null;slot.replaceChildren();if(trigger&&trigger.isConnected)trigger.focus();trigger=null}
 if(modal){modal.addEventListener('close',restore);document.getElementById('ui-dialog-close').addEventListener('click',close);}
+document.querySelector('[data-update-backups]')?.addEventListener('click',()=>{close();});
 document.addEventListener('click',e=>{
  const b=e.target.closest('[data-dialog]');if(!b||!modal||typeof modal.showModal!=='function')return;
  const d=document.getElementById(b.dataset.dialog);if(!d)return;
@@ -4919,6 +5143,12 @@ document.addEventListener('click',e=>{
  if(modal.open)return;
  placeholder=document.createComment('dialog position');d.before(placeholder);moved=d;trigger=b;title.textContent=d.querySelector('summary').textContent;slot.appendChild(d);d.open=true;modal.showModal();
 });
+// Reopen the same dialog after a successful update POST/refresh. The
+// marker is only a presentation preference and never authorizes an action.
+const themeForm=document.querySelector('#software-update form input[name=action][value=ui_theme_update]')?.form;
+if(themeForm)themeForm.addEventListener('submit',()=>{try{sessionStorage.setItem('pveups-ui-update-dialog','1')}catch{}});
+let resumeTheme=false;try{resumeTheme=sessionStorage.getItem('pveups-ui-update-dialog')==='1';if(!uiPending)sessionStorage.removeItem('pveups-ui-update-dialog')}catch{}
+if(resumeTheme&&modal&&uiStatus)document.querySelector('header [data-dialog=software-update]')?.click();
 const shutdownDialog=document.getElementById('shutdown-dialog');
 if(shutdownDialog){
  const opener=document.getElementById('shutdown-open'), target=document.querySelector('[name=shutdown_target]'), cancel=document.getElementById('shutdown-cancel'), form=shutdownDialog.querySelector('form'), submit=form.querySelector('button[type=submit]'), next=document.getElementById('shutdown-next'), step=document.getElementById('shutdown-step');
@@ -5573,7 +5803,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.server.sessions.clear()
                 return self.send(login_page("Password updated. Sign in again."), cookie=self.cookie(""))
             if action == "ui_theme_update":
-                return self.send("",303,location="/#backups")
+                return self.send("",303,location="/#dashboard")
             if action == "manual_shutdown":
                 key=self.server.sessions.remember_manual_result(token,self.ui_result_page,result,False)
                 return self.send("",303,location="/manual-result?id="+key)
