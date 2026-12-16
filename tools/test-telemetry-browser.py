@@ -174,7 +174,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(feed).to_have_attribute('title','Utility power',timeout=15000)
                         page.locator('nav a[data-nav=settings]').click()
                         page.locator('[data-settings-jump=backups]').click()
-                        expect(page.locator('[data-settings-tile=backups] section')).to_be_focused()
+                        expect(page.locator('[data-settings-tile=backups] > section')).to_be_focused()
                         page.locator('nav a[data-nav=dashboard]').click()
                         page.locator('header [data-dialog=software-update]').click()
                         expect(page.locator('#ui-dialog')).to_be_visible()

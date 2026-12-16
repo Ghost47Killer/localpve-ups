@@ -184,8 +184,9 @@ def install_boot_gates(c, w):
     w.cmd(["systemctl", "daemon-reload"])
 
 
-def prepare_recovery(c, w, changes, repair, backup, prior, enabled, running, signed):
-    """Persist and sync a complete rollback plan before stopping services."""
+def prepare_recovery(c, w, changes, repair, backup, prior, enabled, running, signed,
+                     *, before_publish=None):
+    """Sync the rollback plan; recheck admission before publishing the marker."""
     if os.path.lexists(c.CFG / RECOVERY) or os.path.lexists(c.CFG / WRITE_FENCE):
         raise MaintenanceBlocked("Existing update recovery requires console inspection.")
     private_backup(backup)
@@ -216,6 +217,11 @@ def prepare_recovery(c, w, changes, repair, backup, prior, enabled, running, sig
     sync_dir(backup)
     sync_dir(BACKUPS)
     install_boot_gates(c, w)
+    # Backup writes, fsync and daemon-reload may take time. Recheck utility
+    # and idle conditions after those operations, while no recovery marker
+    # or write fence exists. Refusal leaves only an inert private backup.
+    if before_publish is not None:
+        before_publish()
     return marker(c, dict(schema=1, backup=str(backup), plan=digest(raw)), "prepared")
 
 
@@ -563,7 +569,12 @@ def upgrade(previous, target, *, signed_release=None):
         raise
     if signed_release is not None:
         signed_idle(w, original)
-        record = prepare_recovery(c, w, changes, repair, backup, prior, enabled, running, signed_release)
+        def final_admission():
+            maintenance_preflight(c, w, original, running)
+            signed_idle(w, original)
+
+        record = prepare_recovery(c, w, changes, repair, backup, prior, enabled, running,
+                                  signed_release, before_publish=final_admission)
         # No automatic rollback after an abrupt or ambiguous failure; the
         # persisted plan and gate remain available for the console operator.
         signed_idle(w, original)
