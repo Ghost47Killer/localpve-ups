@@ -4382,7 +4382,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out += dashboard_nodes(s) + '</div></div>'
     out += '<div class="dashboard-secondary">' + power_topology(s)
     out += '<section><h2>Last shutdown activity</h2><div id="operation-progress" aria-live="polite">No recent shutdown activity.</div><details><summary>About shutdown results</summary><small>Accepted means the command was acknowledged, not that a host is physically off. Verify power independently.</small></details></section>'
-    out += '<section><h2>System health</h2><p>Firewall: <strong id="dashboard-firewall" class="' + ("good" if s["firewall"] else "critical") + '">' + ("Active" if s["firewall"] else "Inactive") + '</strong></p><p id="receiver-health">Waiting for receiver checks.</p><p id="incident-storage-health" role="status">Checking storage.</p><details class="health-detail"><summary>Details</summary><p id="receiver-health-detail" class="muted"></p><p id="storage-health-detail" class="muted"></p><small>Receiver checks are read-only and scheduled when utility is stable.</small></details></section>'
+    out += '<section><h2>System health</h2><p>Firewall: <strong id="dashboard-firewall" class="' + ("good" if s["firewall"] else "critical") + '">' + ("Active" if s["firewall"] else "Inactive") + '</strong></p><p id="receiver-health">Waiting for receiver checks.</p><p id="incident-storage-health" role="status">Checking storage.</p><p id="disk-capacity-warning" role="status">Checking disk usage.</p><p id="emergency-reserve-status" role="status">Checking emergency reserve.</p><details class="health-detail"><summary>Details</summary><p id="receiver-health-detail" class="muted"></p><p id="storage-health-detail" class="muted"></p><small>Receiver checks are read-only and scheduled when utility is stable.</small></details></section>'
     out += '<section class="timing-detail"><h2>Protection timing</h2><p>Shutdown follows your battery and runtime settings.</p><details><summary>Timing details</summary><div id="deadline-diagnostics" aria-live="polite">Waiting for timing information.</div><small class="muted">Estimates only; readiness and new readings may change dispatch time.</small><p id="startup-reconciliation" class="muted small"></p></details></section>'
     out += '</div>'
     out += '<section><div class="panelhead"><h2>Protection coverage</h2><span id="dashboard-protection" class="badge">' + ("Enabled" if enabled else "Off") + '</span></div><div class="coverage-list">'
@@ -4935,6 +4935,21 @@ function render(d){
   const label=kind==='critical'?'Insufficient incident storage — shutdown admission may be refused. Preserve evidence and free space now.':kind==='low'?'Low incident storage headroom — optional history may pause. Free space before an outage.':kind==='ready'?'Incident storage headroom available.':'Incident storage capacity unknown.';
   storageEl.textContent=kind==='ready'?'Storage: ready':kind==='low'?'Storage: running low':kind==='critical'?'Storage: critical':'Storage: unknown';set('storage-health-detail',label+(Number.isFinite(storage?.free_bytes)?' Available: '+(storage.free_bytes/1048576).toFixed(1)+' MiB'+(Number.isFinite(storage.free_inodes)?' · '+storage.free_inodes+' free inodes':''):'') );
   storageEl.className=kind==='critical'?'critical':kind==='low'?'warn':kind==='ready'?'good':'muted';
+ }
+ const disk=storage?.disk_usage,diskEl=document.getElementById('disk-capacity-warning');
+ if(diskEl){
+  const pct=disk?.used_percent,level=disk?.status;
+  const known=Number.isInteger(pct)&&pct>=0&&pct<=100&&['normal','warning','high','critical'].includes(level);
+  const label=level==='critical'?'Critical — expand the VM disk or free space now.':level==='high'?'High — expand or free space soon.':level==='warning'?'Warning — plan disk expansion or cleanup.':'Normal';
+  diskEl.textContent=known?'Controller filesystem: '+pct+'% used · '+label:'Controller filesystem usage unknown.';
+  diskEl.className=!known?'muted':level==='critical'?'critical':level==='high'||level==='warning'?'warn':'good';
+ }
+ const reserve=storage?.emergency_reserve,reserveEl=document.getElementById('emergency-reserve-status');
+ if(reserveEl){
+  const status=reserve?.status;
+  const ready=status==='ready'&&Number.isFinite(reserve?.allocated_bytes)&&reserve.allocated_bytes>0;
+  reserveEl.textContent=ready?'Emergency reserve: '+Math.floor(reserve.allocated_bytes/1048576)+' MiB allocated.':status==='missing'||status==='partial'?'Emergency reserve not ready — restore free space; automatic replenishment requires stable utility.':'Emergency reserve unavailable or unknown.';
+  reserveEl.className=ready?'good':status==='missing'||status==='partial'?'warn':'muted';
  }
  const health=t.health, healthAge=health?d.server_time-health.at:Infinity;
  const healthValid=d.monitor&&health&&Number.isFinite(healthAge)&&healthAge>=0;
