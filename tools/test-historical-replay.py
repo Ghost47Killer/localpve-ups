@@ -149,5 +149,45 @@ class Tests(unittest.TestCase):
         self.assertTrue(c["replay_planner_trace"](trace)["match"])
 
 
+    def test_stage_allocation_replay_preserves_old_limits(self):
+        M = "192.0.2.21"
+        config = dict(self.p, nodes=[dict(ip=N, stage=1), dict(ip=M, stage=2)])
+        targets = config["nodes"]
+        state = dict(clock_boot_id="boot", battery_cutoff_boot="boot",
+                     battery_cutoffs={N:dict(cutoff=160, positive_estimate=True, stage_cutoff=125,
+                                              feeds=[A,B], recovery=0)})
+        trace = {}
+        actual = c["retain_stage_cutoffs"](config,state,targets,100,99,{N:2},replay_capture=trace)
+        self.assertEqual(actual,{N:136,M:172})
+        self.assertEqual(state["battery_cutoffs"][N]["stage_cutoff"],125)
+        self.assertEqual(state["battery_cutoffs"][N]["positive_cutoff"],160)
+        observation={"planned":{N:{},M:{}}}
+        c["attach_stage_trace"](observation,trace,targets)
+        result=c["replay_stage_observation"](observation)
+        self.assertEqual(result["status"],"matched")
+        self.assertTrue(result["results"][N]["retained"])
+        later={}
+        self.assertEqual(c["retain_stage_cutoffs"](config,state,targets,110,109,{N:2},replay_capture=later),actual)
+        c["attach_stage_trace"](observation,later,targets)
+        self.assertEqual(c["replay_stage_observation"](observation)["status"],"matched")
+        bad=copy.deepcopy(observation)
+        bad["stage_replay"]["rows"][0]["result"]+=1
+        self.assertEqual(c["replay_stage_observation"](bad)["status"],"mismatch")
+        bad=copy.deepcopy(observation)
+        bad["stage_replay"]["rows"][1]["allocated"]=0
+        with self.assertRaises(ValueError): c["replay_stage_observation"](bad)
+
+    def test_stage_capture_never_changes_allocation(self):
+        from unittest.mock import patch
+        config=dict(self.p,nodes=[dict(ip=N)])
+        state=dict(clock_boot_id="boot",battery_cutoff_boot="boot",battery_cutoffs={})
+        expected=c["retain_stage_cutoffs"](config,copy.deepcopy(state),config["nodes"],100,99)
+        capture={}
+        with patch.dict(c["retain_stage_cutoffs"].__globals__,{"stage_record_projection":lambda *a: (_ for _ in ()).throw(ValueError("capture unavailable"))}):
+            actual=c["retain_stage_cutoffs"](config,state,config["nodes"],100,99,replay_capture=capture)
+        self.assertEqual(actual,expected)
+        self.assertTrue(capture["invalid"])
+
+
 if __name__=="__main__":
     unittest.main()

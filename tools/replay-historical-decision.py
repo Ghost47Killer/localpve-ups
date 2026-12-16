@@ -32,7 +32,7 @@ def main():
     except (ValueError,TypeError,KeyError,RuntimeError) as exc:
         parser.exit(2,"Replay refused: "+str(exc)+"\n")
     print(json.dumps(result,indent=2,allow_nan=False))
-    if result["status"]=="mismatch":
+    if result["status"]=="mismatch" or any(result.get(k, {}).get("status")=="mismatch" for k in ("planner", "stage")):
         raise SystemExit(1)
 
 

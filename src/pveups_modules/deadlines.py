@@ -211,7 +211,17 @@ def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked):
     return result
 
 
-def retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts=None):
+def allocate_stage_record(rec, clock, allocated, own_window, attempt):
+    """Pure allocation step shared by historical replay and the monitor."""
+    rec.setdefault("stage_cutoff", clock + allocated + own_window)
+    if rec.get("positive_estimate") and rec.get("cutoff") is not None:
+        rec.setdefault("positive_cutoff", rec["cutoff"])
+    if attempt == 2 and own_window == POWEROFF_WINDOW:
+        rec.setdefault("retry_stage_cutoff", clock + allocated + POWEROFF_WINDOW)
+    return rec.get("retry_stage_cutoff", rec["stage_cutoff"]) if attempt == 2 else rec["stage_cutoff"]
+
+
+def retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts=None, replay_capture=None):
     """Allocate once per eligible target/outage, before nonblocking admission.
 
     Stage windows are cumulative within the initial eligible batch. A later
@@ -236,11 +246,16 @@ def retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts=None
             # The initial stage allocation never renews. The planner may
             # separately authorize exactly one native readiness retry, with
             # matching enrollment, definite non-send and fresh battery evidence.
-            rec.setdefault("stage_cutoff", clock + allocated + own_window)
-            if rec.get("positive_estimate") and rec.get("cutoff") is not None:
-                rec.setdefault("positive_cutoff", rec["cutoff"])
-            if attempts.get(address) == 2 and own_window == POWEROFF_WINDOW:
-                rec.setdefault("retry_stage_cutoff", clock + allocated + POWEROFF_WINDOW)
+            before = None
+            if replay_capture is not None:
+                try:
+                    before = stage_record_projection(rec)
+                except Exception:
+                    replay_capture["invalid"] = True
+            result = allocate_stage_record(rec, clock, allocated, own_window, attempts.get(address, 1))
+            if before is not None:
+                record_stage_trace(replay_capture, address, stage, window, allocated, own_window,
+                                   attempts.get(address, 1), clock, before, rec, result)
         allocated += window
     return {n["ip"]: records[n["ip"]].get(
                 "retry_stage_cutoff", records[n["ip"]]["stage_cutoff"])

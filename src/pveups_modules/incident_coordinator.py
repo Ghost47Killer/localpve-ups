@@ -235,7 +235,8 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
     scopes, cluster_scopes = state["node_scopes"], state["cluster_scopes"]
     retained = retain_battery_cutoffs(c, state, readings, clock, sample_started, recovery_blocked)
     targets = coordinator_available(c, targets)
-    retained_stages = retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts)
+    stage_capture = {}
+    retained_stages = retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts, replay_capture=stage_capture)
     # Persist both limits before admission, even if every target is deferred.
     if sample_started is not None:
         save_state(state)
@@ -252,6 +253,7 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
     try:
         record["observation"] = incident_observation(c, readings, targets, clock, sample_started, retained, retained_stages)
         attach_planner_trace(record["observation"], planner_capture, targets)
+        attach_stage_trace(record["observation"], stage_capture, targets)
         attach_decision_replay(record["observation"], targets, replay_capture)
     except Exception:
         # Diagnostic capture must not block otherwise authorized protection.

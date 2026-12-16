@@ -1903,7 +1903,17 @@ def retain_battery_cutoffs(c, state, readings, clock, sample_started, blocked):
     return result
 
 
-def retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts=None):
+def allocate_stage_record(rec, clock, allocated, own_window, attempt):
+    """Pure allocation step shared by historical replay and the monitor."""
+    rec.setdefault("stage_cutoff", clock + allocated + own_window)
+    if rec.get("positive_estimate") and rec.get("cutoff") is not None:
+        rec.setdefault("positive_cutoff", rec["cutoff"])
+    if attempt == 2 and own_window == POWEROFF_WINDOW:
+        rec.setdefault("retry_stage_cutoff", clock + allocated + POWEROFF_WINDOW)
+    return rec.get("retry_stage_cutoff", rec["stage_cutoff"]) if attempt == 2 else rec["stage_cutoff"]
+
+
+def retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts=None, replay_capture=None):
     """Allocate once per eligible target/outage, before nonblocking admission.
 
     Stage windows are cumulative within the initial eligible batch. A later
@@ -1928,11 +1938,16 @@ def retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts=None
             # The initial stage allocation never renews. The planner may
             # separately authorize exactly one native readiness retry, with
             # matching enrollment, definite non-send and fresh battery evidence.
-            rec.setdefault("stage_cutoff", clock + allocated + own_window)
-            if rec.get("positive_estimate") and rec.get("cutoff") is not None:
-                rec.setdefault("positive_cutoff", rec["cutoff"])
-            if attempts.get(address) == 2 and own_window == POWEROFF_WINDOW:
-                rec.setdefault("retry_stage_cutoff", clock + allocated + POWEROFF_WINDOW)
+            before = None
+            if replay_capture is not None:
+                try:
+                    before = stage_record_projection(rec)
+                except Exception:
+                    replay_capture["invalid"] = True
+            result = allocate_stage_record(rec, clock, allocated, own_window, attempts.get(address, 1))
+            if before is not None:
+                record_stage_trace(replay_capture, address, stage, window, allocated, own_window,
+                                   attempts.get(address, 1), clock, before, rec, result)
         allocated += window
     return {n["ip"]: records[n["ip"]].get(
                 "retry_stage_cutoff", records[n["ip"]]["stage_cutoff"])
@@ -3234,7 +3249,8 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
     scopes, cluster_scopes = state["node_scopes"], state["cluster_scopes"]
     retained = retain_battery_cutoffs(c, state, readings, clock, sample_started, recovery_blocked)
     targets = coordinator_available(c, targets)
-    retained_stages = retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts)
+    stage_capture = {}
+    retained_stages = retain_stage_cutoffs(c, state, targets, clock, sample_started, attempts, replay_capture=stage_capture)
     # Persist both limits before admission, even if every target is deferred.
     if sample_started is not None:
         save_state(state)
@@ -3251,6 +3267,7 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
     try:
         record["observation"] = incident_observation(c, readings, targets, clock, sample_started, retained, retained_stages)
         attach_planner_trace(record["observation"], planner_capture, targets)
+        attach_stage_trace(record["observation"], stage_capture, targets)
         attach_decision_replay(record["observation"], targets, replay_capture)
     except Exception:
         # Diagnostic capture must not block otherwise authorized protection.
@@ -4182,9 +4199,10 @@ def replay_observation(observation):
     if not isinstance(observation, dict) or len(json.dumps(observation, allow_nan=False)) > REPLAY_OBSERVATION_LIMIT:
         raise ValueError("Invalid historical observation.")
     planner = replay_planner_observation(observation)
+    stage = replay_stage_observation(observation)
     block = observation.get("decision_replay")
     if block is None:
-        return dict(scope="node-trigger-only", status="unavailable", results={}, missing=[], planner=planner)
+        return dict(scope="node-trigger-only", status="unavailable", results={}, missing=[], planner=planner, stage=stage)
     if (not isinstance(block, dict) or set(block) != {"schema", "scope", "records", "missing"}
             or type(block["schema"]) is not int or block["schema"] != REPLAY_SCHEMA
             or block["scope"] != "node-trigger-only" or not isinstance(block["records"], dict)
@@ -4199,7 +4217,7 @@ def replay_observation(observation):
     results = {replay_address(a): replay_node_trigger(item) for a, item in block["records"].items()}
     status = ("mismatch" if any(not item["match"] for item in results.values()) else
               "partial" if missing else "matched")
-    return dict(scope="node-trigger-only", status=status, results=results, missing=missing, planner=planner)
+    return dict(scope="node-trigger-only", status=status, results=results, missing=missing, planner=planner, stage=stage)
 
 # Planner selection replay records exact inputs at the pure selection gates.
 # Runtime budget and readiness eligibility are observed inputs, not claims
@@ -4378,6 +4396,109 @@ def replay_planner_observation(observation):
     result["available_after_coordinator"] = available
     result["status"] = "matched" if result["match"] else "mismatch"
     return result
+
+# Exact arithmetic replay of initial and retained stage allocations.
+# Battery estimates entering this gate are recorded, not re-derived.
+STAGE_RECORD_FIELDS = ("cutoff", "positive_cutoff", "stage_cutoff", "retry_stage_cutoff")
+
+
+def stage_number(value, optional=False):
+    # Reboot rebasing can legitimately leave a negative expired cutoff.
+    if value is None and optional:
+        return None
+    if type(value) not in (int, float) or not math.isfinite(value) or not -2**53 <= value <= 2**53:
+        raise ValueError("Invalid historical deadline.")
+    return value
+
+
+def stage_record_projection(record):
+    if not isinstance(record, dict):
+        raise ValueError("Invalid stage record.")
+    out = {key: stage_number(record[key], optional=True) for key in STAGE_RECORD_FIELDS if key in record}
+    if "positive_estimate" in record:
+        if type(record["positive_estimate"]) is not bool:
+            raise ValueError("Invalid positive estimate flag.")
+        out["positive_estimate"] = record["positive_estimate"]
+    return out
+
+
+@functools.lru_cache(maxsize=1)
+def stage_replay_kernel_id():
+    return hashlib.sha256((str(POWEROFF_WINDOW) + "\n" + inspect.getsource(allocate_stage_record)).encode()).hexdigest()
+
+
+def stage_trace_row(address, stage, window, allocated, own_window, attempt, clock, before, after, result):
+    stage = replay_number(stage, 1, 9)
+    window = replay_number(window, POWEROFF_WINDOW, 240 + POWEROFF_WINDOW)
+    allocated = replay_number(allocated, 0, 9 * (240 + POWEROFF_WINDOW))
+    own_window = replay_number(own_window, POWEROFF_WINDOW, window)
+    if own_window not in (POWEROFF_WINDOW, window):
+        raise ValueError("Invalid individual stage window.")
+    attempt = replay_number(attempt, 1, 2)
+    return dict(address=replay_address(address), stage=stage, window=window, allocated=allocated,
+                own_window=own_window, attempt=attempt, clock=replay_time(clock),
+                before=stage_record_projection(before), after=stage_record_projection(after),
+                result=stage_number(result))
+
+
+def record_stage_trace(capture, *args):
+    if capture.get("invalid"):
+        return
+    try:
+        capture.setdefault("rows", []).append(stage_trace_row(*args))
+        if len(capture["rows"]) > 32:
+            raise ValueError("Too many stage replay rows.")
+        capture["kernel"] = stage_replay_kernel_id()
+    except Exception:
+        capture.clear()
+        capture["invalid"] = True
+
+
+def attach_stage_trace(observation, capture, targets):
+    if not capture or capture.get("invalid") or not capture.get("rows"):
+        return
+    if {row["address"] for row in capture["rows"]} != {n["ip"] for n in targets}:
+        return
+    observation["stage_replay"] = dict(schema=1, kernel=capture["kernel"], rows=capture["rows"])
+    if len(json.dumps(observation, allow_nan=False)) > REPLAY_OBSERVATION_LIMIT:
+        observation.pop("stage_replay", None)
+
+
+def replay_stage_observation(observation):
+    block = observation.get("stage_replay")
+    if block is None:
+        return dict(scope="stage-allocation-with-recorded-battery-cutoffs", status="unavailable")
+    if (not isinstance(block, dict) or set(block) != {"schema", "kernel", "rows"}
+            or type(block["schema"]) is not int or block["schema"] != 1
+            or block["kernel"] != stage_replay_kernel_id()
+            or not isinstance(block["rows"], list) or not 1 <= len(block["rows"]) <= 32):
+        raise ValueError("Invalid or incompatible stage replay.")
+    results = {}
+    prior_stage, prior_window, allocated, clock = 0, 0, 0, None
+    for row in block["rows"]:
+        item = stage_trace_row(row["address"], row["stage"], row["window"], row["allocated"],
+                               row["own_window"], row["attempt"], row["clock"], row["before"],
+                               row["after"], row["result"])
+        if replay_bytes(row) != replay_bytes(item) or item["address"] in results:
+            raise ValueError("Invalid or duplicate stage replay row.")
+        if item["stage"] < prior_stage or (clock is not None and clock != item["clock"]):
+            raise ValueError("Invalid historical stage order or clock.")
+        clock = item["clock"]
+        if item["stage"] != prior_stage:
+            allocated += prior_window
+            prior_stage, prior_window = item["stage"], item["window"]
+        if item["window"] != prior_window or item["allocated"] != allocated:
+            raise ValueError("Invalid cumulative historical stage allocation.")
+        rec = dict(item["before"])
+        actual = allocate_stage_record(rec, clock, allocated, item["own_window"], item["attempt"])
+        match = replay_bytes(rec) == replay_bytes(item["after"]) and actual == item["result"]
+        results[item["address"]] = dict(match=match, cutoff=actual, offset_seconds=actual-clock,
+                                        retained="stage_cutoff" in item["before"], attempt=item["attempt"])
+    if set(results) != set(observation.get("planned", {})):
+        raise ValueError("Stage replay targets differ from observation.")
+    return dict(scope="stage-allocation-with-recorded-battery-cutoffs",
+                status="matched" if all(r["match"] for r in results.values()) else "mismatch",
+                results=results)
 # END MODULE historical_replay.py
 
 
