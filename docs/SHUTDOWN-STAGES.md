@@ -63,6 +63,15 @@ Example: UPS initially estimates 60 minutes of runtime.
 
 These thresholds are illustrative, not existing stage settings or recommended production values. Estimated runtime changes with load and battery condition. A future design would need to preserve node/UPS dependency policies, redundant power logic, emergency behavior, persistent incident state, bounded retries, recovery/re-arm rules, and the restricted SSH architecture. It should define safe behavior for stale readings, threshold crossings, runtime changes, recovery during a staged incident, and controller shutdown. Require regression tests and physical acceptance before production use. No change to the application is authorized by this proposal.
 
+## Live cluster shutdown — operator evidence
+
+**Date reported:** December 16, 2026  
+**Result:** Successful cluster shutdown, as reported by the operator.
+
+The operator supplied two screenshots in the development conversation as supporting evidence of the cluster shutdown. The original image files were not accessible to the repository-writing session, so the screenshots are not yet archived in GitHub and their detailed contents have not been independently verified.
+
+Evidence status: operator-reported success; screenshot artifacts pending attachment. This is a record of the reported live result, not a substitute for complete physical acceptance. Do not infer exact node counts, guest shutdown completion, timing, power-off state, trigger method, or tested software revision from this record alone. Preserve the existing release and safety acceptance gates.
+
 ## Implementation references
 
 - [Stage grouping and effective stage](../src/pveups_modules/stages.py)
