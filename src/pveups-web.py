@@ -981,6 +981,43 @@ def testing_panel(csrf, s):
     return p
 
 
+def actual_shutdown_panel(csrf, s):
+    p = '<section id="actual-shutdown"><h2>Manual shutdown</h2><p class="critical">This powers off real hosts and guests. Confirm the target before continuing.</p>'
+    nodes = [
+        (n["ip"], n["name"] + " · " + n["ip"])
+        for n in s["nodes"]
+    ]
+    if nodes:
+        for name in sorted(s.get("clusters", {})):
+            members = [n["name"] + " · " + n["ip"] for n in s["nodes"] if n.get("cluster") == name]
+            if members:
+                nodes.append(("cluster:" + name, "Cluster " + name + " — " + ", ".join(members)))
+                nodes.append(("cluster-native:" + name, "NATIVE EMERGENCY " + name + " (quorum/guest risk) — " + ", ".join(members)))
+        p += select("shutdown_target", "Target Proxmox node or cluster", nodes, nodes[0][0])
+        p += '<p class="muted">Unverified receivers will be checked before poweroff. A missing host key must be pinned first.</p>'
+        p += '<button type="button" class="danger" id="shutdown-open"' + ("" if s["firewall"] else " disabled") + '>Shut down selected target</button>'
+        p += (
+            '<dialog id="shutdown-dialog" aria-labelledby="shutdown-title"><h2 id="shutdown-title">Confirm actual shutdown?</h2>'
+            '<p>Power off <strong id="shutdown-target-name"></strong> and its guests now?</p>'
+            '<p class="critical">This requests real shutdown. Normal cluster requests follow the configured mode and deadline. Native emergency requests bypass the guest-first barrier; guests may be forcibly stopped and quorum may be lost.</p>'
+            + form(csrf, "manual_shutdown", hidden("ip", "") + hidden("revision", s.get("revision", "")) + hidden("review", "") + hidden("confirm", "")
+                   + '<p id="shutdown-step" role="status">Step 1 of 2 — Review the target.</p>'
+                   + '<button type="button" class="secondary" id="shutdown-cancel" autofocus>Cancel</button>'
+                   + '<button type="button" class="danger" id="shutdown-next">Continue</button>',
+                   "Confirm shutdown", "danger") + "</dialog>"
+        )
+    else:
+        p += "<p>No Proxmox nodes configured. Add a node first.</p>"
+    offer = s.get("manual_override")
+    if offer and s.get("firewall"):
+        p += '<div class="result error"><h3>Readiness failed — ' + esc(offer["name"]) + '</h3><p>No poweroff request was sent. Send anyway bypasses only the read-only readiness check, not pinned SSH or receiver permissions. This offer expires after two minutes.</p>'
+        p += form(csrf, "manual_shutdown", hidden("ip", offer["ip"]) + hidden("revision", s["revision"])
+                  + hidden("override", "yes") + check("review", "Review target and accept connectivity risk")
+                  + check("confirm", "Confirm one actual shutdown request"), "Send anyway", "danger")
+        p += '<p class="muted">To cancel, leave this offer unused.</p></div>'
+    return p + '<p class="muted">Verify poweroff independently using the host console or BMC.</p></section>'
+
+
 def ensure_cluster(d, name):
     if not isinstance(name, str):
         fail("Invalid cluster ID/name.")
@@ -3074,6 +3111,44 @@ body.workspace{--sidebar-width:224px;--topbar-height:66px}
 .history-current strong{font-size:23px;font-variant-numeric:tabular-nums}
 @media(max-width:720px){.workspace .ups-card .stats>div{padding:8px}.workspace .ups-card .stats strong{font-size:18px}.workspace .power-map-scroll{max-height:360px}}
 
+
+/* UI-03 production workspace */
+.workspace .dashboard-primary .ups-grid{grid-template-columns:minmax(0,1fr)}
+.workspace .dashboard-primary .ups-card,.workspace .dashboard-primary .ups-card:only-child{display:block;padding:12px 14px}
+.workspace .dashboard-primary .ups-card .panelhead:first-child{margin:0;align-items:center}
+.workspace .dashboard-primary .ups-card .panelhead:last-child{margin:8px 0 0;padding:8px 0 0;border-top:1px solid var(--line)}
+.workspace .dashboard-primary .ups-card .ups-metrics{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);gap:14px;align-items:center;margin:10px 0}
+.workspace .dashboard-primary .ups-card .battery-line{display:block;margin:0 0 6px}
+.workspace .dashboard-primary .ups-card .battery-line .metric{display:block;font-size:28px}
+.workspace .dashboard-primary .ups-card .battery-meter{min-width:0}
+.workspace .dashboard-primary .ups-card .stats{margin:0;padding:0 0 0 12px;border:0;border-left:1px solid var(--line);gap:6px 10px}
+.workspace .dashboard-primary .ups-card .stats>div{background:none;padding:0;border-radius:0}
+.workspace .dashboard-primary .ups-card .stats strong{font-size:17px}
+.workspace .dashboard-primary .ups-card .stats .load-bar{margin:4px 0 0;height:4px}
+.workspace .dashboard-primary #dashboard-nodes{padding:0;border:0;background:transparent}
+.workspace .dashboard-primary #dashboard-nodes>.panelhead{margin-bottom:12px}
+.workspace .dashboard-group{padding:10px 12px;margin:0 0 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+.workspace .section-links{display:flex;align-items:center;gap:7px;font-size:12px;white-space:nowrap}
+.workspace .section-links button{padding:3px 5px;color:var(--accent);background:transparent;border:0}
+.workspace .section-links .separator{color:var(--mut)}
+.workspace .power-map .map-link.failed-read{color:var(--danger);stroke-dasharray:6 4;stroke-width:3}
+.workspace .map-key .failed-read{color:var(--danger)}
+.workspace .dashboard-secondary{grid-template-columns:repeat(2,minmax(0,1fr))}
+.workspace .dashboard-secondary .timing-detail{grid-column:1/-1}
+.workspace .dashboard-secondary .timing-detail summary{font-size:14px}
+.workspace .settings-grid section h2{margin-top:0}
+.workspace .settings-grid section .settingsrow{padding:7px 0}
+.workspace .settings-grid section details{margin-top:8px}
+.workspace .summary-grid .tile{padding:12px 14px}
+.workspace .summary-grid .metric{margin-top:5px}
+.workspace .power-alert.good{padding:8px 12px}
+.workspace .power-alert.good small{display:none}
+.workspace .dashboard-health{margin-bottom:8px}
+.workspace .protection-notice{margin-bottom:10px;padding:8px 12px}
+@media(min-width:1251px){.workspace .dashboard-primary{grid-template-columns:minmax(0,60fr) minmax(0,40fr)}}
+@media(max-width:720px){.workspace .dashboard-secondary{grid-template-columns:minmax(0,1fr)}.workspace .dashboard-primary .ups-card .ups-metrics{gap:8px}.workspace .dashboard-primary .ups-card .stats{padding-left:8px}.workspace .dashboard-primary .ups-card .stats strong{font-size:15px}.workspace>header .right{gap:5px}.workspace>header .right button{padding:5px 6px}}
+@media(max-width:360px){.workspace .dashboard-primary .ups-card .ups-metrics{grid-template-columns:minmax(0,1fr)}.workspace .dashboard-primary .ups-card .stats{border:0;padding:8px 0 0}}
+
 """
 
 
@@ -3239,12 +3314,12 @@ def wrap(body, title="UPS Control", csrf=None):
         nav = (
             '<nav aria-label="Primary navigation">'
             + "".join(
-                '<a href="#' + k + '" data-nav="' + k + '" aria-label="' + label + '" title="' + label + '" data-icon="' + {"dashboard":"▦","ups":"▣","protection":"◇","testing":"✓","events":"≡","history":"⌁","settings":"⚙"}[k] + '"><span>' + label + "</span></a>"
+                '<a href="#' + ("policy" if k == "protection" else k) + '" data-nav="' + k + '" aria-label="' + label + '" title="' + label + '" data-icon="' + {"dashboard":"▦","ups":"▣","nodes":"▤","protection":"◇","events":"≡","history":"⌁","settings":"⚙"}[k] + '"><span>' + label + "</span></a>"
                 for k, label in [
                     ("dashboard", "Dashboard"),
                     ("ups", "UPS"),
+                    ("nodes", "Proxmox"),
                     ("protection", "Protection"),
-                    ("testing", "Testing"),
                     ("events", "Events"),
                     ("history", "History"),
                     ("settings", "Settings"),
@@ -3253,7 +3328,7 @@ def wrap(body, title="UPS Control", csrf=None):
             + "</nav>"
         )
     right = (
-        '<div class="right"><button type="button" id="theme-toggle" class="theme-toggle" aria-label="Switch theme">☀ Light</button>'
+        '<div class="right">' + ('<button type="button" class="primary update-launch" data-dialog="software-update">↻ Update</button>' if csrf and 'id="software-update"' in body else '') + '<button type="button" id="theme-toggle" class="theme-toggle" aria-label="Switch theme">☀ Light</button>'
         + (form(csrf, "logout", "", "Sign out", "secondary", True) if csrf else "")
         + "</div>"
     )
@@ -3483,15 +3558,16 @@ def ui_policy(csrf, s, monitor=False):
 
 def ui_action_route(action, requested=""):
     allowed = {
-        "test_ups_all": ("testing", "ups"),
-        "test_ups": ("ups", "testing"),
-        "test_node": ("nodes", "testing"),
+        "test_ups_all": ("ups",),
+        "test_ups": ("ups",),
+        "test_node": ("nodes",),
         "policy": ("policy", "settings"),
     }
     if action in allowed:
         return requested if requested in allowed[action] else allowed[action][0]
     for route, actions in [
-        ("testing", ("testing_run", "testing_history", "manual_shutdown", "topology_simulation")),
+        ("nodes", ("manual_shutdown",)),
+        ("dashboard", ("testing_run", "testing_history", "topology_simulation")),
         ("events", ("logs",)),
         ("ups", ("save_ups", "remove_ups")),
         ("nodes", ("save_node", "save_assignments", "remove_node", "enroll", "download_cleanup", "pin", "save_cluster", "remove_cluster", "verify_cluster")),
@@ -3506,7 +3582,7 @@ def ui_action_route(action, requested=""):
 def ui_place_feedback(out, feedback, route):
     if not feedback:
         return out
-    valid = ("dashboard", "ups", "nodes", "policy", "testing", "events", "settings")
+    valid = ("dashboard", "ups", "nodes", "policy", "events", "settings")
     route = route if route in valid else "dashboard"
     key = "data-subpage" if route in ("nodes", "policy") else "data-page"
     anchor = "<div " + key + '="' + route + '" id="' + route + '">'
@@ -3583,7 +3659,7 @@ def cluster_form(csrf, name="", spec=None):
     fields += field("reserve", "UPS remaining runtime reserve (seconds; 30–300)", spec.get("reserve", 60), "number")
     fields += select("fallback", "When deadline expires", [("hold", "Hold host poweroff; inspect guests"), ("native", "Native graceful poweroff; Proxmox may force remaining guests")], spec.get("fallback", "hold"))
     fields += check("outside", "Active controller runs outside this protected cluster; all members enrolled; no HA", spec.get("outside", False))
-    fields += "<p class=\"muted\">Coordinated mode: any enabled member threshold initiates the entire cluster, including monitor-only members. Full online membership, quorum and the new receiver are checked. Guest shutdown on dependency hosts occurs last. If initial quorum or membership verification fails, no automatic coordinated shutdown is sent; Testing offers explicit native emergency shutdown. Never change quorum votes.</p>"
+    fields += "<p class=\"muted\">Coordinated mode: any enabled member threshold initiates the entire cluster, including monitor-only members. Full online membership, quorum and the new receiver are checked. Guest shutdown on dependency hosts occurs last. If initial quorum or membership verification fails, no automatic coordinated shutdown is sent; Proxmox management offers explicit native emergency shutdown. Never change quorum votes.</p>"
     return form(csrf, "save_cluster", fields, "Save cluster")
 
 
@@ -3642,12 +3718,10 @@ def dashboard_shutdown_button(target, label, enabled):
 
 def dashboard_nodes(s):
     out = (
-        '<section class="tile" id="dashboard-nodes"><div class="panelhead"><h2>Proxmox nodes · '
-        + str(len(s["nodes"]))
-        + '</h2><a href="#nodes">View all</a></div>'
+        '<section id="dashboard-nodes"><div class="panelhead"><h2>Infrastructure</h2><div class="section-links">' + ui_button("ADD", "add-node") + '<span class="separator" aria-hidden="true">|</span><a href="#nodes">View All</a></div></div>'
     )
     if not s["nodes"]:
-        return out + '<p class="muted">No Proxmox nodes configured.</p>' + ui_button("Add Proxmox", "add-node") + "</section>"
+        return out + '<p class="muted">No Proxmox nodes configured.</p></section>'
     def ready(n):
         return n.get("pinned") and n.get("receiver") == "live"
     for group in topology_groups(s):
@@ -3662,9 +3736,7 @@ def dashboard_nodes(s):
                 n.get("receiver"), "Pinned · verify SSH") if n.get("pinned") else "Awaiting key")
             out += ('<div class="node-mini"><div><strong>' + esc(n["name"])
                     + '</strong><small>' + esc(n["ip"])
-                    + ' · ' + ("VM host · last" if n.get("local") else "Remote")
-                    + ' · Receiver v' + str(n.get("receiver_protocol",1))
-                    + ' · ' + ("Last stage" if n.get("local") else "Stage " + str(effective_stage(s, n)))
+                    + (' · Controller host' if n.get("local") else '')
                     + '</small><small class="' + ("good" if ready(n) else "muted") + '">' + esc(status)
                     + '</small></div><div class="node-mini-actions">' + ui_button("Manage", "node-" + n["ip"])
                     + dashboard_shutdown_button(n["ip"], "Shutdown", bool(s.get("firewall") and ready(n))) + "</div></div>")
@@ -3715,7 +3787,7 @@ def power_map(s):
                 '<text class="map-caption" x="492" y="' + str(center+13) + '">' + short(label) + '</text></g>')
     return out + ('</svg></div><div class="map-key"><span class="good">━ Utility / normal reading</span>'
                   '<span class="warn">━ Battery / warning</span><span class="critical">━ Critical battery</span>'
-                  '<span class="muted">┄ Unknown / unavailable</span></div>')
+                  '<span class="failed-read">┅ UPS read failed</span><span class="muted">┄ Unknown / unavailable</span></div>')
 
 
 def power_topology(s):
@@ -3994,9 +4066,6 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out = ""
     out += (
         '<div data-page="dashboard" id="dashboard"><div class="toolbar"><h1>Dashboard</h1><div class="actions">'
-        + ui_button("+ Add UPS", "add-ups", True)
-        + ui_button("+ Add Proxmox", "add-node")
-        + '<button type="button" class="primary update-launch" data-dialog="software-update">↻ Update</button>'
         + local_control(
             csrf, "start_ups", "", "Start UPS monitoring", "", True, not s["ups"] or s["monitor"]
         )
@@ -4025,15 +4094,15 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     )
     out += (
         '<div class="power-alert muted" id="power-alert" role="status"><strong id="power-alert-title">Waiting for power readings</strong><small id="power-alert-detail">No fresh observations yet.</small></div>'
-        '<div class="dashboard-primary"><div><div class="panelhead"><h2>UPS devices</h2><a href="#ups">Manage UPS</a></div>'
+        '<div class="dashboard-primary"><div><div class="panelhead"><h2>UPS devices</h2><div class="section-links">' + ui_button("ADD", "add-ups") + '<span class="separator" aria-hidden="true">|</span><a href="#ups">View All</a></div></div>'
         '<div class="grid ups-grid" id="local-live-telemetry" aria-live="polite"></div><p class="muted small" id="local-telemetry-note">Loading live readings…</p></div><div>'
     )
     out += dashboard_nodes(s) + '</div></div>'
-    out += '<div class="dashboard-secondary">'
+    out += '<div class="dashboard-secondary">' + power_topology(s)
     out += '<section><h2>Shutdown operation status</h2><div id="operation-progress" aria-live="polite">No recent operation loaded.</div><small class="muted">Accepted is not proof of physical poweroff. A running record may survive interruption; check timestamps and host console.</small></section>'
-    out += '<section><h2>Shutdown timing diagnostics</h2><div id="deadline-diagnostics" aria-live="polite">Waiting for retained timing evidence.</div><small class="muted">Estimates from the last valid decision, not authorization or guaranteed battery life. Readiness, cluster checks and new samples may shorten dispatch time.</small><p id="startup-reconciliation" class="muted small"></p></section>'
+    out += '<section class="timing-detail"><details><summary>Shutdown timing diagnostics</summary><div id="deadline-diagnostics" aria-live="polite">Waiting for retained timing evidence.</div><small class="muted">Estimates from the last valid decision, not authorization or guaranteed battery life. Readiness, cluster checks and new samples may shorten dispatch time.</small><p id="startup-reconciliation" class="muted small"></p></details></section>'
     out += '<section><h2>Operational health</h2><p id="receiver-health">Waiting for scheduled receiver checks.</p><p id="incident-storage-health" role="status">Checking incident storage capacity.</p><small class="muted">UPS data is checked continuously. Receiver checks are read-only and scheduled when utility is stable. Authorization alone does not prove readiness.</small></section>'
-    out += power_topology(s) + '</div>'
+    out += '</div>'
     out += (
         '<section><div class="panelhead"><h2>Shutdown protection</h2><span id="dashboard-protection" class="badge">'
         + ("Enabled" if enabled else "Off")
@@ -4048,14 +4117,6 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         )
         + '</p><a href="#policy">Configure protection</a>'
     )
-    if s["nodes"]:
-        out += '<h3>Configured shutdown sequence</h3><div class="topology">'
-        for index, (stage, nodes) in enumerate(stage_batches(s, s["nodes"])):
-            if index:
-                out += '<span class="arrow" aria-hidden="true">→</span>'
-            title = "Controller host · last" if stage == 9 else "Stage " + str(stage)
-            out += '<div class="tile"><small>' + esc(title) + '</small><strong>' + esc(", ".join(n["name"] for n in nodes)) + '</strong></div>'
-        out += '</div><small>Configured order within a triggered batch, not a live countdown or proof of physical shutdown. Independent scopes may start at different times. <a href="#policy">Review shutdown policy</a></small>'
     out += "</section></div>"
     out += (
         '<div data-page="ups" id="ups"><div class="toolbar"><h1>UPS management</h1><div class="actions">'
@@ -4250,7 +4311,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + ui_details("add-node", "Add Proxmox node", node_form(csrf, s=s))
         + cluster_panel(csrf, s)
         + cleanup_panel(csrf)
-        + render_shutdown_preview(s) + "</div>"
+        + actual_shutdown_panel(csrf, s) + "</div>"
     )
     out += (
         '<div data-subpage="policy" id="policy"><section><h2>Shutdown policy</h2><p>ANY UPS on battery can trigger nodes using global defaults. Individual assignments and thresholds are configured in Nodes. Charge or runtime at or below threshold requires consecutive samples. Low or depleted battery alarms act immediately on battery. A nonzero loss timeout applies after two battery samples.</p><p>Saving inventory, UPS assignments or shutdown policy resets automatic protection to off. Monitoring reloads the saved configuration. Review and enable protection again.</p>'
@@ -4274,7 +4335,6 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             "danger",
         )
     out += "</section></div></div>"
-    out += testing_panel(csrf, s)
     out += (
         '<div data-page="events" id="events"><div class="toolbar"><h1>Events &amp; incidents</h1></div><section><div class="panelhead"><h2>System logs</h2>'
         + form(csrf, "logs", "", "Refresh logs", "secondary", True)
@@ -4289,7 +4349,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     )
     out += history_panel(s)
     out += '<div data-page="settings" id="settings"><div class="toolbar"><h1>Settings</h1></div>'
-    out += '<p class="muted">Local appliance configuration. Changes to monitoring preferences and inventory may disarm protection; review status after saving.</p><div class="settings-jump" aria-label="Settings sections">'
+    out += '<p class="muted">Choose a settings category. Configuration changes may disarm protection; review status after saving.</p><div class="settings-jump" aria-label="Settings sections">'
     for target,label in (("network","Network"),("security","Security"),("monitoring","Monitoring"),("notifications","Notifications"),("backups","Backup &amp; updates")):
         out += '<button type="button" class="secondary" data-settings-jump="' + target + '">' + label + '</button>'
     out += '</div><div class="settings-grid">'
@@ -4559,7 +4619,7 @@ function render(d){
    if(chip.dataset.topologyFeed!==u.ip)continue;
    chip.className='dependency-feed '+st[1];chip.title=st[0];chip.setAttribute('aria-label',chip.textContent+' · '+st[0]);
   }
-  for(const link of document.querySelectorAll('[data-map-link]'))if(link.dataset.mapLink===u.ip)link.setAttribute('class','map-link '+st[1]);
+  for(const link of document.querySelectorAll('[data-map-link]'))if(link.dataset.mapLink===u.ip)link.setAttribute('class','map-link '+(fresh&&known&&!r?'failed-read':st[1]));
   for(const source of document.querySelectorAll('[data-map-source]'))if(source.dataset.mapSource===u.ip)source.setAttribute('class',st[1]);
   for(const label of document.querySelectorAll('[data-map-status]'))if(label.dataset.mapStatus===u.ip)label.textContent=st[0];
   if(r){online++;if(r.source===5)batteryCount++;else if(r.source===3)utilityCount++;else otherCount++;if(r.battery_status===4||r.battery_status===3)criticalCount++;}
@@ -4567,9 +4627,9 @@ function render(d){
   const head=document.createElement('div');head.className='panelhead';box.appendChild(head);
   const identity=document.createElement('div');head.appendChild(identity);add(identity,'h3',u.name);add(identity,'small',u.ip+' · SNMP v'+u.version);const metadata=[u.brand,u.location].filter(Boolean).join(' · ');if(metadata)add(identity,'div',metadata,'muted small');
   add(head,'span',st[0],'state '+st[1]);
-  const battery=document.createElement('div');battery.className='battery-line';box.appendChild(battery);add(battery,'small','Battery charge');add(battery,'strong',value(r?.charge,'%'),'metric');
-  const progress=document.createElement('progress');progress.max=100;if(Number.isFinite(r?.charge)&&r.charge>=0&&r.charge<=100)progress.value=r.charge;else{progress.hidden=true;progress.value=0;}progress.setAttribute('aria-label','Battery charge');box.appendChild(progress);
-  const stats=document.createElement('div');stats.className='stats';box.appendChild(stats);
+  const layout=document.createElement('div');layout.className='ups-metrics';box.appendChild(layout);const meter=document.createElement('div');meter.className='battery-meter';layout.appendChild(meter);const battery=document.createElement('div');battery.className='battery-line';meter.appendChild(battery);add(battery,'small','Battery charge');add(battery,'strong',value(r?.charge,'%'),'metric');
+  const progress=document.createElement('progress');progress.max=100;if(Number.isFinite(r?.charge)&&r.charge>=0&&r.charge<=100)progress.value=r.charge;else{progress.hidden=true;progress.value=0;}progress.setAttribute('aria-label','Battery charge');meter.appendChild(progress);
+  const stats=document.createElement('div');stats.className='stats';layout.appendChild(stats);
   for(const [label,v] of [['Remaining runtime',value(r?.runtime,' min')],['Load',value(m.load,'%')],['Input voltage',value(m.input_voltage,' V')],['Output voltage',value(m.output_voltage,' V')]]){const x=document.createElement('div');stats.appendChild(x);add(x,'small',label);add(x,'strong',v);if(label==='Load'&&Number.isFinite(m.load)&&m.load>=0&&m.load<=100){const p=document.createElement('progress');p.className='load-bar';p.max=100;p.value=m.load;p.setAttribute('aria-label','UPS load');x.appendChild(p);}}
   const foot=document.createElement('div');foot.className='panelhead';box.appendChild(foot);add(foot,'small','Last poll: '+(fresh?timeText(t.at):'—'));
   const b=add(foot,'button','Details','secondary');b.type='button';b.dataset.dialog='details-'+u.ip;
@@ -4815,7 +4875,7 @@ if(uiStatus&&['queued','checking','downloading','verifying','installing'].includ
  };
  setTimeout(refreshUI,1000);
 }
-const pages=['dashboard','ups','protection','testing','events','history','settings'];
+const pages=['dashboard','ups','protection','events','history','settings'];
 const sub={nodes:'protection',policy:'protection',network:'settings',security:'settings',monitoring:'settings',backups:'settings'};
 const defaults={protection:'nodes'};
 let selection='dashboard',initial=true;
@@ -4844,7 +4904,7 @@ function route(){
 
  for(const p of document.querySelectorAll('[data-page]'))p.hidden=p.dataset.page!==page;
  for(const p of document.querySelectorAll('[data-subpage]'))p.hidden=p.dataset.subpage!==tab;
- for(const a of document.querySelectorAll('nav a[data-nav]')){if(a.dataset.nav===page)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')}
+ for(const a of document.querySelectorAll('nav a[data-nav]')){if(a.dataset.nav===(page==='protection'&&tab==='nodes'?'nodes':page))a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')}
  for(const a of document.querySelectorAll('a[data-subnav]')){if(a.dataset.subnav===tab)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')}
  window.scrollTo(0,0);
  try{sessionStorage.setItem('pveups-page',target)}catch{}
