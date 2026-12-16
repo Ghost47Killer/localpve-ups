@@ -60,6 +60,30 @@ class Index(unittest.TestCase):
         self.assertEqual(json.loads(journal.read_text())["status"],"interrupted")
         self.assertEqual(c.pending_ids("manual"),[])
 
+    def test_definite_legacy_history_cached_until_evidence_changes(self):
+        address = "192.0.2.2"
+        generation = c.LegacyEvidenceGeneration()
+        self.addCleanup(generation.close)
+        with patch.object(c, "_LEGACY_EVIDENCE_GENERATION", generation):
+            for n in range(100):
+                path = self.journal("manual", format(n, "032x"), "finished")
+                self.write(path, dict(id=format(n, "032x"), status="finished",
+                    nodes={address: {"state": "not_sent", "enrollment_id": "fixture"}}))
+            with patch.object(c, "operation_read", wraps=c.operation_read) as read:
+                self.assertEqual(c.legacy_manual_candidates({address}), {address: []})
+                self.assertGreaterEqual(read.call_count, 100)
+                read.reset_mock()
+                self.assertEqual(c.legacy_manual_candidates({address}), {address: []})
+                self.assertEqual(read.call_count, 0)
+                path = self.journal("manual", "f"*32, "finished")
+                self.write(path, dict(id="f"*32, status="finished",
+                    nodes={address: {"state": "uncertain", "enrollment_id": "fixture"}}))
+                result = c.legacy_manual_candidates({address})
+                self.assertEqual(len(result[address]), 1)
+                self.assertEqual(result[address][0][2]["state"], "uncertain")
+                self.assertGreaterEqual(read.call_count, 101)
+                self.assertNotIn(address, generation.clean)
+
     def test_corrupt_index_member_fails_closed(self):
         c.pending_initialize("automatic")
         identity="a"*32

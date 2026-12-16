@@ -2859,6 +2859,13 @@ def legacy_manual_candidates(addresses):
         result = scan_legacy_manual_candidates(addresses)
         if generation.fd is not None and generation.changed():
             fail("Legacy manual evidence changed during reconciliation; retry after it is stable.")
+    # Definite non-deliveries cannot seed a legacy latch. Treat a scan
+    # containing only those outcomes as negative, without discarding any
+    # accepted, uncertain, unknown or otherwise non-definite evidence.
+    # Reuse is still guarded by the same filesystem generation and leases.
+    result = {address: [item for item in entries
+                        if item[2].get("state") not in COORDINATOR_DEFINITE]
+              for address, entries in result.items()}
     if generation.fd is not None:
         if len(generation.clean) + len(result) > 64:
             generation.clean.clear()
