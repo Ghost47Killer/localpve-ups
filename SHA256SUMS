@@ -1,4 +1,4 @@
-f579c9b6eb166747919466349bfddf2353379dffa54bd7931a38d4583c968b48  .github/workflows/lab-regression.yml
+cff1c55628a32173d9ef60f9a8c3013f010bd2c9f162fa6d1bc7c05277291ec1  .github/workflows/lab-regression.yml
 668a0291b9c16c4929168826d338081890db4f7bee813bf5cdeff644a6a20bdb  .github/workflows/ui-theme.yml
 1c4bb36affdc9eb360c00df10f5cbe9886a8f72c28a507a354737f55a86983f5  archive/installers/pveups-installer-v0.2.1.sh
 acc13d90c128d1e01fdc95eee02e4cbb5075b6a0efa5c3ecc1b7859ad3261d1f  archive/installers/pveups-installer-v0.2.2.sh
@@ -84,6 +84,7 @@ a19f5a5ecb832320fbb1bbabbeb861d7572a5a96d9e552fa87b13b48a65c8b6b  tools/test-con
 333df814cdf753ef4307907103abbeb510a8d31cac5d20409c9ff1de9ca55483  tools/test-controller-maintenance-review.py
 cb0a6f961656d18f6c6388db8285632c8a63c7950228a8aa021819c864d9ca6c  tools/test-controller-maintenance.py
 379f9396f09610096b9015a9f5b3a0e756bc39d161fa3508b0688b8cf0798906  tools/test-deadline-diagnostics.py
+234f76a826f15602e4453df7267215b31d5b4876051da33027836a64fd7833d0  tools/test-fetch-published-release.py
 ade86e9f94f60c5b1a1864a84991804dbf99bb87431882f1c2a8bf20f72fc1bd  tools/test-history-export.py
 8fe390a6a733f0604615b8c061ac01d763679584a9cbca3dc800f474b049e3e7  tools/test-history.py
 b7140594720f99b3e1f948b6c85b3777434eb240c0bb384f59e175c9050136e9  tools/test-incident-archive.py
@@ -114,6 +115,7 @@ c625bc773393bffdb0c9f4d293f41c04f3d7bac554ccc3fcd724f1efd96f8c48  tools/test-ui-
 cae5281bc18c56cb1d2075f181fa486d1d18d1503476af198666d72cfdf44af4  tools/verify-receiver-v2.py
 134ec0d5eea7b49808f97ae4eb2768e50963e8168ef1189c532648c348a3277f  updates/browser-update-unit.py
 85b1412ddd16d27db809dd89a199850ee6b9651dc04d25b372476240d695677c  updates/browser-update.py
+7a194caf48288599dc03183c4c02145d9f688d89c530619734b12810838fba16  updates/fetch-published-release.py
 2b17d63c5396eb989da48348c33f76391b586c6ccd920c2964f776b53f43828c  updates/pveups-local-update-v0.3.3.sh
 81da6aa645314e26c1a18f21499b4b2e65a3ecc913ee590d168036b696c47d6a  updates/pveups-local-update-v0.3.4.sh
 da176ad44d8b6fddc46b75a083ecf3ab80c3095a52d90aaa07fe81895c8132c2  updates/pveups-local-update-v0.3.5.sh

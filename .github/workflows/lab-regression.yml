@@ -84,6 +84,7 @@ jobs:
           python3 tools/test-signed-release.py
           python3 tools/test-signing-rotation.py
           python3 tools/test-prepare-signed-release.py
+          python3 tools/test-fetch-published-release.py
           python3 tools/test-browser-update.py
           python3 tools/test-signed-update-recovery.py
           python3 tools/test-controller-effective.py
