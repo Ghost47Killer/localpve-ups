@@ -17,6 +17,10 @@ Signature verification is mandatory for every signed installation. Follow [signe
 
 [Independent and installed acceptance](NEXT-AUDIT-CHECKPOINT.md), recovery exercises, effective security checks, extended scale and soak measurements and [physical validation](VALIDATION.md) remain required before operational reliance on automatic protection. Track incomplete tests separately from standard publication. Never report an unperformed test as passed. Keep protection disabled until the applicable checks pass and the operator explicitly reviews and enables it. Publication does not authorize a shutdown test.
 
+## v1.0.6 candidate
+
+PR #37 merged the integrated UI changes, including PR #39. The owner requested a version increase. This candidate does not alter the live production pin; publish only after the exact main application commit passes regression and UI checks. Installed/physical acceptance remains separate and unverified.
+
 ## v1.0.5 decision
 
 The owner requested standard publication following PR #35. No signed bundle is planned for this release. Physical tests, installed v1.0.5 acceptance and long-duration testing remain open. Previous VM observations cover only v1.0.4. Verify real telemetry, guest and host shutdown sequencing, recovery and sustained operation before relying on this version.

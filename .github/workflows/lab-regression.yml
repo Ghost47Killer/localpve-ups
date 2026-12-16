@@ -96,7 +96,7 @@ jobs:
           bash -n pveups-update.sh
           bash pveups-update.sh --self-test
           python3 -m json.tool release-channel.json >/dev/null
-      - name: Build v1.0.5 and check archived v0.5.4 without privileges
+      - name: Build v1.0.6 and check archived v0.5.4 without privileges
         if: ${{ steps.scope.outputs.scope == 'full' }}
         run: |
           python3 tools/build-modules.py --check

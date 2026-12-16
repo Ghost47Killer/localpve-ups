@@ -20,17 +20,29 @@ def evaluate(c, history, addr, r, now):
     h = history.setdefault(
         addr, {"battery_count": 0, "threshold_count": 0, "last_battery": None, "confirmed": False}
     )
+    # A missed/invalid observation breaks consecutive threshold sampling,
+    # but must not restart the elapsed timer of a confirmed, recent outage.
+    # Use monotonic sample freshness; never infer outage across a long gap.
+    last = h["last_battery"]
+    since = h.get("battery_since")
+    recent = (since is not None and last is not None
+              and since <= last <= now <= last + 2 * c.get("poll", 5) + 10)
+    established = h.get("outage_start_confirmed", h["confirmed"])
+
+    def break_sequence():
+        h.update(threshold_count=0, battery_count=0)
+        h["outage_start_confirmed"] = bool(established and recent)
+        if not h["outage_start_confirmed"]:
+            h["battery_since"] = None
+
     if r is not None:
         try:
             validate_reading(r)
         except RuntimeError:
-            h.update(threshold_count=0, battery_count=0, battery_since=None)
+            break_sequence()
             return False, "invalid reading"
     if r is None:
-        h["threshold_count"] = 0
-        h["battery_count"] = 0
-        h["battery_since"] = None
-        last = h["last_battery"]
+        break_sequence()
         elapsed = now - last if last is not None else -1
         return (
             bool(c["loss_timeout"] and h["confirmed"] and elapsed >= c["loss_timeout"]),
@@ -39,19 +51,21 @@ def evaluate(c, history, addr, r, now):
     on = r["source"] == 5
     if not on:
         # Other sources (bypass, booster, reducer, off) do not establish battery outage.
-        h.update(battery_count=0, threshold_count=0, last_battery=None, confirmed=False, battery_since=None)
+        h.update(battery_count=0, threshold_count=0, last_battery=None,
+                 confirmed=False, battery_since=None, outage_start_confirmed=False)
         return False, "not on battery"
-    last = h.get("last_battery")
-    if h.get("battery_since") is None or now < h["battery_since"] or (last is not None and now - last > 2 * c.get("poll", 5) + 10):
-        h.update(battery_since=now, battery_count=0, threshold_count=0, confirmed=False)
+    if not recent:
+        h.update(battery_since=now, battery_count=0, threshold_count=0,
+                 confirmed=False, outage_start_confirmed=False)
     h["battery_count"] += 1
     h["last_battery"] = now
     if h["battery_count"] >= 2:
         h["confirmed"] = True
+        h["outage_start_confirmed"] = True
     if r["battery_status"] in (3, 4):
         return True, "UPS reports low/depleted battery while on battery"
     limit = c.get("max_battery_seconds", 0)
-    if limit and h["battery_count"] >= 2 and now - h["battery_since"] >= limit:
+    if limit and h["confirmed"] and now - h["battery_since"] >= limit:
         return True, "maximum time on battery reached"
     critical = r["charge"] <= c["charge"] or r["runtime"] <= c["runtime"]
     h["threshold_count"] = h["threshold_count"] + 1 if critical else 0
@@ -114,6 +128,13 @@ def initialize_decision_clock(state, boot_id):
             scope["history"] = {}
         else:
             for history in scope.get("history", {}).values():
-                # Require fresh readings after a service restart.
-                history.update(battery_count=0, threshold_count=0, confirmed=False)
+                # Retain only an established outage start on the same boot.
+                # Fresh consecutive readings must requalify any authorization.
+                established = bool(history.get("outage_start_confirmed", history.get("confirmed", False))
+                                   and history.get("battery_since") is not None
+                                   and history.get("last_battery") is not None)
+                history.update(battery_count=0, threshold_count=0, confirmed=False,
+                               outage_start_confirmed=established)
+                if not established:
+                    history["battery_since"] = None
     state["clock_boot_id"] = boot_id
