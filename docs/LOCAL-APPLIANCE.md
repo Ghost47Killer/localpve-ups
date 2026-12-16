@@ -192,3 +192,19 @@ The final maintenance preflight and signed-idle check run after durable recovery
 ### Single-channel transition
 
 Before merging/publishing this launcher, complete the integrated backend regression and owner-reviewed release acceptance. Publish `release-channel.json` with the exact passing main application commit and push workflow receipt, version 1.0.6 and the unchanged historical migrations plus 1.0.0–1.0.6. Do not pin an unmerged PR head, a self-referential publication commit, a failed run or a stale release. Existing v1 controllers can receive the new launcher via the verified bootstrap after publication; the previous saved preference is ignored. Until publication, the updater will safely refuse a v1 downgrade. Signed installations continue to require independently owner-signed staging; changing a channel label does not convert their trust model.
+
+## Encrypted export of private backups (candidate)
+
+The optional console utility encrypts an existing local configuration backup using native age X25519 public-key encryption. It never creates a new plaintext archive or generates a decryption key on the controller. It does not replace the local backup, alter the firewall, restore data, or add a web action. Use it only from a trusted administrator console and reviewed matching checkout after installed acceptance.
+
+1. On an independently secured recovery machine with a trusted age installation, generate an identity using `age-keygen -o recovery.agekey` and obtain its public recipient using `age-keygen -y recovery.agekey`. Protect and independently back up the identity; do not copy it to UPS Control.
+2. Provision the Debian `age` package through your trusted administrator maintenance process. Do not disable the appliance firewall to install it. Verify the public recipient independently.
+3. Select a private backup filename from the controller. From the reviewed checkout run:
+
+       sudo python3 -I tools/encrypt-backup.py BACKUP_FILENAME --recipient AGE_PUBLIC_RECIPIENT
+
+   The utility writes a separate root-only `.age` file in `/var/backups/pveups`; it never overwrites an existing export. It rejects unsafe paths, links, permissions, input changes and oversized archives.
+4. Transfer only the encrypted export through an authorized private transfer method. On the recovery machine, verify decryption using `age --decrypt --identity recovery.agekey --output PRIVATE_OUTPUT ENCRYPTED_FILE` inside a private directory (umask 077). Verify recovery contents without displaying credentials. Keep the identity separately from the backup. Do not export plaintext to shared storage.
+5. Keep the original until the encrypted copy and restore procedure have been verified. Removal of the original is a separate operator decision; ordinary local backups and upgrade rollback snapshots are still plaintext. The existing policy restore workflow accepts the original approved private format, not ciphertext. Decryption and any actual restore require a separate, reviewed recovery operation; never restore old incident state or authorization.
+
+This is encrypted configuration export, not complete encrypted VM backup or automatic disaster recovery.

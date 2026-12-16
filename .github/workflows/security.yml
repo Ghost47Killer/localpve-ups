@@ -18,6 +18,14 @@ jobs:
         run: |
           sha256sum -c SHA256SUMS
           python3 tools/build-modules.py --check
+      - name: Install authenticated encryption test dependency
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends age
+      - name: Verify encrypted backup export and authenticated roundtrip
+        env:
+          PVEUPS_REQUIRE_AGE: "1"
+        run: python3 tools/test-encrypt-backup.py
       - name: Targeted static and security regressions
         run: |
           python3 tools/test-security-hardening.py

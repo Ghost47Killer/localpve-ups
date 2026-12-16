@@ -48,3 +48,7 @@ The dedicated security workflow adds targeted, fail-closed regression checks. It
 ## P0 outage timing safety (BUG-001)
 
 Retain a previously confirmed monotonic battery start through missing or invalid samples only within the existing freshness window (twice the configured poll interval plus ten seconds). The confirmed timer retains elapsed time, but the elapsed-time trigger requires two fresh battery samples after a gap. Consecutive charge/runtime thresholds still requalify after gaps. An unconfirmed outage, long gap, utility return or backward clock cannot inherit the start time. Same-boot restart retains established timing evidence but requires fresh consecutive battery observations; reboot clears timing history. Historical replay binds to the changed decision kernel and retains the new Boolean continuity marker. The dedicated fixture suite covers missed/invalid samples, loss timeout, restart, recovery and incident replay; independent installed acceptance remains open.
+
+### Encrypted export (SEC-004)
+
+The console-only `tools/encrypt-backup.py` supports authenticated age encryption of existing private archives without storing a private decryption identity on the controller. The export is separate, exclusive and root-only. See [the recovery procedure](LOCAL-APPLIANCE.md#encrypted-export-of-private-backups-candidate). Existing local and updater rollback archives remain plaintext; export, verify recovery off-controller, and independently manage retention and encrypted VM snapshots. No automatic deletion or restore is authorized.
