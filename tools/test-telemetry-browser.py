@@ -180,6 +180,8 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(page.locator('#ui-dialog')).to_be_visible()
                         expect(page.locator('#ui-dialog-title')).to_have_text('Update UPS Control')
                         expect(page.locator('#ui-dialog')).to_contain_text('Only independently signed')
+                        expect(page.locator('#ui-dialog #software-update > summary')).not_to_be_visible()
+                        expect(page.locator('#ui-dialog .update-card')).to_have_count(2)
                         page.locator('#ui-dialog-close').click()
                         expect(page.locator('#ui-dialog')).not_to_be_visible()
                         expect(page.locator('#dashboard')).to_be_visible()
