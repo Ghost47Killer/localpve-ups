@@ -6,14 +6,22 @@ The owner may publish a standard release without a signing key after the softwar
 
 1. Use a new version for each release. Merge reviewed changes through a PR. Update the changelog, controller, dashboard, installation instructions and migration support together. Refresh pins with `python3 tools/checksums.py`. Verify deterministic assembly, the complete checksum inventory, migration order and signed-only refusal paths.
 2. Require successful PR regression and successful main push regression and UI checks on the exact application commit. Resolve software failures before publishing. Record the application SHA, regression run ID, owner approval and limitations in the release notes.
-3. Tag the exact application commit once. Attach its SHA256SUMS and installer and verify the published downloads. Publish the approved version, application SHA, run ID and ordered migration history in a separate main PR. Preserve every existing anchor. Refresh SHA256SUMS for the changed channel file. Never pin the publication commit itself.
+3. Tag the exact application commit once. Attach its SHA256SUMS, pveups-install.sh and pveups-update.sh and verify the published downloads. Publish the approved version, application SHA, run ID and ordered migration history in a separate main PR. Preserve every existing anchor. Refresh SHA256SUMS for the changed channel file. Never pin the publication commit itself.
 4. Verify publication CI, both commit IDs, the tag, fresh installer, PowerShell bootstrap and normal VM updater discovery. Earlier launchers with lower version limits require the [verified one-time replacement](LOCAL-APPLIANCE.md).
 
 ## Automatic standard publication (Issue #44)
 
 The trusted main workflow `auto-publish.yml` reconciles production after the main regression/UI workflows complete, every 30 minutes and on manual dispatch. It identifies the first-parent application version transition, requires the next sequential migration, verifies the exact merged application PR and main push receipts, verifies the complete immutable checksum inventory, creates or verifies the release tag/assets, then creates a separate publication PR. It waits for successful publication PR regression before requesting a normal GitHub merge with an exact head lease; no force push or admin bypass. The new production pin names the application commit, not the publication commit.
 
+### Working from chat
+
+Ask the repository-connected chat to implement and test a change on a branch, open a PR, watch required checks and merge the exact tested head when authorized. For a production release, request the next sequential version in the application PR and leave the live channel unchanged. Same-version changes do not publish. Keep the installer banner, dashboard installed label and changelog heading consistent with the controller version. Verify the migration and launcher support the new target.
+
+After merge, monitor both main runs and automatic publication. The publication PR may wait for the next scheduled run after its own regression passes. Check the publication merge regression and subsequent audit before reporting success. Verify fresh installer and PowerShell discovery and the previous standard dashboard verifier against the live channel. Report any tests that require equipment separately. Controller updates remain operator initiated.
+
 ### Initial setup (owner)
+
+- Enable release immutability in GitHub repository settings before the next release. The publisher verifies the draft before publishing and requires GitHub to report the public release immutable before advancing the channel. Earlier mutable releases remain unchanged.
 
 - Review and merge the automation PR only after its regression checks pass.
 - Configure a repository-scoped fine-grained automation credential as the Actions secret `PVEUPS_RELEASE_TOKEN`: Actions read, Contents read/write and Pull requests read/write, with no branch-protection or ruleset bypass. Do not use a personal unrestricted administrator token. GitHub-generated workflow tokens normally suppress downstream workflow events, so a restricted automation credential is required to trigger the publication PR checks. Enforce required regression checks and up-to-date branches in the main ruleset; allow ordinary merge commits.
@@ -22,7 +30,7 @@ The trusted main workflow `auto-publish.yml` reconciles production after the mai
 
 ### Failure and recovery
 
-Inspect Actions logs. Missing/failed/pending/cancelled receipts retain the old production pin. A stale main base, divergent ancestry, unexpected PR diff, altered release asset, conflicting tag, incomplete release or orphaned automatic branch blocks publication and requires review; never force-push, overwrite immutable assets or downgrade. After resolving the issue using ordinary reviewed changes, rerun the reconciler. If an orphan branch is confirmed unused, remove it through normal repository administration before retrying. Verify the publication merge CI, release assets and update discovery; installed/physical acceptance remains independent. Never disable signed-only checks or arm a controller from this workflow.
+Inspect Actions logs. Missing/failed/pending/cancelled receipts retain the old production pin. A partial draft can resume by uploading missing files only. A stale main base, divergent ancestry, unexpected PR diff, altered release asset, conflicting tag, incomplete public release or orphaned automatic branch blocks publication and requires review; never force-push, overwrite immutable assets or downgrade. After resolving the issue using ordinary reviewed changes, rerun the reconciler. If an orphan branch is confirmed unused, remove it through normal repository administration before retrying. Verify the publication merge CI, release assets and update discovery; installed/physical acceptance remains independent. Never disable signed-only checks or arm a controller from this workflow.
 
 ## Signed-only installations
 
