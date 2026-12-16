@@ -85,17 +85,28 @@ Remaining result verification: inspect host/guest shutdown logs if graceful gues
 
 The screenshots were visually inspected in the conversation; original binary attachments are not yet archived in this repository because the available repository interface cannot transfer the local attachments directly. The text above transcribes the relevant evidence without claiming binary archival.
 
-## Live automatic battery-triggered shutdown — operator-reported acceptance
+## Live automatic battery-triggered shutdown — acceptance evidence
 
 **Date:** December 16, 2026.  
-**Configured battery charge threshold:** 98%.  
-**Verdict:** PASS, operator-reported for this test scenario.
+**Automatic operation finished:** 01:35:09 AM local time (06:35:09 UTC, using the operator's EST time zone).  
+**Configured battery charge threshold:** 98% (operator confirmed).  
+**Verdict:** PASS — three of three receiver requests accepted in the application screenshot; all protected equipment shut down successfully according to the operator.
 
-The operator enabled automatic shutdown protection, allowed the UPS to operate on battery and discharge toward the configured 98% charge threshold, and reported that all protected equipment shut down successfully without observed problems. This is a separate test from the earlier manual cluster shutdown and is positive end-to-end evidence for the automatic protection path.
+The operator enabled automatic shutdown protection and allowed the UPS to discharge on battery toward the configured threshold. The subsequent Last shutdown activity screenshot contains two finished operations, each with three accepted results:
 
-The earlier policy screenshot shows a 98% threshold, 10-minute runtime threshold and three consecutive critical readings; it predates the successful test and does not prove the precise settings or trigger sample at execution. The operator explicitly confirmed the 98% setting. Exact trigger telemetry, node-by-node delivery receipts, host/guest shutdown logs, final controller state and installed build identity for this automatic run have not yet been supplied. Do not reuse the earlier manual-test screenshots as automatic-test evidence. Physical bare-metal acceptance, other fault/recovery scenarios and formal release gates remain separate.
+| Node | Address | Manual (01:24:33 AM) | Automatic (01:35:09 AM) |
+| --- | --- | --- | --- |
+| Test 01 | 192.168.3.4 | Accepted | Accepted |
+| Test 02 | 192.168.3.5 | Accepted | Accepted |
+| Test 03 | 192.168.3.6 | Accepted | Accepted |
 
-The 98% threshold was used to expedite testing, not as a recommended normal operating threshold. Restore the intended operational policy and explicitly review/re-arm automatic protection before relying on it.
+Both cards state "Accepted; physical poweroff unverified" for each receiver. Six of six requests across the two distinct operations were accepted. This screenshot substantiates completion of the automatic dispatch operation and receiver acceptance, not independent proof of physical shutdown. The operator separately reported that everything shut down without observed problems. The earlier hypervisor screenshot supports only the manual test; it must not be attributed to the automatic test.
+
+The earlier policy screenshot shows a 98% threshold, 10-minute runtime threshold and three consecutive critical readings. It predates the automatic run. Exact triggering telemetry, persisted incident/receiver logs, host/guest shutdown logs, independent final hypervisor state for the automatic run and exact installed build identity are not yet supplied. Physical bare-metal acceptance, other fault/recovery scenarios and formal release gates remain separate.
+
+The 98% threshold was used to expedite testing, not as a recommended normal operating threshold. Restore the intended operational policy and explicitly review/re-arm protection before relying on it.
+
+Screenshot evidence was visually reviewed and transcribed; binary image archival remains pending.
 
 ## Implementation references
 
