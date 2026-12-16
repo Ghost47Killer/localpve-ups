@@ -3416,6 +3416,47 @@ body:not(.workspace) .login p:last-child{margin:14px 0 0}
 @media(max-width:1100px){.workspace .dashboard-primary{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:720px){.workspace>header nav a{font-size:12px;gap:5px;padding:8px 5px}.workspace>header nav a .nav-icon{width:18px;height:18px}.workspace .status-action{padding:8px}.workspace .dependency-row{grid-template-columns:1fr;gap:4px}.workspace .dashboard-primary .ups-card .stats strong,.workspace .dashboard-primary .ups-card:only-child .stats strong{font-size:16px}.workspace #power-topology .power-map{max-height:none}}
 
+
+/* UI-08: responsive history navigation and charts. */
+.history-workspace{min-width:0}
+.history-workspace .toolbar{align-items:center;flex-wrap:wrap;gap:12px}
+.history-workspace .toolbar h1{margin:0}
+.history-workspace .history-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.history-workspace .history-actions a,.history-device-card .history-open{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:var(--field);border-radius:7px;padding:9px 12px;font-size:13px;text-decoration:none}
+.history-workspace .history-actions a:hover,.history-device-card .history-open:hover{border-color:var(--accent);color:var(--accent)}
+.history-workspace .history-controls{margin-bottom:14px;padding:14px 16px}
+.history-workspace .history-select{display:flex;align-items:end;gap:10px;flex-wrap:wrap;margin:0}
+.history-workspace .history-select label{flex:1;min-width:0;max-width:420px;margin:0}
+.history-workspace .history-select button{min-height:36px}
+.history-workspace .history-ranges{margin:12px 0;gap:7px}
+.history-workspace .history-ranges a{padding:9px 13px;font-size:13px}
+.history-workspace .history-range-summary{display:flex;align-items:center;gap:10px;flex-wrap:wrap;color:var(--mut);font-size:13px;margin:8px 0 0}
+.history-workspace .history-chart-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-bottom:16px}
+.history-workspace .history-chart-grid section{padding:16px;overflow:hidden}
+.history-workspace .history-chart-grid h2{margin:0;font-size:17px}
+.history-workspace .history-current strong{font-size:28px}
+.history-workspace .history-plot{display:block;max-width:100%;height:auto;min-height:150px}
+.history-workspace .history-diagnostics{margin-top:16px}
+.history-workspace .history-diagnostics summary{cursor:pointer;font-weight:650}
+.history-workspace .history-diagnostics p{margin:8px 0;color:var(--mut)}
+.history-workspace .history-legend{display:flex;gap:16px;flex-wrap:wrap;margin:10px 0 0;font-size:13px}
+.history-workspace .history-legend span{display:inline-flex;align-items:center;gap:6px}
+.history-workspace .history-legend i{width:14px;height:4px;border-radius:3px;background:var(--accent)}
+.history-workspace .history-legend .battery i{background:#d97706}
+.history-workspace .history-legend .unknown i{background:#94a3b8}
+.history-workspace .history-empty{padding:24px;min-height:100px}
+.history-workspace .history-empty h2{margin-top:0}
+.history-workspace .tablewrap{max-width:100%;overflow-x:auto}
+#history .history-card-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr))}
+#history .history-device-card{padding:16px;min-width:0}
+#history .history-device-heading{display:flex;align-items:center;gap:12px;margin-bottom:12px}
+#history .history-device-heading svg{width:32px;height:32px;flex:none;color:var(--accent)}
+#history .history-device-heading h3{margin:0;font-size:18px}
+#history .history-device-heading small{display:block;overflow-wrap:anywhere}
+#history .history-device-card .history-open{color:var(--accent);font-weight:650}
+@media(max-width:1050px){.history-workspace .history-chart-grid{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:640px){.history-workspace .history-controls,.history-workspace .history-chart-grid section{padding:12px}.history-workspace .history-select label{flex-basis:100%}.history-workspace .history-plot{min-height:0}.history-workspace .history-actions a{padding:8px}.history-workspace .history-ranges a{padding:7px 9px}}
+
 """
 
 
@@ -4243,54 +4284,83 @@ def history_range_links(address, selected=None, timeline=False):
     return out + '</div>'
 
 
-def history_page(data, hours):
+def history_workspace(body, title, csrf=None):
+    # Separate read-only routes must link back to the main workspace.
+    page = wrap('<div class="history-workspace">' + body + '</div>', title, csrf)
+    if csrf:
+        page = page.replace('<a href="#', '<a href="/#')
+        page = page.replace('data-nav="history"', 'data-nav="history" aria-current="page"', 1)
+    return page.replace('</head>', '<script src="/history.js" defer></script></head>', 1)
+
+
+def history_device_select(address, hours, ups, timeline=False):
+    choices = [(u["ip"], u["name"] + " · " + u["ip"]) for u in ups]
+    if address not in {a for a, _ in choices}:
+        choices.append((address, address))
+    route = "/pveups-history-events" if timeline else "/pveups-history-view"
+    return ('<form class="history-select" method="get" action="' + route + '">'
+            + select("ip", "UPS device", choices, address)
+            + hidden("hours", str(hours)) + '<button type="submit">View history</button></form>')
+
+
+def history_page(data, hours, csrf=None, ups=()):
     import datetime
     def utc(at):
         return datetime.datetime.fromtimestamp(at, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     query = urllib.parse.urlencode(dict(ip=data["address"],hours=hours))
-    out = '<div class="toolbar"><h1>UPS history · '+esc(data["address"])+'</h1><div class="actions"><a href="/#history">Back to history</a> <a href="/pveups-history?'+esc(query)+'">Export CSV</a> <a href="/pveups-history-events?'+esc(query)+'">Recorded timeline</a></div></div>'
+    name = next((u["name"] for u in ups if u["ip"] == data["address"]), data["address"])
+    out = '<div class="toolbar"><h1>UPS history</h1><div class="history-actions"><a href="/#history">Back to history</a><a href="/pveups-history?' + esc(query) + '">Export CSV</a><a href="/pveups-history-events?' + esc(query) + '">Recorded timeline</a></div></div>'
+    out += '<section class="history-controls">' + history_device_select(data["address"], hours, ups)
     out += history_range_links(data["address"], hours)
-    out += '<section><p>'+esc(utc(data["start"]))+' — '+esc(utc(data["end"]))+'</p><p class="muted">Observed samples only. Amber markers = on battery; grey = unknown. Blank sections are missing data, not utility power. Longer windows are downsampled.</p>'
-    diag=data.get("diagnostics")
-    if diag:
-        oldest=utc(diag["address_oldest"]) if diag["address_oldest"] is not None else "None"
-        shared_oldest=utc(diag["oldest"]) if diag["oldest"] is not None else "None"
-        estimate=("{:.2f} days".format(diag["estimated_days"]) if diag["estimated_days"] is not None else "Insufficient recent samples")
-        dropped=str(diag["dropped_session"]) if diag["dropped_session"] is not None else "Unavailable"
-        out += '<p>Configured retention: '+esc(str(diag["configured_days"]))+' days · Shared sample utilization: '+esc(str(diag["total_rows"]))+' / '+esc(format(diag['max_rows'], ','))+'</p>'
-        out += '<p>Oldest retained sample for this UPS: '+esc(oldest)+' · Oldest across all UPS devices: '+esc(shared_oldest)+'</p>'
-        out += '<p>Estimated retention at recent observed rate: '+esc(estimate)+' · Dropped samples (current monitor session): '+esc(dropped)+'</p>'
+    out += '<div class="history-range-summary"><strong>' + esc(name) + '</strong><span>' + esc(utc(data["start"])) + ' — ' + esc(utc(data["end"])) + '</span></div>'
+    if data["rows"]:
+        out += '<div id="history-zoom" class="history-zoom-controls" data-start="' + str(data["start"]) + '" data-end="' + str(data["end"]) + '" hidden>'
+        out += '<label>Zoom<select id="history-scale"><option value="1">Full range</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select></label>'
+        out += '<label class="history-pan">Position<input id="history-pan" type="range" min="0" max="1000" value="1000" disabled></label>'
+        out += '<button type="button" id="history-reset" class="secondary">Reset zoom</button></div><p class="history-viewport muted" id="history-viewport" role="status"></p>'
+        out += '<div class="history-legend"><span><i></i>Observed value</span><span class="battery"><i></i>On battery</span><span class="unknown"><i></i>Unknown reading</span></div>'
+        out += '<small>Blank sections indicate missing data. Longer ranges may contain downsampled observations.</small>'
+    out += '</section>'
     if not data["rows"]:
-        return wrap(out+'<p>No samples in this window.</p></section>',"UPS history")
-    out += '<div id="history-zoom" class="history-zoom-controls" data-start="' + str(data["start"]) + '" data-end="' + str(data["end"]) + '" hidden>'
-    out += '<label>Zoom<select id="history-scale"><option value="1">Full range</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select></label>'
-    out += '<label class="history-pan">Position<input id="history-pan" type="range" min="0" max="1000" value="1000" disabled></label>'
-    out += '<button type="button" id="history-reset" class="secondary">Reset zoom</button></div><p class="history-viewport muted" id="history-viewport" role="status"></p>'
-    out += '<p class="muted">Zoom uses loaded, possibly downsampled observations. Select a shorter time range for higher detail.</p></section><div class="history-chart-grid">'
-    for index,title,maximum in ((2,"Battery charge (%)",100),(3,"Runtime (minutes)",max(10,max((r[3] or 0 for r in data["rows"]),default=0))),(4,"Load (%)",max(100,max((r[4] or 0 for r in data["rows"]),default=0))),(5,"Input voltage (V)",max(250,max((r[5] or 0 for r in data["rows"]),default=0)))):
-        latest = next((row for row in reversed(data["rows"]) if row[index] is not None), None)
-        summary = ('<div class="history-current"><strong>' + esc(str(latest[index])) + '</strong><small>Latest available sample · ' + esc(utc(latest[0])) + '</small></div>') if latest else '<p class="muted">No observed samples for this metric.</p>'
-        out += '<section><h2>'+title+'</h2>'+summary+history_svg(data,index,maximum,title)+'</section>'
-    return wrap(out+'</div>',"UPS history").replace('</head>','<script src="/history.js" defer></script></head>',1)
+        out += '<section class="history-empty"><h2>No samples in this window</h2><p>Try a different time range or check whether UPS monitoring and history recording are enabled.</p><a href="/#settings">Open settings</a></section>'
+    else:
+        out += '<div class="history-chart-grid">'
+        for index,title,maximum,unit in ((2,"Battery charge (%)",100,"%"),(3,"Runtime (minutes)",max(10,max((r[3] or 0 for r in data["rows"]),default=0))," min"),(4,"Load (%)",max(100,max((r[4] or 0 for r in data["rows"]),default=0)),"%"),(5,"Input voltage (V)",max(250,max((r[5] or 0 for r in data["rows"]),default=0))," V")):
+            latest = next((row for row in reversed(data["rows"]) if row[index] is not None), None)
+            summary = ('<div class="history-current"><strong>' + esc(str(latest[index]) + unit) + '</strong><small>Latest available sample · ' + esc(utc(latest[0])) + '</small></div>') if latest else '<p class="muted">No observed samples for this metric.</p>'
+            out += '<section><h2>' + title + '</h2>' + summary + history_svg(data,index,maximum,title) + '</section>'
+        out += '</div>'
+    diag = data.get("diagnostics")
+    if diag:
+        oldest = utc(diag["address_oldest"]) if diag["address_oldest"] is not None else "None"
+        shared_oldest = utc(diag["oldest"]) if diag["oldest"] is not None else "None"
+        estimate = ("{:.2f} days".format(diag["estimated_days"]) if diag["estimated_days"] is not None else "Insufficient recent samples")
+        dropped = str(diag["dropped_session"]) if diag["dropped_session"] is not None else "Unavailable"
+        out += '<section class="history-diagnostics"><details><summary>History storage and retention</summary>'
+        out += '<p>Configured retention: ' + esc(str(diag["configured_days"])) + ' days · Shared samples: ' + esc(format(diag["total_rows"], ",")) + ' / ' + esc(format(diag["max_rows"], ",")) + '</p>'
+        out += '<p>Oldest sample for this UPS: ' + esc(oldest) + ' · Oldest across all UPS devices: ' + esc(shared_oldest) + '</p>'
+        out += '<p>Estimated retention: ' + esc(estimate) + ' · Dropped samples (current monitor session): ' + esc(dropped) + '</p></details></section>'
+    return history_workspace(out,"UPS history",csrf)
 
 
-def history_events_page(data,hours):
+def history_events_page(data,hours,csrf=None,ups=()):
     import datetime
     def utc(at):
         return datetime.datetime.fromtimestamp(at,datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     query=urllib.parse.urlencode(dict(ip=data["address"],hours=hours))
-    out='<div class="toolbar"><h1>Recorded power timeline · '+esc(data["address"])+'</h1><a href="/pveups-history-view?'+esc(query)+'">Back to graphs</a></div><section>'
+    out='<div class="toolbar"><h1>Recorded power timeline</h1><div class="history-actions"><a href="/#history">Back to history</a><a href="/pveups-history-view?'+esc(query)+'">Back to graphs</a></div></div><section class="history-controls">'
+    out+=history_device_select(data["address"],hours,ups,timeline=True)
     out+=history_range_links(data["address"],hours,timeline=True)
     out+='<p>'+esc(utc(data["start"]))+' — '+esc(utc(data["end"]))+'</p><p class="muted">Retained observations, not exact outage start/end times or a replay of shutdown decisions. Data gaps and unavailable readings do not prove recovery.</p>'
     if data["truncated"]:
         out+='<p class="warn">First 512 recorded changes shown. Use a shorter history range for more detail.</p>'
     if not data["events"]:
-        return wrap(out+'<p>No observations in this range.</p></section>',"Recorded power timeline")
-    out+='<div class="table-scroll"><table><thead><tr><th>Observed at</th><th>Observation</th><th>Power</th><th>Charge</th><th>Runtime</th></tr></thead><tbody>'
+        return history_workspace(out+'<p>No observations in this range.</p></section>',"Recorded power timeline",csrf)
+    out+='</section><section><div class="tablewrap"><table><thead><tr><th>Observed at</th><th>Observation</th><th>Power</th><th>Charge</th><th>Runtime</th></tr></thead><tbody>'
     for row in data["events"]:
         at,source,charge,runtime,previous,previous_source=row
         out+='<tr><td>'+esc(utc(at))+'</td><td>'+esc(history_event_label(row))+'</td><td>'+esc(source)+'</td><td>'+esc("—" if charge is None else str(charge)+"%")+'</td><td>'+esc("—" if runtime is None else str(runtime)+" min")+'</td></tr>'
-    return wrap(out+'</tbody></table></div></section>',"Recorded power timeline")
+    return history_workspace(out+'</tbody></table></div></section>',"Recorded power timeline",csrf)
 
 
 def incident_detail_links(s):
@@ -4317,19 +4387,19 @@ def incident_detail_page(data):
 
 
 def history_panel(s):
-    out = '<div data-page="history" id="history"><div class="toolbar"><h1>UPS history</h1></div><section>'
-    if not s.get("policy", {}).get("history_days"):
-        return out + '<p>History recording is disabled. Enable retention in Settings → Monitoring preferences.</p></section></div>'
-    out += '<p class="muted">Samples are collected once per minute and on power-source changes. Retention is capped at 6,000,000 samples across all UPS devices (14-day baseline for 20 UPS units). Exports contain bounded, downsampled readings, not interpolated data.</p>'
+    out = '<div data-page="history" id="history"><div class="toolbar"><h1>UPS history</h1></div>'
+    days = s.get("policy", {}).get("history_days", 0)
+    if not days:
+        return out + '<section class="history-empty"><h2>History recording is disabled</h2><p>Set history retention in Monitoring preferences to begin collecting samples.</p><a href="#settings">Open settings</a></section></div>'
+    out += '<section><div class="panelhead"><h2>Select a UPS</h2><small>Retention: ' + esc(str(days)) + ' days</small></div>'
     out += '<div class="history-card-grid">'
     for u in s.get("ups", []):
-        out += '<article class="tile"><h3>' + esc(u["name"]) + '</h3><small>' + esc(u["ip"]) + '</small>'
-        out += history_range_links(u["ip"])
-        query = urllib.parse.urlencode(dict(ip=u["ip"],hours=336))
-        out += '<div class="actions"><a href="/pveups-history-events?' + esc(query) + '">14-day timeline</a>'
-        out += '<a href="/pveups-history?' + esc(query) + '">14-day CSV</a></div></article>'
+        query = urllib.parse.urlencode(dict(ip=u["ip"],hours=24))
+        out += '<article class="tile history-device-card"><div class="history-device-heading">' + ui_icon("ups") + '<div><h3>' + esc(u["name"]) + '</h3><small>' + esc(u["ip"]) + '</small></div></div>'
+        out += '<a class="history-open" href="/pveups-history-view?' + esc(query) + '">24 hours</a>'
+        out += '<p class="muted small">Open graphs, change the time range, view recorded power events or export CSV.</p></article>'
     if not s.get("ups"):
-        out += '<p class="muted">No UPS devices configured.</p>'
+        out += '<p class="muted">No UPS devices configured. <a href="#ups">Add a UPS</a>.</p>'
     return out + "</div></section></div>"
 
 
@@ -5089,6 +5159,12 @@ document.addEventListener('DOMContentLoaded',()=>{apply(root.dataset.theme||'dar
 })();"""
 UI_HISTORY_JS = r"""(function(){
 'use strict';
+const sidebarToggle=document.getElementById('sidebar-toggle');
+if(sidebarToggle){
+ const apply=collapsed=>{document.body.classList.toggle('sidebar-collapsed',collapsed);sidebarToggle.setAttribute('aria-expanded',String(!collapsed));sidebarToggle.setAttribute('aria-label',collapsed?'Expand sidebar':'Collapse sidebar')};
+ try{apply(localStorage.getItem('pveups-sidebar')==='collapsed')}catch{}
+ sidebarToggle.addEventListener('click',()=>{const collapsed=!document.body.classList.contains('sidebar-collapsed');apply(collapsed);try{localStorage.setItem('pveups-sidebar',collapsed?'collapsed':'expanded')}catch{}});
+}
 const controls=document.getElementById('history-zoom'),scale=document.getElementById('history-scale'),pan=document.getElementById('history-pan'),reset=document.getElementById('history-reset'),status=document.getElementById('history-viewport');
 if(!controls||!scale||!pan||!reset||!status)return;
 const start=Number(controls.dataset.start),end=Number(controls.dataset.end),span=end-start;
@@ -5760,15 +5836,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if set(query) != {"ip", "hours"} or any(len(v) != 1 for v in query.values()):
                     return self.send("Invalid history request", 400)
                 fields = {k: v[0] for k,v in query.items()}
+                if path == "/pveups-history":
+                    data = checked_history(ui_rpc("history", fields), addr(fields["ip"]))
+                    return self.send(history_csv(data), attachment="ups-history.csv", plain=True)
+                status = ui_rpc("status", {})
+                ups = status.get("ups", [])
                 if path == "/pveups-history-events":
                     data = checked_history_events(ui_rpc("history_events", fields), addr(fields["ip"]))
-                    return self.send(history_events_page(data,int(fields["hours"])))
+                    return self.send(history_events_page(data,int(fields["hours"]),csrf,ups))
                 data = checked_history(ui_rpc("history", fields), addr(fields["ip"]))
-                if path == "/pveups-history-view":
-                    return self.send(history_page(data, int(fields["hours"])))
-                return self.send(history_csv(data), attachment="ups-history.csv", plain=True)
+                return self.send(history_page(data,int(fields["hours"]),csrf,ups))
             except (ValueError, OSError, KeyError, TypeError):
-                return self.send("History unavailable or request invalid", 503)
+                if path == "/pveups-history":
+                    return self.send("History unavailable or request invalid", 503, plain=True)
+                return self.send(history_workspace('<div class="toolbar"><h1>UPS history</h1><a href="/#history">Back to history</a></div><section class="history-empty"><h2>History temporarily unavailable</h2><p>The selected history could not be loaded. Check that the UPS is configured and history recording is enabled, then retry from History.</p><a href="/#history">Choose a UPS or time range</a></section>',"UPS history",csrf),503)
         if path == "/pveups-incident-view":
             try:
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=1, strict_parsing=True)

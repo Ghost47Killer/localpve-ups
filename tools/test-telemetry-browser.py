@@ -124,6 +124,10 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(page.locator('#history')).to_be_visible()
                         page.locator('#history').get_by_role('link',name='24 hours',exact=True).click()
                         expect(page.get_by_role('heading',name='Battery charge (%)')).to_be_visible()
+                        expect(page.locator('nav a[data-nav=history]')).to_have_attribute('aria-current','page')
+                        expect(page.locator('nav a[data-nav=dashboard]')).to_have_attribute('href','/#dashboard')
+                        expect(page.locator('.history-select select[name=ip]')).to_have_value(address)
+                        expect(page.locator('.history-chart-grid')).to_be_visible()
                         expect(page.locator('svg[aria-label="Battery charge (%)"] polyline')).to_have_count(1)
                         expect(page.locator('#history-scale')).to_be_visible()
                         expect(page.locator('#history-pan')).to_be_disabled()
@@ -140,7 +144,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(page.locator('#history-scale')).to_have_value('1')
                         expect(page.locator('#history-pan')).to_be_disabled()
                         assert calls.count('history')==before_zoom
-                        for width in (390,1360):
+                        for width in (390,768,1360,1920,2560):
                             page.set_viewport_size({'width':width,'height':844})
                             assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
                         page.set_viewport_size({'width':1280,'height':720})
