@@ -57,13 +57,23 @@ class BrowserThemeTests(unittest.TestCase):
     def test_request_gate(self):
         fn=w["request_ui_update"]
         d={"revision":"r","protection":True}
-        f={"revision":"r","current":"password","confirm":"yes"}
-        record=Mock();cmd=Mock()
-        with patch.dict(fn.__globals__,dict(check_password=Mock(return_value=True),auth_record=Mock(),
-                ui_update_guard=Mock(),ui_update_unit_ok=Mock(),ui_update_status=Mock(return_value={"state":"idle"}),
+        f={"revision":"r"}
+        record=Mock();cmd=Mock();password=Mock(side_effect=AssertionError("Theme update must not request a password"))
+        guard=Mock();unit=Mock();status=Mock(return_value={"state":"idle"})
+        with patch.dict(fn.__globals__,dict(check_password=password,auth_record=Mock(),
+                ui_update_guard=guard,ui_update_unit_ok=unit,ui_update_status=status,
                 ui_update_record=record,cmd=cmd)):
-            with self.assertRaises(ValueError): fn(d,dict(f,confirm="no"))
+            for invalid in ({}, {"revision":"old"}, dict(f, url="https://example.com"), dict(f, action="browser_update")):
+                with self.assertRaises(ValueError): fn(d,invalid)
+            guard.assert_not_called()
+            for state in ("unavailable","queued","checking","downloading","verifying","installing"):
+                status.return_value={"state":state}
+                with self.assertRaises(ValueError): fn(d,f)
+            record.assert_not_called()
+            cmd.assert_not_called()
+            status.return_value={"state":"idle"}
             fn(d,f)
+            password.assert_not_called()
             self.assertEqual(d,{"revision":"r","protection":True})
             record.assert_called_once_with("queued",available="",run=0)
             cmd.assert_called_once_with(["/usr/bin/systemctl","start","--no-block",w["UI_FETCH_UNIT"]])
@@ -71,7 +81,13 @@ class BrowserThemeTests(unittest.TestCase):
         html=w["ui_theme_update_panel"]("csrf",{"revision":"r","ui_theme_update":{"state":"idle"}})
         self.assertIn('name="action" value="ui_theme_update"',html)
         self.assertIn("Update UI",html)
-        self.assertIn("Current administrator password",html)
+        self.assertNotIn('name="current"',html)
+        self.assertNotIn('name="confirm"',html)
+        self.assertIn('name="revision" value="r"',html)
+        app=w["browser_update_panel"]("csrf",{"revision":"r","browser_update":{"state":"ready","version":"1.0.3","commit":sha,"sequence":1,"candidate":sha+":1"}})
+        self.assertIn('name="current"',app)
+        self.assertIn('name="confirm"',app)
+        self.assertIn('name="candidate"',app)
         self.assertNotIn("ui_theme_update",w["ui_theme_update_panel"]("csrf",{"ui_theme_update":{"state":"queued"}}).split("name=")[-1])
         self.assertIn("Update Application",w["browser_update_panel"]("csrf",{}))
 
