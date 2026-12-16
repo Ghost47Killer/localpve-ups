@@ -18,7 +18,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
         ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.load_cert_chain(cert,key)
         config={'bind':'127.0.0.1','interface':'lo','clients':'127.0.0.1/32','ssh_enabled':True}
         status=dict(status,settings=config,monitor=True,mode='ups')
-        if production: status=dict(status,policy=dict(status['policy'],history_days=30),revision='revision',nodes=[{'ip':'192.0.2.20','name':'Fixture PVE','pinned':True,'local':False,'receiver':'live'}],firewall=True)
+        if production: status=dict(status,github_update=dict(state='idle'),policy=dict(status['policy'],history_days=30),revision='revision',nodes=[{'ip':'192.0.2.20','name':'Fixture PVE','pinned':True,'local':False,'receiver':'live'}],firewall=True)
         if delivery: status=dict(status,nodes=[{'ip':'192.0.2.20','name':'Fixture PVE','pinned':True,'local':True}],firewall=True)
         address=status['ups'][0]['ip']
         if production:
@@ -185,7 +185,8 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(page.locator('#ui-dialog-title')).to_have_text('Update UPS Control')
                         expect(page.locator('#ui-dialog')).to_contain_text('Only independently signed')
                         expect(page.locator('#ui-dialog #software-update > summary')).not_to_be_visible()
-                        expect(page.locator('#ui-dialog .update-card')).to_have_count(3)
+                        expect(page.locator('#ui-dialog .update-card')).to_have_count(4)
+                        expect(page.locator('#ui-dialog')).to_contain_text('Check GitHub')
                         expect(page.locator('#ui-dialog [data-update-backups]')).to_be_visible()
                         page.locator('#ui-dialog-close').click()
                         expect(page.locator('#ui-dialog')).not_to_be_visible()

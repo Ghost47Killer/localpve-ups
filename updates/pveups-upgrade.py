@@ -425,14 +425,22 @@ def maintenance_preflight(c, w, data, running):
         raise MaintenanceBlocked("Updates require fresh utility-power readings from every configured UPS. No outage or unknown power state is permitted.")
 
 
-def upgrade(previous, target, *, signed_release=None):
+def upgrade(previous, target, *, signed_release=None, github=None):
     c = module("pveups")
     w = module("pveups-web")
     w.CORE = c
     c.root()
     c.vm_only()
+    # The fixed, root-owned GitHub service supplies a live authorization
+    # callback under the controller locks. No CLI argument selects this path.
+    if github is not None:
+        if (signed_release is not None or not os.environ.get("INVOCATION_ID")
+                or not re.fullmatch("[0-9a-f]{40}", github[0])):
+            raise MaintenanceBlocked("Invalid GitHub service authorization.")
+        github[1]()
     if signed_release is None:
-        c.administrator()
+        if github is None:
+            c.administrator()
         if os.path.lexists(c.CFG / ".signed-release.json"):
             raise MaintenanceBlocked("Signed installation must use the verified signed update path.")
     if (
@@ -504,6 +512,9 @@ def upgrade(previous, target, *, signed_release=None):
         config: json.dumps(d, indent=2) + "\n",
         mark: target + "\n",
     }
+    if github is not None:
+        checked(c.CFG / ".revision")
+        changes[c.CFG / ".revision"] = github[0] + "\n"
     if signed_release is not None:
         # Only the trusted, independently signature-verifying maintenance
         # bootstrap calls this keyword-only path; the console CLI never does.
@@ -543,6 +554,8 @@ def upgrade(previous, target, *, signed_release=None):
         w.cmd(["systemctl", "start", *services])
 
     def activate():
+        if github is not None and any(path.read_text() != content for path, content in changes.items()):
+            raise RuntimeError("Downloaded update differs from installed files.")
         start(rules)
         w.reconcile(d)
         time.sleep(2)
@@ -593,6 +606,9 @@ def upgrade(previous, target, *, signed_release=None):
         record = marker(c, record, "committed")
         finish_recovery(c, w, record, backup, plan, "committed")
     else:
+        if github is not None:
+            github[1]()
+            signed_idle(w, original)
         try:
             w.cmd(["systemctl", "stop", "pveups.service", *services])
             invalidate_pending_indexes(c)

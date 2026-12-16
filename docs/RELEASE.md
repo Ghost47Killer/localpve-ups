@@ -11,7 +11,7 @@ The owner may publish a standard release without a signing key after the softwar
 
 ## Signed-only installations
 
-Signature verification is mandatory for every signed installation. Follow [signed preparation and staging](LOCAL-APPLIANCE.md) with an owner-controlled Ed25519 key, exact CI receipt and increasing sequence. Publish signed metadata only after validating it against the approved application. When no matching signature exists, signed clients must remain on their trusted version. Never remove trust markers, relax rollback checks or substitute the standard launcher for signed staging. Browser application updates still require a verified signed bundle.
+Signature verification is mandatory for every signed installation. Follow [signed preparation and staging](LOCAL-APPLIANCE.md) with an owner-controlled Ed25519 key, exact CI receipt and increasing sequence. Publish signed metadata only after validating it against the approved application. When no matching signature exists, signed clients must remain on their trusted version. Never remove trust markers, relax rollback checks or substitute the standard launcher for signed staging. The signed dashboard action always requires a verified, console-staged bundle. The separately provisioned standard dashboard action is unavailable to signed installations.
 
 ## Deployment readiness
 

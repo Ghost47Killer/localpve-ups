@@ -36,6 +36,7 @@ jobs:
         run: |
           python3 tools/test-ui-theme.py
           python3 tools/test-browser-ui-update.py
+          python3 tools/test-github-update.py
       - name: Verify standalone NUT protocol if present
         if: ${{ steps.scope.outputs.scope == 'full' || steps.scope.outputs.scope == 'nut' }}
         run: |

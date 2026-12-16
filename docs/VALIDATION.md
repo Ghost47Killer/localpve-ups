@@ -71,6 +71,11 @@ The controller can label a bounded receiver response as busy, uncertain, refused
 ## Consolidated next audit
 Use [NEXT-AUDIT-CHECKPOINT.md](NEXT-AUDIT-CHECKPOINT.md) for the finding-by-finding independent review and soak protocol. See [UPS-RUNTIME-COMPATIBILITY.md](UPS-RUNTIME-COMPATIBILITY.md) for the implemented telemetry contract and unverified hardware matrix. Code availability, exact-head CI, independent audit and installed-system acceptance are separate evidence categories.
 
+## Standard dashboard maintenance
+
+- [ ] On an isolated Debian controller verify console provisioning, exact unit policy, the download identity, fixed GitHub destinations and cleanup on failure. Check that signed trust or a pending trust setup blocks both steps.
+- [ ] Exercise an approved forward release, expired confirmation, changed pin, lost utility, interrupted maintenance and rollback. Verify managed files, revision, service health, retained settings and disarmed protection after reboot. Never treat a successful no-change check as an installed upgrade.
+
 ## v1.0.5 deployment readiness matrix
 
 Do not count fixture success as installed acceptance. Record exact commit, environment, measured result, evidence location and PASS/FAIL/NOT RUN for each gate. Use disposable isolated VMs and stubbed power dispatch unless the owner explicitly authorizes a physical shutdown test. Keep production protection, release channel and keys untouched during review.
