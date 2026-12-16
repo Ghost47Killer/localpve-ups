@@ -3036,6 +3036,44 @@ body.workspace{--sidebar-width:224px;--topbar-height:66px}
 @media(max-width:1000px){.workspace>header nav{order:3;flex-basis:100%}.workspace>main{padding:16px}.workspace .dashboard-secondary{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:720px){.workspace>header{padding:8px 12px;gap:6px}.workspace>main{padding:12px}.workspace .summary-grid{gap:8px}.workspace .summary-grid .tile{padding:12px}.workspace .summary-grid .metric{font-size:23px}.workspace .dashboard-secondary{grid-template-columns:minmax(0,1fr)}.workspace section{padding:12px}.workspace .dashboard-health{gap:10px}}
 
+
+/* UI-02: observable telemetry and configured topology, display only. */
+.workspace .power-alert{padding:12px 16px;border:1px solid var(--line);border-left:4px solid currentColor;background:var(--panel);border-radius:9px;margin:0 0 14px}
+.workspace .power-alert strong{display:block;font-size:15px}
+.workspace .power-alert small{display:block;margin-top:4px}
+.workspace .ups-card .panelhead:first-child{display:flex;align-items:flex-start;flex-wrap:wrap;margin:0 0 10px;gap:8px}
+.workspace .ups-card .panelhead:first-child h3{font-size:18px}
+.workspace .ups-card .battery-line{margin:12px 0 5px}
+.workspace .ups-card .battery-line .metric{font-size:23px;font-variant-numeric:tabular-nums}
+.workspace .ups-card .stats{margin:14px 0;gap:12px}
+.workspace .ups-card .stats>div{min-width:0;background:var(--field);padding:10px;border-radius:7px}
+.workspace .ups-card .stats small{display:block}
+.workspace .ups-card .stats strong{font-size:21px;font-variant-numeric:tabular-nums}
+.workspace .ups-card .stats .load-bar{margin-top:8px;height:6px}
+.workspace .ups-card.warn progress{accent-color:var(--warning)}
+.workspace .ups-card.critical progress{accent-color:var(--danger)}
+.workspace .ups-card.warn progress::-webkit-progress-value{background:var(--warning)}
+.workspace .ups-card.warn progress::-moz-progress-bar{background:var(--warning)}
+.workspace .ups-card.critical progress::-webkit-progress-value{background:var(--danger)}
+.workspace .ups-card.critical progress::-moz-progress-bar{background:var(--danger)}
+.workspace .power-map-scroll{overflow:auto;max-height:520px;border:1px solid var(--line);border-radius:8px;background:var(--field);margin:12px 0}
+.workspace .power-map{display:block;width:100%;min-width:640px;height:auto;font:13px system-ui,sans-serif}
+.workspace .power-map text{fill:var(--fg)}
+.workspace .power-map .map-caption{fill:var(--mut);font-size:12px}
+.workspace .power-map .map-node{fill:var(--panel);stroke:var(--line);stroke-width:1.5}
+.workspace .power-map .map-source{fill:var(--panel);stroke:currentColor;stroke-width:1.5}
+.workspace .power-map .map-link{fill:none;stroke:currentColor;stroke-width:2;opacity:.8}
+.workspace .power-map .map-link.muted{stroke-dasharray:5 5}
+.workspace .map-key{display:flex;gap:16px;flex-wrap:wrap;font-size:12px;margin:8px 0}
+.workspace .topology-details{margin-top:12px}
+.workspace .topology .tile{min-width:120px;flex:1}
+.workspace .topology .tile strong{display:block;margin-top:5px}
+.workspace .operation-counts span{font-weight:600}
+.workspace .operation-card .settingsrow strong{font-variant-numeric:tabular-nums}
+.history-chart-grid section .history-current{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin:8px 0 10px}
+.history-current strong{font-size:23px;font-variant-numeric:tabular-nums}
+@media(max-width:720px){.workspace .ups-card .stats>div{padding:8px}.workspace .ups-card .stats strong{font-size:18px}.workspace .power-map-scroll{max-height:360px}}
+
 """
 
 
@@ -3634,11 +3672,57 @@ def dashboard_nodes(s):
     return out + '<small class="muted">Enrollment status, not live host power or reachability.</small></section>'
 
 
+def power_map(s):
+    """Read-only diagram of configured trigger relationships, not wiring."""
+    sources = s.get("ups", [])
+    nodes = [n for group in topology_groups(s) for n in group["nodes"]]
+    if len(sources) > 20 or len(nodes) > 40:
+        return '<p class="muted">Large topology: use the complete assignment list below.</p>'
+    if not sources or not nodes:
+        return ""
+    height = max(len(sources), len(nodes)) * 54 + 58
+    def y(index, total):
+        return 40 + (height - 58) // 2 + (2 * index - total + 1) * 27
+    def short(value):
+        return esc(value if len(value) <= 27 else value[:26] + "…")
+    positions = {u["ip"]: y(i, len(sources)) for i, u in enumerate(sources)}
+    out = ('<div class="power-map-scroll"><svg class="power-map" viewBox="0 0 760 ' + str(height)
+           + '" role="img" aria-label="Configured UPS to node trigger feeds">'
+           '<text x="16" y="21" class="map-caption">UPS sources</text><text x="482" y="21" class="map-caption">Proxmox targets</text>')
+    for i, node in enumerate(nodes):
+        dest = y(i, len(nodes))
+        for feed in topology_feeds(s, node):
+            start = positions.get(feed["ip"])
+            if start is None:
+                continue
+            out += ('<path class="map-link muted" data-map-link="' + esc(feed["ip"]) + '" d="M248 ' + str(start)
+                    + ' C355 ' + str(start) + ' 372 ' + str(dest) + ' 482 ' + str(dest)
+                    + '"><title>' + esc(feed["name"] + " → " + node["name"]) + '</title></path>')
+    for i, u in enumerate(sources):
+        center = y(i, len(sources))
+        out += ('<g data-map-source="' + esc(u["ip"]) + '" class="muted"><title>' + esc(u["name"]) + '</title>'
+                '<rect class="map-source" x="16" y="' + str(center-21) + '" width="232" height="42" rx="6"/>'
+                '<text x="26" y="' + str(center-3) + '">' + short(u["name"]) + '</text>'
+                '<text class="map-caption" x="26" y="' + str(center+13) + '" data-map-status="' + esc(u["ip"]) + '">Unknown</text></g>')
+    for i, node in enumerate(nodes):
+        center = y(i, len(nodes))
+        mode = "AND" if node.get("ups_policy", "any") == "all" else "OR"
+        stage = effective_stage(s, node)
+        label = (node.get("cluster") or "Standalone") + " · " + mode + " · " + ("Last" if stage == 9 else "Stage " + str(stage))
+        out += ('<g><title>' + esc(node["name"] + " · " + label) + '</title>'
+                '<rect class="map-node" x="482" y="' + str(center-21) + '" width="262" height="42" rx="6"/>'
+                '<text x="492" y="' + str(center-3) + '">' + short(node["name"]) + '</text>'
+                '<text class="map-caption" x="492" y="' + str(center+13) + '">' + short(label) + '</text></g>')
+    return out + ('</svg></div><div class="map-key"><span class="good">━ Utility / normal reading</span>'
+                  '<span class="warn">━ Battery / warning</span><span class="critical">━ Critical battery</span>'
+                  '<span class="muted">┄ Unknown / unavailable</span></div>')
+
+
 def power_topology(s):
     if not s.get("ups") or not s.get("nodes"):
         return ""
     out = '<section id="power-topology"><div class="panelhead"><h2>Power dependencies</h2><a href="#nodes">Manage assignments</a></div>'
-    out += '<p class="muted">Configured trigger feeds, not a physical cabling diagram. Unknown readings are not evidence of utility.</p><div class="grid topology-grid">'
+    out += '<p class="muted">Configured trigger feeds, not a physical cabling diagram. Unknown readings are not evidence of utility.</p>' + power_map(s) + '<details class="topology-details"><summary>Complete feed assignments and policy details</summary><div class="grid topology-grid">'
     for u in s["ups"]:
         out += '<div class="tile"><strong>' + esc(u["name"]) + '</strong><small>' + esc(u["ip"]) + '</small><div class="state muted" id="topology-ups-' + esc(u["ip"]) + '">Unknown</div></div>'
     out += '</div>'
@@ -3657,7 +3741,7 @@ def power_topology(s):
             out += '</div><div class="dependency-flow">↓ ' + esc(mode) + ' · ' + esc("Selected feeds" if node.get("ups_ips") else "All configured UPS devices") + '</div>'
             out += '<small>' + esc(policy) + ' · ' + esc("Controller host · last" if stage == 9 else "Stage " + str(stage)) + '</small></article>'
         out += '</div></div>'
-    return out + '<small>Monitor-only members of an active coordinated cluster may still be included in group shutdown. Feed colors report observations, not shutdown authorization.</small></section>'
+    return out + '</details><small>Monitor-only members of an active coordinated cluster may still be included in group shutdown. Feed colors report observations, not shutdown authorization.</small></section>'
 
 
 
@@ -3807,7 +3891,9 @@ def history_page(data, hours):
     out += '<button type="button" id="history-reset" class="secondary">Reset zoom</button></div><p class="history-viewport muted" id="history-viewport" role="status"></p>'
     out += '<p class="muted">Zoom uses loaded, possibly downsampled observations. Select a shorter time range for higher detail.</p></section><div class="history-chart-grid">'
     for index,title,maximum in ((2,"Battery charge (%)",100),(3,"Runtime (minutes)",max(10,max((r[3] or 0 for r in data["rows"]),default=0))),(4,"Load (%)",max(100,max((r[4] or 0 for r in data["rows"]),default=0))),(5,"Input voltage (V)",max(250,max((r[5] or 0 for r in data["rows"]),default=0)))):
-        out += '<section><h2>'+title+'</h2>'+history_svg(data,index,maximum,title)+'</section>'
+        latest = next((row for row in reversed(data["rows"]) if row[index] is not None), None)
+        summary = ('<div class="history-current"><strong>' + esc(str(latest[index])) + '</strong><small>Latest available sample · ' + esc(utc(latest[0])) + '</small></div>') if latest else '<p class="muted">No observed samples for this metric.</p>'
+        out += '<section><h2>'+title+'</h2>'+summary+history_svg(data,index,maximum,title)+'</section>'
     return wrap(out+'</div>',"UPS history").replace('</head>','<script src="/history.js" defer></script></head>',1)
 
 
@@ -3938,6 +4024,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + '</span> · <a href="#policy">Review shutdown policy</a></div>'
     )
     out += (
+        '<div class="power-alert muted" id="power-alert" role="status"><strong id="power-alert-title">Waiting for power readings</strong><small id="power-alert-detail">No fresh observations yet.</small></div>'
         '<div class="dashboard-primary"><div><div class="panelhead"><h2>UPS devices</h2><a href="#ups">Manage UPS</a></div>'
         '<div class="grid ups-grid" id="local-live-telemetry" aria-live="polite"></div><p class="muted small" id="local-telemetry-note">Loading live readings…</p></div><div>'
     )
@@ -3962,20 +4049,13 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + '</p><a href="#policy">Configure protection</a>'
     )
     if s["nodes"]:
-        out += (
-            '<div class="topology"><div class="tile"><small>Trigger sources</small><strong>'
-            + esc(", ".join(u["name"] for u in s["ups"]) or "No UPS")
-            + '</strong></div><span class="arrow">→</span><div class="tile"><small>Concurrent requests</small>'
-            + esc(", ".join(n["name"] for n in s["nodes"] if not n["local"]) or "None")
-            + "</div>"
-        )
-        if any(n["local"] for n in s["nodes"]):
-            out += (
-                '<span class="arrow">→</span><div class="tile"><small>VM host · last</small>'
-                + esc(", ".join(n["name"] for n in s["nodes"] if n["local"]))
-                + "</div>"
-            )
-        out += "</div><small>Logical protection sequence, not physical power cabling.</small>"
+        out += '<h3>Configured shutdown sequence</h3><div class="topology">'
+        for index, (stage, nodes) in enumerate(stage_batches(s, s["nodes"])):
+            if index:
+                out += '<span class="arrow" aria-hidden="true">→</span>'
+            title = "Controller host · last" if stage == 9 else "Stage " + str(stage)
+            out += '<div class="tile"><small>' + esc(title) + '</small><strong>' + esc(", ".join(n["name"] for n in nodes)) + '</strong></div>'
+        out += '</div><small>Configured order within a triggered batch, not a live countdown or proof of physical shutdown. Independent scopes may start at different times. <a href="#policy">Review shutdown policy</a></small>'
     out += "</section></div>"
     out += (
         '<div data-page="ups" id="ups"><div class="toolbar"><h1>UPS management</h1><div class="actions">'
@@ -4469,7 +4549,7 @@ function render(d){
  clearTimeout(expiry);
  const t=d.telemetry||{},age=Number.isFinite(d.server_time)&&Number.isFinite(t.at)?d.server_time-t.at:Infinity,fresh=!!(d.monitor&&t.at&&age>=0&&age<Math.max(25,d.poll*3+10));
  if(fresh)expiry=setTimeout(()=>render({...d,telemetry:{}}),1000*(Math.max(25,d.poll*3+10)-age));
- const readings=t.readings||{},metrics=t.metrics||{};let online=0;
+ const readings=t.readings||{},metrics=t.metrics||{};let online=0,batteryCount=0,utilityCount=0,criticalCount=0,otherCount=0;
  const focused=document.activeElement?.dataset?.dialog;const hadFocus=live.contains(document.activeElement);
  live.replaceChildren();
  for(const u of d.ups){
@@ -4479,20 +4559,36 @@ function render(d){
    if(chip.dataset.topologyFeed!==u.ip)continue;
    chip.className='dependency-feed '+st[1];chip.title=st[0];chip.setAttribute('aria-label',chip.textContent+' · '+st[0]);
   }
-  if(r)online++;
+  for(const link of document.querySelectorAll('[data-map-link]'))if(link.dataset.mapLink===u.ip)link.setAttribute('class','map-link '+st[1]);
+  for(const source of document.querySelectorAll('[data-map-source]'))if(source.dataset.mapSource===u.ip)source.setAttribute('class',st[1]);
+  for(const label of document.querySelectorAll('[data-map-status]'))if(label.dataset.mapStatus===u.ip)label.textContent=st[0];
+  if(r){online++;if(r.source===5)batteryCount++;else if(r.source===3)utilityCount++;else otherCount++;if(r.battery_status===4||r.battery_status===3)criticalCount++;}
   const box=document.createElement('article');box.className='tile ups-card '+st[1];live.appendChild(box);
   const head=document.createElement('div');head.className='panelhead';box.appendChild(head);
   const identity=document.createElement('div');head.appendChild(identity);add(identity,'h3',u.name);add(identity,'small',u.ip+' · SNMP v'+u.version);const metadata=[u.brand,u.location].filter(Boolean).join(' · ');if(metadata)add(identity,'div',metadata,'muted small');
   add(head,'span',st[0],'state '+st[1]);
   const battery=document.createElement('div');battery.className='battery-line';box.appendChild(battery);add(battery,'small','Battery charge');add(battery,'strong',value(r?.charge,'%'),'metric');
-  const progress=document.createElement('progress');progress.max=100;if(r)progress.value=r.charge;else progress.value=0;progress.setAttribute('aria-label','Battery charge');box.appendChild(progress);
+  const progress=document.createElement('progress');progress.max=100;if(Number.isFinite(r?.charge)&&r.charge>=0&&r.charge<=100)progress.value=r.charge;else{progress.hidden=true;progress.value=0;}progress.setAttribute('aria-label','Battery charge');box.appendChild(progress);
   const stats=document.createElement('div');stats.className='stats';box.appendChild(stats);
-  for(const [label,v] of [['Runtime',value(r?.runtime,' min')],['Load',value(m.load,'%')],['Input',value(m.input_voltage,' V')],['Output',value(m.output_voltage,' V')]]){const x=document.createElement('div');stats.appendChild(x);add(x,'small',label);add(x,'strong',v)}
+  for(const [label,v] of [['Remaining runtime',value(r?.runtime,' min')],['Load',value(m.load,'%')],['Input voltage',value(m.input_voltage,' V')],['Output voltage',value(m.output_voltage,' V')]]){const x=document.createElement('div');stats.appendChild(x);add(x,'small',label);add(x,'strong',v);if(label==='Load'&&Number.isFinite(m.load)&&m.load>=0&&m.load<=100){const p=document.createElement('progress');p.className='load-bar';p.max=100;p.value=m.load;p.setAttribute('aria-label','UPS load');x.appendChild(p);}}
   const foot=document.createElement('div');foot.className='panelhead';box.appendChild(foot);add(foot,'small','Last poll: '+(fresh?timeText(t.at):'—'));
   const b=add(foot,'button','Details','secondary');b.type='button';b.dataset.dialog='details-'+u.ip;
   const row=document.getElementById('row-'+u.ip);
   if(row){for(const [key,v] of [['state',st[0]],['charge',value(r?.charge,'%')],['runtime',value(r?.runtime,' min')],['load',value(m.load,'%')]]){const cell=row.querySelector('[data-reading="'+key+'"]');if(cell){cell.textContent=v;if(key==='state')cell.className='state '+st[1]}}}
   for(const [k,v] of Object.entries({state:st[0],charge:value(r?.charge,'%'),runtime:value(r?.runtime,' min'),input:value(m.input_voltage,' V'),output:value(m.output_voltage,' V'),load:value(m.load,'%'),seconds:value(r?.seconds,' s'),query:fresh?timeText(t.at):'—'}))set('detail-'+u.ip+'-'+k,v);
+ }
+ const alert=document.getElementById('power-alert');
+ if(alert){
+  const unknown=d.ups.length-online;
+  let title='Power status unknown',tone='muted';
+  if(!d.ups.length)title='No UPS configured';
+  else if(!d.monitor)title='UPS monitoring stopped';
+  else if(batteryCount){title=batteryCount+' UPS '+(batteryCount===1?'is':'are')+' running on battery';tone=criticalCount?'critical':'warn';}
+  else if(criticalCount){title='Battery warning detected';tone='warn';}
+  else if(unknown||otherCount){title='Power status requires attention';tone='warn';}
+  else if(utilityCount===d.ups.length){title='All UPS devices report utility power';tone='good';}
+  alert.className='power-alert '+tone;set('power-alert-title',title);
+  set('power-alert-detail',utilityCount+' utility · '+batteryCount+' on battery · '+otherCount+' other source · '+unknown+' unknown. Observed readings only.');
  }
  if(hadFocus&&focused){const b=Array.from(live.querySelectorAll('[data-dialog]')).find(x=>x.dataset.dialog===focused);if(b)b.focus({preventScroll:true});}
  if(!d.ups.length)add(live,'p','No UPS devices configured. Add one under UPS.','empty');
