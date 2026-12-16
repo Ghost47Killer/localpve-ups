@@ -2604,6 +2604,64 @@ main{padding:12px}
 
 
 [hidden]{display:none!important} .test-layout>*{min-width:0} .test-card pre{white-space:pre-wrap} .tile,section,form,label{overflow-wrap:anywhere;min-width:0} .test-card form.inline{margin:.4rem} input[type=checkbox]{width:auto}
+
+/* UI-01: authenticated workspace. Login and existing action semantics unchanged. */
+body.workspace{--sidebar-width:224px;--topbar-height:66px}
+.workspace>header{min-height:var(--topbar-height);padding:10px 24px;gap:14px;background:var(--panel)}
+.workspace .brand{display:flex;gap:10px;align-items:center;white-space:nowrap}
+.workspace .brand img{width:34px;height:34px}
+.workspace .brand small{display:block;font-size:11px;color:var(--mut)}
+.workspace .sidebar-toggle{display:none}
+.workspace>main{max-width:none;padding:24px 28px 40px}
+.workspace h1{font-size:26px;letter-spacing:-.5px}
+.workspace h2{font-size:17px}
+.workspace h3{font-size:14px}
+.workspace section,.workspace .tile{border-radius:10px}
+.workspace section{padding:16px;margin-bottom:12px}
+.workspace .grid{gap:12px}
+.workspace .summary-grid{gap:14px;margin-bottom:12px}
+.workspace .summary-grid .tile{padding:16px 18px;margin:0}
+.workspace .summary-grid .metric{font-size:29px;line-height:1.2;margin-top:10px}
+.workspace .summary-grid .protection-status{font-size:clamp(16px,2vw,26px)}
+.workspace .dashboard-health{display:flex;gap:20px;flex-wrap:wrap;align-items:center;margin:0 0 14px;color:var(--mut)}
+.workspace .dashboard-health .metric{display:inline;font-size:13px;font-weight:650}
+.workspace .protection-notice{margin:0 0 16px;padding:12px 16px;border-left:4px solid var(--warning);background:var(--panel)}
+.workspace .dashboard-primary{grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:16px}
+.workspace .dashboard-primary .ups-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr))}
+.workspace .dashboard-primary .ups-card:only-child{display:block;padding:20px}
+.workspace .dashboard-primary .ups-card .stats{grid-template-columns:repeat(2,minmax(0,1fr));border-block:1px solid var(--line);padding:12px 0;margin:12px 0}
+.workspace .dashboard-primary .ups-card .stats strong{font-size:22px}
+.workspace .dashboard-primary .ups-card progress{width:100%;height:9px}
+.workspace .dashboard-primary .ups-card .battery-line{margin-top:12px}
+.workspace .dashboard-primary #dashboard-nodes .node-list{grid-template-columns:minmax(0,1fr)}
+.workspace .dashboard-group{padding:12px;background:var(--field)}
+.workspace #dashboard-nodes .node-mini{padding:10px 0;border:0;border-top:1px solid var(--line);border-radius:0}
+.workspace .dashboard-secondary{grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;align-items:stretch}
+.workspace .dashboard-secondary #power-topology{grid-column:1/-1}
+.workspace .dependency-node{background:var(--field);border-radius:8px;padding:12px}
+.workspace .dependency-flow{color:var(--mut);font-weight:600}
+.workspace #software-update{margin:8px 0 14px}
+.workspace #software-update>summary{font-weight:650;cursor:pointer}
+.workspace .update-launch{font-weight:650}
+@media(min-width:1001px){
+ .workspace>header{height:var(--topbar-height);flex-wrap:nowrap}
+ .workspace>header .brand{width:calc(var(--sidebar-width) - 24px);flex:none}
+ .workspace>header nav{position:fixed;top:var(--topbar-height);left:0;bottom:0;width:var(--sidebar-width);display:flex;flex-direction:column;align-items:stretch;gap:5px;padding:18px 12px;background:var(--panel);border-right:1px solid var(--line);overflow-y:auto;overflow-x:hidden}
+ .workspace>header nav a{display:flex;gap:11px;align-items:center;padding:12px;font-size:13px;border-radius:7px}
+ .workspace>header nav a[aria-current=page]{box-shadow:inset 3px 0 var(--accent)}
+ .workspace>header nav a::before{content:attr(data-icon);font-size:18px;line-height:1;width:22px;text-align:center;flex:none}
+ .workspace>main,.workspace>footer{margin-left:var(--sidebar-width)}
+ .workspace>header .sidebar-toggle{display:inline-flex;align-items:center}
+ body.workspace.sidebar-collapsed{--sidebar-width:68px}
+ .workspace.sidebar-collapsed .brand{width:44px}
+ .workspace.sidebar-collapsed .brand span,.workspace.sidebar-collapsed nav a span{display:none}
+ .workspace.sidebar-collapsed>header nav{padding:12px 8px}
+ .workspace.sidebar-collapsed>header nav a{justify-content:center;padding:12px 4px}
+}
+@media(max-width:1250px){.workspace .dashboard-primary{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:1000px){.workspace>header nav{order:3;flex-basis:100%}.workspace>main{padding:16px}.workspace .dashboard-secondary{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:720px){.workspace>header{padding:8px 12px;gap:6px}.workspace>main{padding:12px}.workspace .summary-grid{gap:8px}.workspace .summary-grid .tile{padding:12px}.workspace .summary-grid .metric{font-size:23px}.workspace .dashboard-secondary{grid-template-columns:minmax(0,1fr)}.workspace section{padding:12px}.workspace .dashboard-health{gap:10px}}
+
 """
 
 
@@ -2712,7 +2770,7 @@ def wrap(body, title="UPS Control", csrf=None):
         nav = (
             '<nav aria-label="Primary navigation">'
             + "".join(
-                '<a href="#' + k + '" data-nav="' + k + '">' + label + "</a>"
+                '<a href="#' + k + '" data-nav="' + k + '" aria-label="' + label + '" title="' + label + '" data-icon="' + {"dashboard":"▦","ups":"▣","protection":"◇","testing":"✓","events":"≡","history":"⌁","settings":"⚙"}[k] + '"><span>' + label + "</span></a>"
                 for k, label in [
                     ("dashboard", "Dashboard"),
                     ("ups", "UPS"),
@@ -2735,7 +2793,8 @@ def wrap(body, title="UPS Control", csrf=None):
         + esc(title)
         + '</title><link rel="icon" type="image/svg+xml" href="/favicon.svg"><style>'
         + CSS
-        + '</style><script src="/appearance.js"></script></head><body><header><strong>◈ UPS Control <small>v1.0.3</small></strong>'
+        + '</style><script src="/appearance.js"></script></head><body' + (' class="workspace"' if csrf else '') + '><header>'
+        + ('<strong class="brand"><img src="/favicon.svg" alt=""><span>UPS Control <small>v1.0.3 · Workspace</small></span></strong><button type="button" class="secondary sidebar-toggle" id="sidebar-toggle" aria-label="Collapse sidebar" aria-expanded="true">☰</button>' if csrf else '<strong>◈ UPS Control <small>v1.0.3</small></strong>')
         + nav
         + right
         + "</header><main>"
@@ -3393,6 +3452,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         '<div data-page="dashboard" id="dashboard"><div class="toolbar"><h1>Dashboard</h1><div class="actions">'
         + ui_button("+ Add UPS", "add-ups", True)
         + ui_button("+ Add Proxmox", "add-node")
+        + '<button type="button" class="primary update-launch" data-dialog="software-update">↻ Update</button>'
         + local_control(
             csrf, "start_ups", "", "Start UPS monitoring", "", True, not s["ups"] or s["monitor"]
         )
@@ -3404,13 +3464,20 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + str(len(s["ups"]))
         + '</div></a><a class="tile summary-link" href="#nodes"><small>Proxmox nodes</small><div class="metric">'
         + str(len(s["nodes"]))
-        + '</div></a><div class="tile"><small>Monitoring</small><div class="metric" id="monitor-mode">'
+        + '</div></a><a class="tile summary-link" href="#nodes"><small>Clusters</small><div class="metric">'
+        + str(len(s.get("clusters", {})))
+        + '</div></a><a class="tile summary-link" href="#policy"><small>Protection</small><div class="metric protection-status" id="dashboard-protection-summary">'
+        + ("Enabled" if enabled else "Off")
+        + '</div></a></div><div class="dashboard-health"><span>Monitoring: <strong id="monitor-mode">'
         + esc("Active" if s["monitor"] else "Stopped")
-        + '</div></div><div class="tile"><small>Firewall</small><div id="dashboard-firewall" class="metric '
+        + '</strong></span><span>Firewall: <strong id="dashboard-firewall" class="metric '
         + ("good" if s["firewall"] else "critical")
         + '">'
         + ("Active" if s["firewall"] else "Inactive")
-        + "</div></div></div>"
+        + "</strong></span></div>"
+        + '<div class="protection-notice" role="status"><strong>Automatic protection: </strong><span id="dashboard-protection-notice">'
+        + ("Enabled" if enabled else "Off")
+        + '</span> · <a href="#policy">Review shutdown policy</a></div>'
     )
     out += (
         '<div class="dashboard-primary"><div><div class="panelhead"><h2>UPS devices</h2><a href="#ups">Manage UPS</a></div>'
@@ -3770,7 +3837,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out += notification_panel(csrf, s)
     out += (
         '<div data-settings-tile="backups" id="backups"><section><h2>Backup &amp; updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.3</strong></div><div class="settingsrow"><span>Update source</span><strong>Verified signed staging / console</strong></div>'
-        + browser_update_panel(csrf, s)
+        + '<details id="software-update" open><summary>Update UPS Control</summary>' + browser_update_panel(csrf, s) + '</details>'
         + '<div class="maintenance-block"><h3>Private local backups</h3><p class="settings-note">Root-only backups contain private configuration. Export and reviewed policy restore require the trusted VM console. Never restore power authorization from a backup.</p>'
         + form(csrf, "backup", "", "Create backup", "", True)
         + form(csrf, "backups", "", "List backups", "secondary", True)
@@ -3975,6 +4042,7 @@ function render(d){
   set('dashboard-firewall',d.firewall?'Active':'Inactive');
   document.getElementById('dashboard-firewall').className='metric '+(d.firewall?'good':'critical');
   set('dashboard-protection',d.protection?(d.monitor&&d.firewall?(t.incident_storage?.status==='critical'||t.incident_storage?.status==='unknown'?'Storage blocked':!t.incident_storage?'Status unknown':'Enabled'):'Unavailable'):'Off');
+  const protectionText=document.getElementById('dashboard-protection').textContent;set('dashboard-protection-summary',protectionText);set('dashboard-protection-notice',protectionText);
  }
  const storage=t.incident_storage,storageEl=document.getElementById('incident-storage-health');
  if(storageEl){
@@ -4060,7 +4128,7 @@ async function refresh(force=false){
   refreshPending=fetch('/pveups-local-telemetry',{signal:AbortSignal.timeout(10000),cache:'no-store',credentials:'same-origin'}).then(async response=>{if(response.status===401){window.location.replace('/login');throw Error('Session expired')}if(!response.ok)throw Error('HTTP '+response.status);return response.json()});
   render(await refreshPending);
   if(force&&refreshStatus)refreshStatus.textContent='Latest monitor readings loaded';
- }catch{if(force&&refreshStatus)refreshStatus.textContent='Refresh failed';if(last)render({...last,telemetry:{}});for(const id of ['dashboard-firewall','dashboard-protection','monitor-mode'])set(id,'Unknown');if(note)note.textContent='Live refresh unavailable; retrying. Readings hidden.';set('online-count','—');if(live)for(const card of live.querySelectorAll('.ups-card')){card.className='tile ups-card muted';const state=card.querySelector('.state');if(state)state.textContent='Refresh unavailable — stale';}for(const cell of document.querySelectorAll('[data-reading="state"]')){cell.textContent='Refresh unavailable — stale';cell.className='state muted';}for(const cell of document.querySelectorAll('[id^="detail-"][id$="-state"]'))cell.textContent='Refresh unavailable — stale';}
+ }catch{if(force&&refreshStatus)refreshStatus.textContent='Refresh failed';if(last)render({...last,telemetry:{}});for(const id of ['dashboard-firewall','dashboard-protection','dashboard-protection-summary','dashboard-protection-notice','monitor-mode'])set(id,'Unknown');if(note)note.textContent='Live refresh unavailable; retrying. Readings hidden.';set('online-count','—');if(live)for(const card of live.querySelectorAll('.ups-card')){card.className='tile ups-card muted';const state=card.querySelector('.state');if(state)state.textContent='Refresh unavailable — stale';}for(const cell of document.querySelectorAll('[data-reading="state"]')){cell.textContent='Refresh unavailable — stale';cell.className='state muted';}for(const cell of document.querySelectorAll('[id^="detail-"][id$="-state"]'))cell.textContent='Refresh unavailable — stale';}
  finally{refreshPending=null;if(refreshButton)refreshButton.disabled=false;if(live)refreshTimer=setTimeout(refresh,5000);}
 }
 document.addEventListener('click',e=>{
@@ -4184,6 +4252,12 @@ function headerOffset(){
  if(stickyHeader)document.documentElement.style.setProperty('--sticky-offset',Math.ceil(stickyHeader.getBoundingClientRect().height+12)+'px');
 }
 headerOffset();
+const sidebarToggle=document.getElementById('sidebar-toggle');
+if(sidebarToggle){
+ const applySidebar=(collapsed)=>{document.body.classList.toggle('sidebar-collapsed',collapsed);sidebarToggle.setAttribute('aria-expanded',String(!collapsed));sidebarToggle.setAttribute('aria-label',collapsed?'Expand sidebar':'Collapse sidebar');};
+ try{applySidebar(localStorage.getItem('pveups-sidebar')==='collapsed')}catch{}
+ sidebarToggle.addEventListener('click',()=>{const collapsed=!document.body.classList.contains('sidebar-collapsed');applySidebar(collapsed);try{localStorage.setItem('pveups-sidebar',collapsed?'collapsed':'expanded')}catch{}});
+}
 if(stickyHeader&&typeof ResizeObserver!=='undefined')new ResizeObserver(headerOffset).observe(stickyHeader);
 function route(){
  headerOffset();
