@@ -89,7 +89,7 @@ def validate_manifest(raw, channel, installed_sequence, expected_commit, expecte
             raise VerificationError("Invalid release manifest schema.")
         if type(data["schema"]) is not int or data["schema"] != 1:
             raise VerificationError("Unsupported release manifest schema.")
-        if channel not in ("development", "production") or data["channel"] != channel:
+        if channel not in ("production",) or data["channel"] != channel:
             raise VerificationError("Release channel mismatch.")
         if not isinstance(data["version"], str) or not re.fullmatch(r"[1-9][0-9]{0,3}\.[0-9]{1,4}\.[0-9]{1,4}", data["version"]):
             raise VerificationError("Invalid release version.")
@@ -198,7 +198,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Verify a staged owner-signed release; does not install anything.")
     parser.add_argument("directory", type=Path)
     parser.add_argument("--key", type=Path, default=Path("/etc/pveups/update-signing-public.pem"))
-    parser.add_argument("--channel", choices=("development", "production"), required=True)
+    parser.add_argument("--channel", choices=("production",), required=True)
     parser.add_argument("--installed-sequence", type=int, required=True)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--run-id", type=int, required=True)

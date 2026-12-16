@@ -15,9 +15,9 @@ spec.loader.exec_module(b)
 
 class CandidateTests(unittest.TestCase):
     def setUp(self):
-        self.current = dict(schema=1, channel="development", version="1.0.2", commit="a"*40, sequence=3)
-        self.meta = dict(schema=1, directory="verified-abcdefgh", channel="development",
-                         commit="b"*40, run_id=123, sequence=4, version="1.0.3",
+        self.current = dict(schema=1, channel="production", version="1.0.2", commit="a"*40, sequence=3)
+        self.meta = dict(schema=1, directory="verified-abcdefgh", channel="production",
+                         commit="b"*40, run_id=123, sequence=4, version="1.0.4",
                          previous="1.0.2", previous_commit="a"*40, previous_sequence=3, staged_at=100, ci={})
 
     def test_preplan_abort_requires_exact_unchanged_baseline(self):
@@ -63,7 +63,7 @@ class CandidateTests(unittest.TestCase):
 
     def test_reject_replay_downgrade_changed_install_or_untrusted_path(self):
         for change in (dict(directory="../evil"), dict(sequence=3), dict(version="1.0.1"),
-                       dict(previous_commit="c"*40), dict(previous_sequence=2), dict(channel="production"),
+                       dict(previous_commit="c"*40), dict(previous_sequence=2), dict(channel="development"),
                        dict(staged_at=102), dict(run_id=True)):
             with self.subTest(change=change), self.assertRaises(b.Blocked):
                 b.candidate_details(dict(self.meta, **change), self.current, 101)

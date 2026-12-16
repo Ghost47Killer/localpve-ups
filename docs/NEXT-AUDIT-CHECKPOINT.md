@@ -1,4 +1,4 @@
-# MS-06 acceptance checklist for UPS Control v1.0.3
+# MS-06 acceptance checklist for UPS Control v1.0.4
 
 **Pending.** MS-01 and MS-02 are merged. PR #9 integrated the partial MS-03 through MS-05 implementations into main. Use the [roadmap](PROJECT-ROADMAP.md) for remaining development and the [remediation register](CODEX-REMEDIATION-V1.0.3.md) for the finding inventory.
 

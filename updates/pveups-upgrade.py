@@ -436,7 +436,7 @@ def upgrade(previous, target, *, signed_release=None):
         if os.path.lexists(c.CFG / ".signed-release.json"):
             raise MaintenanceBlocked("Signed installation must use the verified signed update path.")
     if (
-        previous not in (PREVIOUS, "1.0.0", "1.0.1", "1.0.2", "1.0.3")
+        previous not in (PREVIOUS, "1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4")
         or target != c.VERSION
         or c.RUN.exists()
         or (c.CFG / ".removal").exists()
@@ -513,7 +513,8 @@ def upgrade(previous, target, *, signed_release=None):
         checked(revision)
         prior_signed = json.loads(previous_state.read_text())
         data = signed_release
-        if (data["version"] != target or data["previous"] != previous
+        if (data.get("channel") != "production" or prior_signed.get("channel") != "production"
+                or data["version"] != target or data["previous"] != previous
                 or data["previous_commit"] != revision.read_text().strip()
                 or data["previous_commit"] != prior_signed["commit"]
                 or prior_signed["version"] != previous

@@ -59,7 +59,7 @@ def runtime_sleep(seconds):
 # END MODULE runtime_clock.py
 
 
-VERSION = "1.0.3"
+VERSION = "1.0.4"
 APP = Path("/usr/local/libexec/pveups.py")
 CFG = Path("/etc/pveups")
 STATE = Path("/var/lib/pveups")

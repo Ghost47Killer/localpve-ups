@@ -11,7 +11,7 @@ f = runpy.run_path("updates/fetch-published-release.py")
 v = runpy.run_path("updates/verify-release.py")
 COMMIT, OLD, PUB, MAIN = "a"*40, "b"*40, "c"*40, "d"*40
 RUN = 42
-CURRENT = dict(schema=1, channel="development", version="1.0.3", commit=OLD, sequence=5)
+CURRENT = dict(schema=1, channel="production", version="1.0.3", commit=OLD, sequence=5)
 
 
 class Tests(unittest.TestCase):
@@ -34,20 +34,21 @@ class Tests(unittest.TestCase):
         path.write_bytes(raw)
         subprocess.run(["openssl","pkeyutl","-sign","-inkey",str(self.private),"-rawin","-in",str(path),"-out",str(sig)],
                        check=True,capture_output=True)
-        self.urls[f["endpoint"]("manifest",PUB,"development","release-manifest.json")]=raw
-        self.urls[f["endpoint"]("manifest",PUB,"development","release-manifest.sig")]=sig.read_bytes()
+        self.urls[f["endpoint"]("manifest",PUB,"production","release-manifest.json")]=raw
+        self.urls[f["endpoint"]("manifest",PUB,"production","release-manifest.sig")]=sig.read_bytes()
     def put_json(self,kind,parts,data):
         self.urls[f["endpoint"](kind,*parts)]=json.dumps(data).encode()
     def setUp(self):
         self.urls={}
         self.calls=[]
         self.files={name: ("fixture "+name).encode() for name in v["PAYLOADS"]}
-        self.meta=dict(schema=1,channel="development",version="1.0.3",commit=COMMIT,run_id=RUN,sequence=6,
+        self.meta=dict(schema=1,channel="production",version="1.0.4",commit=COMMIT,run_id=RUN,sequence=6,
                        payloads={name:hashlib.sha256(raw).hexdigest() for name,raw in self.files.items()})
         for name,raw in self.files.items():
             self.urls[f["endpoint"]("payload",COMMIT,name)]=raw
         self.put_json("head",("signed-releases",),dict(ref="refs/heads/signed-releases",object={"sha":PUB}))
         self.put_json("head",("main",),dict(ref="refs/heads/main",object={"sha":COMMIT}))
+        self.put_json("pin",(COMMIT,),dict(version="1.0.4",commit=COMMIT,run_id=RUN))
         for old,new in ((COMMIT,MAIN),(OLD,COMMIT)):
             self.put_json("compare",(old,new),dict(status="ahead",base_commit={"sha":old},merge_base_commit={"sha":old}))
         self.ci=dict(id=RUN,head_sha=COMMIT,status="completed",conclusion="success",event="push",
@@ -64,6 +65,8 @@ class Tests(unittest.TestCase):
     def discover(self):
         return f["discover_candidate"](v,CURRENT,self.key,self.fetch)
     def test_complete_signed_candidate(self):
+        self.put_json("head",("main",),dict(ref="refs/heads/main",object={"sha":MAIN}))
+        self.put_json("pin",(MAIN,),dict(version="1.0.4",commit=COMMIT,run_id=RUN))
         meta,ci,files=self.discover()
         self.assertEqual(meta,self.meta)
         self.assertEqual(ci,self.ci)
@@ -71,12 +74,12 @@ class Tests(unittest.TestCase):
             output=Path(td)/"candidate"
             f["write_candidate"](v,output,files,ci)
             key=Path(td)/"public.pem";key.write_bytes(self.key)
-            self.assertEqual(v["verify_bundle"](output,key,"development",5,COMMIT,RUN,owner=output.stat().st_uid),meta)
+            self.assertEqual(v["verify_bundle"](output,key,"production",5,COMMIT,RUN,owner=output.stat().st_uid),meta)
             self.assertEqual(json.loads((output/"trusted-ci.json").read_text()),ci)
             with self.assertRaises(FileExistsError):
                 f["write_candidate"](v,output,files,ci)
     def test_untrusted_manifest_stops_before_ci_and_payload(self):
-        url=f["endpoint"]("manifest",PUB,"development","release-manifest.sig")
+        url=f["endpoint"]("manifest",PUB,"production","release-manifest.sig")
         self.urls[url]=b"x"*64
         with self.assertRaises(RuntimeError): self.discover()
         self.assertEqual(len(self.calls),3)
@@ -91,7 +94,8 @@ class Tests(unittest.TestCase):
         self.put_json("compare",(OLD,COMMIT),dict(status="ahead",base_commit={"sha":OLD},merge_base_commit={"sha":OLD}))
         self.put_json("runs",(COMMIT,),dict(workflow_runs=[self.ci,dict(self.ci,id=RUN+1,conclusion="failure")]))
         with self.assertRaises(RuntimeError): self.discover()
-    def test_only_current_main_payload_is_eligible(self):
+    def test_only_approved_payload_is_eligible(self):
+        self.put_json("pin",(MAIN,),dict(version="1.0.4",commit=MAIN,run_id=RUN))
         self.put_json("head",("main",),dict(ref="refs/heads/main",object={"sha":MAIN}))
         with self.assertRaisesRegex(ValueError, "Current main"):
             self.discover()

@@ -1,6 +1,6 @@
-# Physical acceptance for v1.0.3
+# Physical acceptance for v1.0.4
 
-**Open.** The administrator performs these checks. Automated tests use inert transports. Prior operator evidence covers Eaton 5PX polling (including MD5/DES), SSH pinning, restricted checks, old receiver receipt and a previous fresh install. Those results do not establish graceful poweroff or v1.0.3 installation.
+**Open.** The administrator performs these checks. Automated tests use inert transports. Prior operator evidence covers Eaton 5PX polling (including MD5/DES), SSH pinning, restricted checks, old receiver receipt and a previous fresh install. Those results do not establish graceful poweroff or v1.0.4 installation.
 
 ## Before using real equipment
 
@@ -8,7 +8,7 @@
 - [ ] Install on a fresh Debian 13 VM. Confirm SSH remains reachable from a second authorized session, HTTPS 8443 responds and the TLS fingerprint matches. Verify unauthorized clients are blocked.
 - [ ] Check multiple networks, management interface, source routes, firewall persistence, default-deny egress and service identities. Disable and re-enable management SSH from the website with a console open.
 - [ ] Add the UPS, test its read-only profile, verify real charge, runtime, source, input/output voltage and load. Check automatic startup, reboot recovery, an unreachable device, telemetry expiry and an intentional monitoring stop across saves and reboot. Resume monitoring.
-- [ ] Upgrade disposable v1.0.0, v1.0.1 and v1.0.2 VMs to v1.0.3 with the verified launcher bootstrap, then run the ordinary updater and check-only mode again. Check revision, launcher, service status, monitoring and preserved settings. Confirm protection remains off after migration.
+- [ ] Upgrade disposable v1.0.0, v1.0.1, v1.0.2 and v1.0.3 VMs to v1.0.4 with the verified launcher bootstrap, then run the ordinary updater and check-only mode again. Check revision, launcher, service status, monitoring and preserved settings. Confirm protection remains off after migration.
 - [ ] On disposable VM copies, compare the locally patched and consolidated 0.5.4 upgrades. Confirm credentials, pins, TLS, firewall, network, history and backups survive. Verify restoration after a failed update and removal of temporary egress rules.
 
 ## Actual shutdown on the disposable R620
@@ -39,7 +39,7 @@
 - [ ] On disposable legacy and production hosts test complete and partial installations, absent account, receiver and sudo rule, repeated cleanup, symbolic links, unexpected files and modified accounts. Verify unrelated keys, SSH policy, packages, VM data, storage, network, firewall, HA and quorum remain unchanged. Check sudoers and SSH validation and the legacy reload.
 - [ ] Replace the disposable host OS. Reuse its name and IP, confirm a new controller key pair, reject the wrong host fingerprint, verify the correct one independently and retry an interrupted enrollment. Recheck restricted access before authorizing protection.
 
-## Coordinated cluster development acceptance (not yet passed)
+## Coordinated cluster acceptance (not yet passed)
 Use a disposable non-HA cluster and an independent powered controller. Verify all members/quorum/HA read-only, reject missing or duplicate members, reject old receivers, check strict sudo/SSH and re-enrollment, test cancellation and replay, cross-UPS independent triggers, disabled node trigger, emergency and recovery deduplication. In a real maintenance window confirm guest-first shutdown and late dependency guest order using consoles, then verify hosts off with BMC. Exercise missing quorum, unreachable member, stuck guest, deadline hold and explicitly enabled native fallback (may forcibly stop guests). Never change expected votes or quorum from the controller. Verify external Debian installation and updates with console recovery, and prohibit simultaneous active controllers.
 
 Additional acceptance: while one coordinated group is waiting, trip a second independent UPS and verify its targets are processed without waiting; verify overlapping operations are rejected before dispatch and no ambiguous retry occurs. Test explicit native emergency selection with one offline member. Ensure remaining runtime decreases shorten the deadline and that active controller placement is verified before enabling protection. A controller VM on any protected host remains a single point of failure; never start two active controllers.
@@ -60,7 +60,7 @@ From a reviewed matching checkout on a disposable Debian controller, disarm prot
 
 For each disposable receiver, use the reviewed existing host verifier and migration console workflow; preserve independent host/key fingerprint review and check actual effective sudo list, source restriction, locked account, host clock, unauthorized commands, shell/PTY/forwarding and v1/v2 rollback. Record results before migration, after each durable phase, after simulated interruption/reboot on either endpoint, after explicit rollback, and after finalization. Never issue a real shutdown for policy inspection. For real power tests, use the separately authorized disposable non-HA cluster procedure.
 
-For signed maintenance, retain private backups and the exact signed development bundle. Exercise interruption before staging, after staging, before recovery plan, during each managed replacement, after signed metadata writes, during activation, during rollback, and after commit. After every interruption verify installed identity, protection disarmed, service/firewall health and absence of automatic replay; either verified original or verified completed candidate must result. Repeated recovery must converge. Do not use production signing keys or production endpoints. Record the exact commit, environment, observations and failures privately; an independent auditor must review before release promotion.
+For signed maintenance, retain private backups and the exact signed production bundle. Exercise interruption before staging, after staging, before recovery plan, during each managed replacement, after signed metadata writes, during activation, during rollback, and after commit. After every interruption verify installed identity, protection disarmed, service/firewall health and absence of automatic replay; either verified original or verified completed candidate must result. Repeated recovery must converge. Do not use production signing keys or production endpoints. Record the exact commit, environment, observations and failures privately; an independent auditor must review before release promotion.
 
 ### Timing diagnostics and startup measurements
 The Dashboard shows retained per-feed/battery/stage timing estimates only after a fresh matching decision generation and boot. Zero-runtime text is diagnostic, not authorization. A dash or unavailable status never implies unlimited time. The optional last startup reconciliation timing and service journal are observations, not proof of safe poweroff or a benchmark guarantee. For soak acceptance, compare repeated fresh/legacy/indexed restarts with retained evidence at representative capacities, record duration/RSS/inodes and check no operation replays. No actual long-duration result has been recorded.
@@ -71,7 +71,7 @@ The controller can label a bounded receiver response as busy, uncertain, refused
 ## Consolidated next audit
 Use [NEXT-AUDIT-CHECKPOINT.md](NEXT-AUDIT-CHECKPOINT.md) for the finding-by-finding independent review and soak protocol. See [UPS-RUNTIME-COMPATIBILITY.md](UPS-RUNTIME-COMPATIBILITY.md) for the implemented telemetry contract and unverified hardware matrix. Code availability, exact-head CI, independent audit and installed-system acceptance are separate evidence categories.
 
-## v1.0.3 deployment readiness matrix
+## v1.0.4 deployment readiness matrix
 
 Do not count fixture success as installed acceptance. Record exact commit, environment, measured result, evidence location and PASS/FAIL/NOT RUN for each gate. Use disposable isolated VMs and stubbed power dispatch unless the owner explicitly authorizes a physical shutdown test. Keep production protection, release channel and keys untouched during review.
 

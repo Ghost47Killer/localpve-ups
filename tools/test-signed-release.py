@@ -22,7 +22,7 @@ class SignedRelease(unittest.TestCase):
         self.private = self.root / "private.pem"
         self.openssl("genpkey", "-algorithm", "ED25519", "-out", str(self.private))
         self.openssl("pkey", "-in", str(self.private), "-pubout", "-out", str(self.key))
-        self.manifest = dict(schema=1, channel="development", version="1.0.3",
+        self.manifest = dict(schema=1, channel="production", version="1.0.4",
                              commit="a"*40, run_id=123, sequence=4, payloads={})
         for name in v.PAYLOADS:
             path = self.root / name
@@ -40,7 +40,7 @@ class SignedRelease(unittest.TestCase):
         self.openssl("pkeyutl", "-sign", "-inkey", str(self.private), "-rawin",
                      "-in", str(manifest), "-out", str(self.root / "release-manifest.sig"))
 
-    def verify(self, channel="development", sequence=3, commit="a"*40, run_id=123):
+    def verify(self, channel="production", sequence=3, commit="a"*40, run_id=123):
         return v.verify_bundle(self.root, self.key, channel, sequence, commit, run_id, owner=os.getuid())
 
     def test_valid(self):
@@ -68,8 +68,8 @@ class SignedRelease(unittest.TestCase):
             self.verify()
 
     def test_replay_wrong_channel_commit_or_run(self):
-        for args in (("production", 3, "a"*40, 123), ("development", 4, "a"*40, 123),
-                     ("development", 3, "b"*40, 123), ("development", 3, "a"*40, 124)):
+        for args in (("development", 3, "a"*40, 123), ("production", 4, "a"*40, 123),
+                     ("production", 3, "b"*40, 123), ("production", 3, "a"*40, 124)):
             with self.subTest(args=args), self.assertRaises(v.VerificationError):
                 self.verify(*args)
 
@@ -98,7 +98,7 @@ class SignedRelease(unittest.TestCase):
                     name="PVEUPS regression checks", repository=dict(full_name="Ghost47Killer/localpve-ups"))
 
     def stage(self, parent, record=None):
-        return v.stage_verified_bundle(self.root, parent, self.key, "development", 3,
+        return v.stage_verified_bundle(self.root, parent, self.key, "production", 3,
                                       "a"*40, 123, self.ci_record() if record is None else record,
                                       owner=os.getuid())
 
@@ -108,11 +108,11 @@ class SignedRelease(unittest.TestCase):
         target, data = self.stage(parent)
         self.assertEqual(data, self.manifest)
         (self.root / "src/pveups.py").write_bytes(b"changed after staging")
-        self.assertEqual(v.verify_bundle(target, self.key, "development", 3, "a"*40, 123,
+        self.assertEqual(v.verify_bundle(target, self.key, "production", 3, "a"*40, 123,
                                         owner=os.getuid()), self.manifest)
         (target / "src").chmod(0o777)
         with self.assertRaises(v.VerificationError):
-            v.verify_bundle(target, self.key, "development", 3, "a"*40, 123, owner=os.getuid())
+            v.verify_bundle(target, self.key, "production", 3, "a"*40, 123, owner=os.getuid())
 
     def test_failed_staging_cleans_candidate(self):
         parent = self.root / "private"

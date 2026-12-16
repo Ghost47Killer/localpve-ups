@@ -23,8 +23,8 @@ class Rotation(unittest.TestCase):
                 public=subprocess.check_output(["openssl","pkey","-in",str(private),"-pubout"])
                 keys.append((private,public))
             old,new=keys[0][1],keys[1][1]
-            previous=p["trust_state"]("development","1.0.3","a"*40,7)
-            data=dict(schema=1,kind="pveups-ed25519-rotation",channel="development",version="1.0.3",commit="a"*40,
+            previous=p["trust_state"]("production","1.0.4","a"*40,7)
+            data=dict(schema=1,kind="pveups-ed25519-rotation",channel="production",version="1.0.4",commit="a"*40,
                       previous_sequence=7,sequence=8,old_key_sha256=r["digest"](old),new_key_sha256=r["digest"](new))
             raw=r["encode"](data)
             manifest=root/"manifest";manifest.write_bytes(raw)
@@ -35,7 +35,7 @@ class Rotation(unittest.TestCase):
             cfg=root/"cfg";cfg.mkdir()
             def put(path,value,mode):
                 path.write_text(value);path.chmod(mode)
-            for name,value in ((".managed","1.0.3"),(".revision","a"*40),(".signed-release.json",r["encode"](previous).decode()),("update-signing-public.pem",old.decode())):
+            for name,value in ((".managed","1.0.4"),(".revision","a"*40),(".signed-release.json",r["encode"](previous).decode()),("update-signing-public.pem",old.decode())):
                 put(cfg/name,value,0o600)
             def exact(path,value,mode):
                 if path.read_bytes()!=value or path.stat().st_mode&0o777!=mode:

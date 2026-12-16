@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.4 — unpublished production candidate
+
+- Consolidates the integrated v1.0.3 work, including NUT monitoring, receiver lifecycle, incident replay and shutdown reliability updates.
+- Supports v0.5.4 and v1.0.0 through v1.0.3 migration plus v1.0.4 repair. Rejects the legacy development option and restricts signed preparation, provisioning and verification to production.
+- Uses the approved application revision for installation, bootstrap and theme updates. Signed discovery accepts a separate publication commit only with matching pin, ancestry, signature and CI.
+- Establishes permanent [release rules](docs/RELEASE.md). Physical acceptance remains open.
+
 ## 1.0.3 — development on main, unreleased
 
 - Merged reliability work (#7), the operator workspace (#8) and the partial lifecycle, simulation and device milestones (#9). Closed #6 as superseded without merging it.

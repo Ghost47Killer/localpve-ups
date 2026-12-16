@@ -1,4 +1,4 @@
-# UPS runtime compatibility — v1.0.3 development candidate
+# UPS runtime compatibility — v1.0.4 release candidate
 
 This matrix describes the implemented RFC 1628 UPS-MIB-shaped telemetry contract and synthetic regression coverage. It does not certify a vendor, model, firmware, SNMP card or physical runtime. Do not arm protection on an unverified installation.
 

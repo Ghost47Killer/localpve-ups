@@ -17,7 +17,7 @@ digest = hashlib.sha256(raw).hexdigest()
 
 class BrowserThemeTests(unittest.TestCase):
     def setUp(self):
-        self.head = dict(ref="refs/heads/main", object=dict(sha=sha))
+        self.head = dict(version="1.0.4", commit=sha)
         self.run = dict(id=42, head_sha=sha, head_branch="main", event="push", status="completed",
                         conclusion="success", name="PVEUPS UI theme checks", path=".github/workflows/ui-theme.yml",
                         repository=dict(full_name="Ghost47Killer/localpve-ups"))
@@ -33,6 +33,11 @@ class BrowserThemeTests(unittest.TestCase):
         self.assertEqual(verify(self.fetch,self.phase),(sha,digest,raw,42))
         self.phase.assert_any_call("downloading",available=sha)
         self.phase.assert_any_call("verifying",run=42)
+    def test_unapproved_theme_refusal(self):
+        self.head = dict(ref="refs/heads/main", object=dict(sha=sha))
+        with self.assertRaises(ValueError):
+            verify(self.fetch, self.phase)
+
     def test_ci_refusal(self):
         for key,value in (("conclusion","failure"),("head_sha","b"*40),("event","pull_request"),("path","other.yml"),
                           ("repository",{"full_name":"different/repo"})):
@@ -51,7 +56,7 @@ class BrowserThemeTests(unittest.TestCase):
         a={"api.github.com":"140.82.112.5","raw.githubusercontent.com":"185.199.108.133"}
         self.assertEqual(w["ui_update_download"](u,a,"head",8192,child),b"{}")
         args=child.call_args.args[1]
-        self.assertEqual(args[-1],"https://api.github.com/repos/Ghost47Killer/localpve-ups/git/ref/heads/main")
+        self.assertEqual(args[-1],"https://raw.githubusercontent.com/Ghost47Killer/localpve-ups/main/release-channel.json")
         self.assertNotIn("--location",args)
         for bad in ("https://example.com","../file",sha+"/src/pveups.py"):
             with self.assertRaises(ValueError): w["ui_update_download"](u,a,bad,8192,child)
@@ -85,9 +90,9 @@ class BrowserThemeTests(unittest.TestCase):
             if path == "head":
                 calls += 1
                 if calls == 2:
-                    return json.dumps(dict(ref="refs/heads/main",object=dict(sha="b"*40))).encode()
+                    return json.dumps(dict(version="1.0.4",commit="b"*40)).encode()
             return self.fetch(path,limit)
-        with self.assertRaisesRegex(ValueError,"Main changed"):
+        with self.assertRaisesRegex(ValueError,"Production pin changed"):
             verify(moving_fetch,self.phase)
 
     def test_theme_backup_and_rollback(self):
@@ -151,7 +156,7 @@ class BrowserThemeTests(unittest.TestCase):
         self.assertNotIn('name="current"',html)
         self.assertNotIn('name="confirm"',html)
         self.assertIn('name="revision" value="r"',html)
-        app=w["browser_update_panel"]("csrf",{"revision":"r","browser_update":{"state":"ready","version":"1.0.3","commit":sha,"sequence":1,"candidate":sha+":1"}})
+        app=w["browser_update_panel"]("csrf",{"revision":"r","browser_update":{"state":"ready","version":"1.0.4","commit":sha,"sequence":1,"candidate":sha+":1"}})
         self.assertIn('name="current"',app)
         self.assertIn('name="confirm"',app)
         self.assertIn('name="candidate"',app)
