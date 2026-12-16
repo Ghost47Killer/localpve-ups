@@ -82,6 +82,38 @@ class ProtocolTests(unittest.TestCase):
                          runner=self.run_command,owner=os.getuid()),"PVEUPS_V2_UNCERTAIN")
         self.run_command.assert_not_called()
 
+    def test_wall_clock_rollback_cannot_renew_execution_window(self):
+        # Five seconds remained when the receiver admitted the request.
+        # The wall clock moves backwards during durable intent persistence,
+        # but monotonic time reaches the originally observed expiry.
+        wall=iter([125,125,120])
+        mono=iter([1000,1001,1005])
+        answer=r.execute_request(self.raw,self.root,clock=lambda:next(wall),
+            monotonic=lambda:next(mono),runner=self.run_command,owner=os.getuid())
+        self.assertEqual(answer,"PVEUPS_V2_UNCERTAIN")
+        self.run_command.assert_not_called()
+        record=r.read_ledger(self.root/"requests.json",os.getuid())[self.ident]
+        self.assertEqual(record["state"],"uncertain")
+        self.now=125
+        self.assertEqual(self.execute(),"PVEUPS_V2_UNCERTAIN")
+        self.run_command.assert_not_called()
+
+    def test_expiry_before_intent_never_starts_request(self):
+        mono=iter([1000,1005])
+        with self.assertRaises(r.Refused):
+            r.execute_request(self.raw,self.root,clock=lambda:125,
+                monotonic=lambda:next(mono),runner=self.run_command,owner=os.getuid())
+        self.assertFalse((self.root/"requests.json").exists())
+        self.run_command.assert_not_called()
+
+    def test_invalid_clock_refused_before_intent(self):
+        for wall,mono in ((float("nan"),1000),(125,float("inf")),(float("inf"),1000)):
+            with self.subTest(wall=wall,mono=mono),self.assertRaises(r.Refused):
+                r.execute_request(self.raw,self.root,clock=lambda:wall,
+                    monotonic=lambda:mono,runner=self.run_command,owner=os.getuid())
+        self.assertFalse((self.root/"requests.json").exists())
+        self.run_command.assert_not_called()
+
     def test_full_ledger_never_evicts_and_duplicate_still_acknowledged(self):
         from unittest.mock import patch
         with patch.object(r, "MAX_RECORDS", 2):
