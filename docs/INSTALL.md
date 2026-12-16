@@ -1,5 +1,13 @@
 # Installing UPS Control v1.0.4 (release candidate)
 
+## Before you start
+
+**Wait for production publication.** A passing build or draft release alone cannot enable installation. Check the [live channel](https://raw.githubusercontent.com/Ghost47Killer/localpve-ups/main/release-channel.json). Its first field must show `"version": "1.0.4"`. The installer also checks the commit, GitHub Actions run and installer checksum.
+
+If you see **No approved v1.0.4 release**, the channel names another version or lacks a valid commit. The command stops before running the UPS Control installer. It may already have installed download prerequisites. Reinstalling Debian will not change this result. Keep the checks in place and retry after [publication](RELEASE.md). If the error persists, report the channel version and commit.
+
+**Already running v1.0.3?** Leave the existing installation in place. After publication, use the [one-time launcher replacement](LOCAL-APPLIANCE.md#one-time-launcher-bootstrap-for-v100v103). Keep protection off during maintenance and verify receiver readiness and utility power before considering rearming. A controller configured for signed-only updates requires the signed procedure in that guide.
+
 ## Fresh installation — copy and paste
 
 Use a fresh dedicated Debian 13 VM or physical PC with a normal sudo administrator, trusted console and temporary internet access. Do not use a Proxmox host or container. Take a snapshot or backup first. A physical PC requires an additional DEDICATED confirmation in the installer.
