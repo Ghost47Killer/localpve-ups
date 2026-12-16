@@ -1315,6 +1315,18 @@ class Release(unittest.TestCase):
         self.assertIn("No decision-time observation", w.incident_detail_page(reply))
         self.assertIn(identity, w.incident_detail_links({"incident": json.dumps({"history": [reply]})}))
 
+    def test_incident_cards_conservative_delivery_and_escaping(self):
+        record=dict(incident_id="b"*32,at=1700000000,reasons=["<script>"],
+                    delivery={"192.0.2.20":dict(state="accepted",attempt=1),
+                              "192.0.2.21":dict(state="uncertain",attempt=1),
+                              "192.0.2.22":dict(state="preflight_failed")})
+        page=w.incident_cards(dict(incident=json.dumps(dict(history=[record])),nodes=[]))
+        for phrase in ("Physical poweroff unverified","Request accepted","Delivery uncertain","Not sent — preflight failed","&lt;script&gt;","Raw incident JSON"):
+            self.assertIn(phrase,page)
+        self.assertNotIn("<script>",page)
+        self.assertNotIn("Poweroff confirmed",page)
+        self.assertIn("Recorded incident history unavailable",w.incident_cards(dict(incident="Unavailable")))
+
     def test_history_broker_read_only_and_sanitized(self):
         self.d["history_days"] = 30
         reply = dict(address=ups["ip"], start=1, end=100, bucket_seconds=1, rows=[[10,"battery",20,5,11,119]])

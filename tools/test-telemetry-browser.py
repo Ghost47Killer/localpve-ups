@@ -68,9 +68,12 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                 assert fields['feed1_'+address]=='battery',fields
                 assert fields['feed2_'+address]=='utility',fields
                 return 'SYNTHETIC — planned shutdown only'
+            if production and action=='incident_summary':
+                assert not fields,fields
+                return dict(incident=json.dumps(dict(current=None,history=[dict(incident_id='a'*32,at=1700000000,reasons=['192.0.2.20 via 192.0.2.10 low battery'],delivery={'192.0.2.20':dict(state='accepted',attempt=1,result='SENT — ACCEPTED')})])),nodes=status['nodes'])
             if production and action=='logs':
                 assert fields['category'] in ('monitor','shutdown','web','firewall','all')
-                return 'INFO Fixture '+fields['category']+' log'
+                return 'INFO Fixture '+fields['category']+' log\nWARNING Fixture repeated\nWARNING Fixture repeated'
             if production and action=='save_ups':
                 assert fields['probe']=='yes' and fields['port']=='161'
                 return 'Read-only probe complete'
@@ -148,6 +151,14 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(page.locator('#ups').get_by_role('button',name='Remove UPS')).to_be_visible()
                         page.locator('nav a[data-nav=events]').click()
                         expect(page.locator('#event-log')).to_contain_text('Fixture monitor log')
+                        expect(page.locator('#event-count-warning')).to_have_text('2')
+                        expect(page.locator('#event-log')).to_contain_text('2 matching entries')
+                        expect(page.locator('#incident-cards')).to_contain_text('Physical poweroff unverified')
+                        expect(page.locator('#incident-cards')).to_contain_text('Request accepted')
+                        expect(page.locator('#event-raw')).not_to_be_visible()
+                        page.locator('[data-event-level=warning]').click()
+                        expect(page.locator('#event-log')).not_to_contain_text('Fixture monitor log')
+                        page.locator('[data-event-level=all]').click()
                         page.locator('#event-category').select_option('firewall')
                         expect(page.locator('#event-log')).to_contain_text('Fixture firewall log')
                         page.locator('nav a[data-nav=history]').click()
@@ -521,7 +532,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                     server.sessions.clear()
                     expect(page.locator('form[action="/login"]')).to_be_visible(timeout=12000)
                     assert not errors,errors
-                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry','manual_shutdown','save_ups','save_assignments','remove_node','logs','history','github_update','github_update_status','enable_protection','disable_protection'} if production else {'status','telemetry'}),calls
+                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry','manual_shutdown','save_ups','save_assignments','remove_node','logs','history','github_update','github_update_status','enable_protection','disable_protection','incident_summary'} if production else {'status','telemetry'}),calls
                     browser.close()
             finally: server.shutdown();worker.join(5)
     print('PASS: actual authenticated HTTPS + browser DOM, clock skew, genuine staleness, missing reading, broker failure/recovery, stopped monitoring, session expiry; no physical transport.')

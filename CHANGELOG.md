@@ -3,6 +3,7 @@
 ## 1.0.9 — candidate (publication pending)
 
 - Replace the UPS inventory table with responsive measurement tiles, 24-hour recorded history previews, configured cluster/node assignments, and grouped UPS details. Retain actual output voltage in a separate rollback-compatible table, with missing legacy samples shown as gaps. Add wide history comparison rows, shared duration/scales and filters.
+- Redesign events and recorded incidents with severity counters, duplicate grouping, local timestamp display, per-node delivery evidence and collapsed technical records.
 - Restore post-update receiver verification with the restricted monitor account; add batch refresh and current node evidence in the dashboard.
 - Illuminate dependency nodes independently; align dashboard tiles and simplify status controls.
 

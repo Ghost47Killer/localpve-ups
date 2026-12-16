@@ -2560,6 +2560,11 @@ def perform(action, f):
         except (sp.SubprocessError, OSError, ValueError):
             out["telemetry"] = {}
         return out
+    if action == "incident_summary":
+        if f:
+            fail("Unexpected incident summary fields.")
+        raw = monitor_command("incident-status-internal", timeout=10)
+        return {"incident":raw,"nodes":[{"ip":n["ip"],"name":n["name"]} for n in d["nodes"]]}
     if action == "incident_detail":
         if set(f) != {"id"} or not isinstance(f["id"], str) or not re.fullmatch(r"[0-9a-f]{32}", f["id"]):
             fail("Invalid incident identifier.")
@@ -3472,6 +3477,23 @@ main{padding:12px}
 .event-log{margin:0;max-height:440px;min-height:100px;overflow:auto;white-space:pre-wrap;font-size:12px;line-height:1.5}
 
 .event-controls{display:flex;gap:8px;align-items:end;flex-wrap:wrap;margin-bottom:8px}
+.event-summary{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;margin:0 0 12px}
+.event-count{background:var(--field);border:1px solid var(--line);border-radius:8px;color:var(--text);text-align:left;min-width:0;padding:9px}
+.event-count small,.event-count strong{display:block}.event-count strong{font-size:22px;font-variant-numeric:tabular-nums}
+.event-count[data-event-level=error] strong{color:var(--red)}.event-count[data-event-level=warning] strong{color:var(--yellow)}
+.event-count[aria-pressed=true]{outline:2px solid var(--accent);outline-offset:-2px}
+.event-list{display:grid;gap:5px;max-height:560px;overflow:auto}
+.event-row{display:grid;grid-template-columns:100px minmax(0,1fr);gap:8px;background:var(--field);padding:9px;border:1px solid var(--line);border-radius:7px;min-width:0}
+.event-row h3{font-size:13px;font-weight:600;margin:0;overflow-wrap:anywhere;white-space:pre-wrap}
+.event-row small{display:block;font-size:11px;color:var(--mut);overflow-wrap:anywhere}
+.event-row details,.event-raw{margin-top:5px}.event-row pre,.event-raw pre,.incident-node pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:250px;overflow:auto}
+.incident-card{padding:12px;border:1px solid var(--line);border-radius:8px;margin:8px 0;background:var(--field)}
+.incident-card h3{font-size:14px;margin:0}.incident-card time{font-size:12px;color:var(--mut)}
+.incident-node-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:8px;margin:9px 0}
+.incident-node{border:1px solid var(--line);border-radius:7px;padding:8px;min-width:0;overflow-wrap:anywhere}
+.incident-node small{display:block;font-size:11px}.incident-node .state{margin:5px 0;display:inline-block}
+.incident-reasons ul{margin:4px 0 8px;padding-left:18px}
+@media(max-width:650px){.event-summary{grid-template-columns:repeat(2,minmax(0,1fr))}.event-row{grid-template-columns:minmax(0,1fr)}}
 
 .event-controls label{margin:0;min-width:140px;flex:1}
 
@@ -5020,6 +5042,83 @@ def history_events_page(data,hours,csrf=None,ups=()):
     return history_workspace(out+'</tbody></table></div></section>',"Recorded power timeline",csrf)
 
 
+def incident_time(at):
+    import datetime
+    if type(at) not in (int,float) or not 0<=at<=253402300799:
+        return '<span class="muted">Time unknown</span>'
+    try:
+        label = datetime.datetime.fromtimestamp(at,datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    except (ValueError, OverflowError, OSError):
+        return '<span class="muted">Time unknown</span>'
+    return '<time data-incident-epoch="' + esc(str(at)) + '">' + esc(label) + '</time>'
+
+
+def incident_delivery_cards(record, names=None):
+    names = names or {}
+    states = {
+        "accepted": ("Request accepted", "good"),
+        "readiness_failed": ("Not sent — receiver unavailable", "critical"),
+        "not_sent": ("Not sent", "warn"),
+        "expired": ("Not sent — deadline expired", "warn"),
+        "preflight_failed": ("Not sent — preflight failed", "critical"),
+        "guest_barrier_failed": ("Host poweroff not sent — guest barrier", "critical"),
+        "uncertain": ("Delivery uncertain", "warn"),
+        "dispatching": ("Dispatch recorded — unconfirmed", "warn"),
+    }
+    delivery = record.get("delivery")
+    if not isinstance(delivery,dict) or not delivery:
+        return '<p class="muted">No per-node delivery evidence recorded.</p>'
+    out = '<div class="incident-node-grid">'
+    for address, target in list(delivery.items())[:32]:
+        if not isinstance(target,dict):
+            continue
+        state = target.get("state")
+        label,tone = states.get(state,("Delivery status unknown","muted")) if isinstance(state,str) else ("Delivery status unknown","muted")
+        name = names.get(address,address)
+        out += ('<article class="incident-node"><div><strong>' + esc(name) + '</strong><small>'
+                + esc(address) + '</small></div><span class="state ' + tone + '">' + label + '</span>')
+        if type(target.get("attempt")) is int and 1<=target["attempt"]<=2:
+            out += '<small>Attempt ' + str(target["attempt"]) + '</small>'
+        if state=="accepted":
+            out += '<small class="muted">Physical poweroff unverified</small>'
+        if isinstance(target.get("result"),str):
+            out += '<details><summary>Recorded response</summary><pre>' + esc(target["result"]) + '</pre></details>'
+        out += '</article>'
+    return out + '</div>'
+
+
+def incident_cards(s):
+    raw = s.get("incident")
+    names = {n["ip"]:n["name"] for n in s.get("nodes",[]) if isinstance(n,dict) and "ip" in n and "name" in n}
+    if raw in (None,"null",""):
+        return '<p class="muted">No incident recorded.</p>'
+    try:
+        data = json.loads(raw)
+        if not isinstance(data,dict) or not isinstance(data.get("history"),list):
+            raise ValueError("Invalid incident history.")
+    except (ValueError,TypeError):
+        return '<p class="warn">Recorded incident history unavailable.</p>'
+    recent = [r for r in data["history"][-20:] if isinstance(r,dict)]
+    current = data.get("current")
+    if isinstance(current,dict) and not any(current.get("incident_id") and r.get("incident_id")==current["incident_id"] for r in recent):
+        recent.append(current)
+    out = '<p class="muted">Recent recorded decisions. Acceptance is not confirmation of physical poweroff. Node names reflect current inventory; addresses and delivery results are recorded evidence.</p>'
+    if not recent:
+        out += '<p class="muted">No incident recorded.</p>'
+    for record in reversed(recent):
+        identity = record.get("incident_id")
+        link = isinstance(identity,str) and re.fullmatch(r"[0-9a-f]{32}",identity)
+        out += '<article class="incident-card"><div class="panelhead"><h3>Shutdown decision' + (' · '+identity[:12] if link else '') + '</h3>' + incident_time(record.get("at")) + '</div>'
+        reasons = record.get("reasons")
+        if isinstance(reasons,list) and reasons:
+            out += '<div class="incident-reasons"><strong>Recorded triggers</strong><ul>' + ''.join('<li>'+esc(reason)+'</li>' for reason in reasons[:32] if isinstance(reason,str)) + '</ul></div>'
+        out += incident_delivery_cards(record,names)
+        if link:
+            out += '<a href="/pveups-incident-view?id='+identity+'">Decision evidence</a>'
+        out += '</article>'
+    return out + '<details class="event-raw"><summary>Raw incident JSON</summary><button type="button" class="secondary" data-event-copy="incident-raw">Copy JSON</button><pre id="incident-raw">' + esc(raw) + '</pre></details>'
+
+
 def incident_detail_links(s):
     try:
         recent = json.loads(s.get("incident", ""))["history"][-20:]
@@ -5040,7 +5139,8 @@ def incident_detail_page(data):
               'Offsets are relative to decision time, not a live countdown. Missing readings are unknown.')
     return wrap('<div class="toolbar"><h1>Recorded shutdown decision</h1><a href="/#events">Back to events</a></div><section>'
                 +'<p class="muted">Read-only evidence, not a re-execution or complete reconstruction of the outage. '+esc(notice)
-                +'</p><pre>'+esc(detail)+'</pre></section>', "Recorded shutdown decision")
+                +'</p>'+incident_time(data.get("at"))+incident_delivery_cards(data)
+                +'<details class="event-raw"><summary>Technical evidence (JSON)</summary><pre>'+esc(detail)+'</pre></details></section>', "Recorded shutdown decision")
 
 
 UPS_TILE_METRICS = (("charge", "Battery charge"), ("runtime", "Runtime"),
@@ -5379,11 +5479,13 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out += '</section>' + ui_details("protection-review", "Review automatic protection", review)
     out += '<section><h2>Shutdown policy</h2><p>Charge or runtime at or below threshold requires consecutive samples. Low or depleted battery alarms act immediately on battery. A nonzero loss timeout applies after two battery samples. Individual UPS dependencies and cluster policies also apply.</p>' + ui_policy(csrf, s) + '<p class="muted">Saving inventory, UPS assignments or shutdown policy resets automatic protection to off. Review and enable protection again.</p></section></div></div>'
     out += (
-        '<div data-page="events" id="events"><div class="toolbar"><h1>Events &amp; incidents</h1></div><section><div class="panelhead"><h2>System logs</h2>'
-        + form(csrf, "logs", "", "Refresh logs", "secondary", True)
-        + '</div><div class="event-controls"><label>Category<select id="event-category"><option value="monitor">UPS monitoring</option><option value="shutdown">Shutdown &amp; protection</option><option value="web">Website &amp; management</option><option value="firewall">Firewall</option><option value="all">All application logs</option></select></label><label>Level<select id="event-level"><option value="all">All levels</option><option value="warning">Warnings</option><option value="error">Errors / critical</option><option value="info">Information</option></select></label><label>Search<input id="event-search" placeholder="Filter log lines" autocomplete="off"></label></div><label class="event-technical"><input type="checkbox" id="event-routine"> Include routine telemetry</label><p id="event-log-status" class="event-log-status" role="status">Load recent monitoring logs.</p><pre id="event-log" class="event-log" tabindex="0">No logs loaded.</pre></section><section><h2>Shutdown delivery and incident history</h2> <pre>'
-        + esc("No incident recorded" if s.get("incident") in (None, "null", "") else s.get("incident"))
-        + "</pre>" + incident_detail_links(s) + "</section></div>"
+        '<div data-page="events" id="events"><div class="toolbar"><h1>Events &amp; incidents</h1>'
+        + form(csrf, "logs", "", "Refresh", "secondary", True)
+        + '</div><div class="event-summary" aria-label="Selected log severity counts">'
+        + ''.join('<button type="button" class="event-count" data-event-level="'+key+'"><small>'+label+'</small><strong id="event-count-'+key+'">—</strong></button>' for key,label in (("all","Events"),("error","Errors / critical"),("warning","Warnings"),("info","Information"),("unknown","Unclassified")))
+        + '</div><section><div class="panelhead"><h2>Recent events</h2><small>Newest first</small></div><div class="event-controls"><label>Category<select id="event-category"><option value="monitor">UPS monitoring</option><option value="shutdown">Shutdown &amp; protection</option><option value="web">Website &amp; management</option><option value="firewall">Firewall</option><option value="all">All application logs</option></select></label><label>Severity<select id="event-level"><option value="all">All levels</option><option value="warning">Warnings</option><option value="error">Errors / critical</option><option value="info">Information</option><option value="unknown">Unclassified</option></select></label><label>Search<input id="event-search" placeholder="Filter events" autocomplete="off"></label></div><label class="event-technical"><input type="checkbox" id="event-routine"> Include routine telemetry</label><p id="event-log-status" class="event-log-status" role="status">Load recent monitoring logs.</p><div id="event-log" class="event-list">No logs loaded.</div><details class="event-raw"><summary>Technical logs</summary><button type="button" class="secondary" data-event-copy="event-raw">Copy logs</button><pre id="event-raw" class="event-log" tabindex="0">No logs loaded.</pre></details></section><section><div class="panelhead"><h2>Shutdown decisions and incidents</h2><small id="incident-refresh-status" role="status"></small></div><div id="incident-cards">'
+        + incident_cards(s)
+        + "</div></section></div>"
     )
     out += history_panel(s)
     out += '<div data-page="settings" id="settings"><div class="toolbar"><h1>Settings</h1></div>'
@@ -6015,44 +6117,93 @@ controls.hidden=false;render();
 UI_LOG_JS = r"""(function(){
 'use strict';
 const form=document.querySelector('#events form input[name="action"][value="logs"]')?.form;
-const output=document.getElementById('event-log'),status=document.getElementById('event-log-status'),search=document.getElementById('event-search'),level=document.getElementById('event-level');
-const category=document.getElementById('event-category');
+const output=document.getElementById('event-log'),status=document.getElementById('event-log-status'),search=document.getElementById('event-search'),level=document.getElementById('event-level'),raw=document.getElementById('event-raw');
+const category=document.getElementById('event-category'),incidents=document.getElementById('incident-cards'),incidentStatus=document.getElementById('incident-refresh-status');
 if(!form||!output||!status||!search||!level||!category)return;
 let lines=[],loaded=false,busy=false,queued=false;
+function node(parent,tag,text,cls){const el=document.createElement(tag);el.textContent=text;if(cls)el.className=cls;parent.appendChild(el);return el;}
+function parse(line){
+ // short-iso has an explicit timestamp and journal prefix. Never infer an
+ // error severity from arbitrary words within a message.
+ const match=line.match(/^(\d{4}-\d\d-\d\dT\S+)\s+(.*)$/);
+ const at=match?Date.parse(match[1]):NaN;
+ let body=match?match[2].replace(/^[^\s]+\s+[^:]+:\s*/,''):line;
+ const severity=body.match(/^(DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL)\b\s*:?\s*/);
+ const type=severity?severity[1]:'';
+ const kind=['ERROR','CRITICAL'].includes(type)?'error':['WARN','WARNING'].includes(type)?'warning':type==='INFO'?'info':'unknown';
+ const message=severity?body.slice(severity[0].length):body;
+ const routine=kind==='info'&&/^UPS\s+\d{1,3}(?:\.\d{1,3}){3}\s+\{/.test(message)&&message.includes("'battery_status'")&&message.includes("'runtime'")&&message.includes("'source'");
+ return {line,at,type,kind,message,routine};
+}
+function localTime(at){return Number.isFinite(at)?new Date(at).toLocaleString():'Time not recorded';}
+function localize(){for(const el of document.querySelectorAll('[data-incident-epoch]')){const at=Number(el.dataset.incidentEpoch);if(Number.isFinite(at))el.textContent=localTime(at*1000);}}
 function filter(){
  if(!loaded)return;
- const q=search.value.toLowerCase(),l=level.value;
- const matches=lines.filter(line=>{
-  const match=line.match(/\b(DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL)\b/);
-  const type=match?match[1]:'';
-  if(!document.getElementById('event-routine')?.checked&&type==='INFO'&&/\bINFO\s+UPS\s+\d{1,3}(?:\.\d{1,3}){3}\s+\{/.test(line)&&line.includes("'battery_status'")&&line.includes("'runtime'")&&line.includes("'source'"))return false;
-  return line.toLowerCase().includes(q)&&(l==='all'||(l==='warning'&&['WARN','WARNING'].includes(type))||(l==='error'&&['ERROR','CRITICAL'].includes(type))||(l==='info'&&type==='INFO'));
- });
- output.textContent=matches.join('\n')||'No matching log lines.';
- status.textContent=matches.length+' / '+lines.length+' log lines · newest first · routine readings hidden unless selected';
+ const q=search.value.toLowerCase(),l=level.value,showRoutine=document.getElementById('event-routine')?.checked;
+ const visible=lines.map(parse).filter(r=>(showRoutine||!r.routine)&&r.line.toLowerCase().includes(q));
+ for(const kind of ['all','error','warning','info','unknown']){
+  const el=document.getElementById('event-count-'+kind);if(el)el.textContent=String(kind==='all'?visible.length:visible.filter(r=>r.kind===kind).length);
+ }
+ for(const b of document.querySelectorAll('[data-event-level]'))b.setAttribute('aria-pressed',String(b.dataset.eventLevel===l));
+ const matches=visible.filter(r=>l==='all'||r.kind===l);
+ const groups=[];
+ for(const r of matches){
+  const prior=groups.at(-1);
+  if(prior&&prior.kind===r.kind&&prior.message===r.message&&prior.type===r.type){prior.entries.push(r);continue;}
+  groups.push({...r,entries:[r]});
+ }
+ output.replaceChildren();
+ for(const group of groups){
+  const row=node(output,'article','','event-row'),meta=node(row,'div',''),main=node(row,'div','');
+  node(meta,'span',group.type||'Unclassified','state '+({error:'critical',warning:'warn',info:'good',unknown:'muted'}[group.kind]));
+  node(meta,'small',localTime(group.at));
+  node(main,'h3',group.message||'(Empty message)');
+  if(group.entries.length>1)node(main,'small',group.entries.length+' matching entries · oldest '+localTime(group.entries.at(-1).at));
+  const detail=node(main,'details','');node(detail,'summary','Recorded log '+(group.entries.length>1?'entries':'entry'));node(detail,'pre',group.entries.map(r=>r.line).join('\n'));
+ }
+ if(!groups.length)node(output,'p','No matching events.','muted');
+ status.textContent=matches.length+' / '+lines.length+' log lines · '+groups.length+' displayed groups · newest first · routine readings hidden unless selected';
+}
+async function refreshIncidents(){
+ if(!incidents)return;
+ if(incidentStatus)incidentStatus.textContent='Refreshing…';
+ try{
+  const res=await fetch('/pveups-incident-summary',{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(15000)});
+  if(res.redirected||res.status===401){window.location.replace('/login');return;}
+  if(!res.ok)throw Error('unavailable');
+  const incoming=new DOMParser().parseFromString(await res.text(),'text/html');
+  incidents.replaceChildren(...Array.from(incoming.body.childNodes));localize();
+  if(incidentStatus)incidentStatus.textContent='Latest recorded evidence';
+ }catch{if(incidentStatus)incidentStatus.textContent='Refresh unavailable · showing previous evidence';}
 }
 search.addEventListener('input',filter);level.addEventListener('change',filter);document.getElementById('event-routine')?.addEventListener('change',filter);
-async function load(){
+for(const b of document.querySelectorAll('[data-event-level]'))b.addEventListener('click',()=>{level.value=b.dataset.eventLevel;filter();});
+document.addEventListener('click',async e=>{
+ const b=e.target.closest('[data-event-copy]');if(!b)return;
+ const el=document.getElementById(b.dataset.eventCopy);if(!el)return;
+ try{await navigator.clipboard.writeText(el.textContent);b.textContent='Copied';}catch{b.textContent='Copy unavailable — select text';}
+});
+async function load(refresh=false){
  if(busy){queued=true;return;}
  const selected=category.value;
  const button=form.querySelector('button');busy=true;button.disabled=true;status.textContent='Loading logs…';
- output.textContent='Loading '+category.options[category.selectedIndex].text+'…';
  try{
   const body=new URLSearchParams(new FormData(form));body.set('category',selected);
-  const res=await fetch('/logs',{method:'POST',body,credentials:'same-origin',cache:'no-store'});
+  const res=await fetch('/logs',{method:'POST',body,credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(15000)});
   if(res.status===401){window.location.replace('/login');return;}
   const text=await res.text();
   if(!res.ok){status.textContent='Log request failed (HTTP '+res.status+'). '+text;return;}
   if(category.value!==selected)return;
-  lines=text.trim()?text.trimEnd().split('\n').reverse():[];loaded=true;filter();output.scrollTop=0;
+  lines=text.trim()?text.trimEnd().split('\n').reverse():[];loaded=true;if(raw)raw.textContent=text||'No logs recorded.';filter();output.scrollTop=0;
+  if(refresh)await refreshIncidents();
  }catch{status.textContent='Could not load logs. Retry.';}
  finally{busy=false;button.disabled=false;if(queued){queued=false;load();}}
 }
-form.addEventListener('submit',e=>{e.preventDefault();load();});
+form.addEventListener('submit',e=>{e.preventDefault();load(true);});
 category.addEventListener('change',()=>{loaded=false;lines=[];load();});
-document.addEventListener('ups-control-events-open',load);
-document.addEventListener('click',e=>{if(e.target.closest('nav a[data-nav="events"]')&&location.hash==='#events')load();});
-if(!document.getElementById('events').hidden)load();
+document.addEventListener('ups-control-events-open',()=>{localize();load(true);});
+localize();
+if(!document.getElementById('events').hidden)load(true);
 })();"""
 UI_LAYOUT_JS = r"""(function(){
 'use strict';
@@ -6743,6 +6894,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if path == "/pveups-history":
                     return self.send("History unavailable or request invalid", 503, plain=True)
                 return self.send(history_workspace('<div class="toolbar"><h1>UPS history</h1><a href="/#history">Back to history</a></div><section class="history-empty"><h2>History temporarily unavailable</h2><p>The selected history could not be loaded. Check that the UPS is configured and history recording is enabled, then retry from History.</p><a href="/#history">Choose a UPS or time range</a></section>',"UPS history",csrf),503)
+        if path == "/pveups-incident-summary" and self.path == path:
+            try:
+                return self.send(incident_cards(ui_rpc("incident_summary", {})))
+            except (ValueError, OSError, KeyError, TypeError):
+                return self.send("Incident summary unavailable", 503, plain=True)
         if path == "/pveups-incident-view":
             try:
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=1, strict_parsing=True)
