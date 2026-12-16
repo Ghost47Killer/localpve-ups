@@ -246,6 +246,14 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                             if tile_name=='Proxmox nodes':
                                 page.locator('nav a[data-nav=dashboard]').click()
                         expect(page.locator('#assignment-table select[name=cluster]')).to_be_visible()
+                        expect(page.locator('#protection-page-title')).to_have_text('Proxmox')
+                        expect(page.locator('#assignment-table article.inventory-node')).to_have_count(1)
+                        expect(page.locator('#assignment-table .power-icon')).to_have_count(1)
+                        expect(page.locator('#node-maintenance')).not_to_have_attribute('open','')
+                        for width in (2560, 1920, 1366, 768, 390):
+                            page.set_viewport_size({'width':width,'height':900})
+                            assert page.locator('#nodes').evaluate('x=>x.scrollWidth<=x.clientWidth+1')
+                        page.set_viewport_size({'width':1440,'height':900})
                         page.locator('#nodes .panelhead [data-dialog=add-cluster]').first.click()
                         expect(modal.locator('input[name=name]')).to_be_visible()
                         modal.locator('input[name=name]').fill('Home Lab')
@@ -267,6 +275,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         page.locator('nav a[data-nav=protection]').click()
                         page.locator('[data-subnav=nodes]').click()
                         expect(page.locator('#nodes')).to_contain_text('No nodes configured')
+                        page.locator('#node-maintenance > summary').click()
                         with page.expect_download(timeout=5000) as event:
                             page.get_by_role('button',name='Download cleanup script').click()
                         assert event.value.path().read_text()==ns['CLEANUP']

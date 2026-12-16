@@ -3416,6 +3416,57 @@ body:not(.workspace) .login p:last-child{margin:14px 0 0}
 @media(max-width:1100px){.workspace .dashboard-primary{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:720px){.workspace>header nav a{font-size:12px;gap:5px;padding:8px 5px}.workspace>header nav a .nav-icon{width:18px;height:18px}.workspace .status-action{padding:8px}.workspace .dependency-row{grid-template-columns:1fr;gap:4px}.workspace .dashboard-primary .ups-card .stats strong,.workspace .dashboard-primary .ups-card:only-child .stats strong{font-size:16px}.workspace #power-topology .power-map{max-height:none}}
 
+
+/* UI-07: responsive infrastructure management, original form contracts. */
+.workspace #protection .toolbar{align-items:center}
+.workspace #protection .protection-page-title{margin:0}
+.workspace #protection .readiness-card{padding:13px 16px;display:flex;gap:12px;align-items:flex-start}
+.workspace #protection .readiness-card>.nav-icon{width:24px;height:24px;flex:none;margin-top:2px;color:var(--warning)}
+.workspace #protection .readiness-card.ready>.nav-icon{color:var(--accent)}
+.workspace #protection .readiness-card h2{margin:0 0 4px;font-size:16px}
+.workspace #protection .readiness-card p{margin:4px 0}
+.workspace #protection .readiness-card details{margin:5px 0;padding:5px 0;border:0}
+.workspace #nodes .inventory-layout{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(0,1fr);gap:16px;align-items:start}
+.workspace #nodes .inventory-layout>*{min-width:0}
+.workspace #nodes .inventory-toolbar{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.workspace #nodes .inventory-toolbar h2,.workspace #nodes .cluster-heading h2{margin:0}
+.workspace #nodes #assignment-table{display:grid;gap:10px;margin:12px 0}
+.workspace #nodes .inventory-node{border:1px solid var(--line);background:var(--field);border-radius:10px;padding:14px;min-width:0}
+.workspace #nodes .inventory-node-header{display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.workspace #nodes .inventory-node-name{display:flex;gap:10px;align-items:center;min-width:0;flex:1}
+.workspace #nodes .inventory-node-name>svg{width:30px;height:30px;flex:none}
+.workspace #nodes .inventory-node-name strong{font-size:16px;overflow-wrap:anywhere}
+.workspace #nodes .inventory-node-name small{display:block;color:var(--mut)}
+.workspace #nodes .inventory-node-header .actions{display:flex;gap:6px;flex-wrap:wrap}
+.workspace #nodes .inventory-node-fields{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:12px;margin-top:12px;padding-top:12px;border-top:1px solid var(--line);align-items:start}
+.workspace #nodes .inventory-node-fields>*{min-width:0}
+.workspace #nodes .inventory-node-fields label{margin:0}
+.workspace #nodes #assignment-table select{width:100%;min-width:0}
+.workspace #nodes .inventory-node-fields .inline-ups{min-width:0;margin:0;padding:9px 10px;border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
+.workspace #nodes .inline-ups .ups-assignment{min-width:0;margin:8px 0 0}
+.workspace #nodes .inventory-node-meta{display:flex;gap:8px 16px;flex-wrap:wrap;color:var(--mut);margin-top:10px;font-size:13px}
+.workspace #nodes .inventory-node-enrollment{margin-top:12px;padding-top:10px;border-top:1px solid var(--line);display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.workspace #nodes .inventory-node-enrollment p{margin:0;flex:1;min-width:150px;font-size:13px}
+.workspace #nodes #assignment-form{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding-top:10px;border-top:1px solid var(--line)}
+.workspace #nodes #assignment-form p{flex:1;min-width:160px;margin:0;font-size:13px}
+.workspace #nodes .cluster-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.workspace #nodes #cluster-management .cluster-card{padding:12px;margin:12px 0 0;background:var(--field)}
+.workspace #nodes .cluster-card .panelhead{gap:8px;flex-wrap:wrap;margin:0 0 10px}
+.workspace #nodes .cluster-card h3{font-size:16px;margin:0;overflow-wrap:anywhere}
+.workspace #nodes .cluster-member{display:flex;align-items:center;gap:8px;padding:7px 0;border-top:1px solid var(--line);min-width:0}
+.workspace #nodes .cluster-member>svg{width:18px;height:18px;flex:none}
+.workspace #nodes .cluster-member>div{flex:1;min-width:0;overflow-wrap:anywhere}
+.workspace #nodes .cluster-member small{display:block;font-size:12px}
+.workspace #nodes .cluster-card details{margin:10px 0 0}
+.workspace #nodes .node-maintenance{margin-top:16px}
+.workspace #nodes .node-maintenance>summary{font-weight:650;font-size:15px}
+.workspace #nodes .node-maintenance>section{margin-top:10px}
+.workspace #nodes #actual-shutdown>p{margin:6px 0}
+.workspace #nodes #actual-shutdown>label{max-width:600px}
+.workspace #nodes #actual-shutdown #shutdown-open{margin-top:8px}
+@media(max-width:1180px){.workspace #nodes .inventory-layout{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:640px){.workspace #nodes .inventory-node-fields{grid-template-columns:minmax(0,1fr)}.workspace #nodes .inventory-node{padding:11px}.workspace #nodes .inventory-node-header .actions{width:100%;justify-content:flex-end}.workspace #nodes .inventory-node-enrollment{align-items:flex-start}.workspace #nodes .inventory-toolbar .actions{flex-wrap:wrap}.workspace #nodes .cluster-heading{align-items:flex-start}}
+
 """
 
 
@@ -3942,20 +3993,28 @@ def cluster_form(csrf, name="", spec=None):
 
 
 def cluster_panel(csrf, s):
-    out = '<section id="cluster-management"><h2>Proxmox clusters</h2><p>Groups are configured locally in UPS Control. No Corosync, quorum or HA settings are changed.</p>'
+    out = '<section id="cluster-management"><div class="cluster-heading"><h2>Proxmox clusters</h2></div>'
+    if not s.get("clusters"):
+        out += '<p class="muted">No clusters configured.</p>' + ui_button("Add cluster ID", "add-cluster")
     for name in cluster_order(s):
         mode = s["clusters"][name]
-        members = [n["name"] + " · " + n["ip"] for n in s["nodes"] if n.get("cluster") == name]
-        out += '<section class="cluster-card"><div class="panelhead"><h3>Cluster ' + esc(name) + '</h3><span>' + str(len(members)) + ' nodes</span></div><p>' + esc(", ".join(members) or "No members") + "</p>"
+        members = [n for n in s["nodes"] if n.get("cluster") == name]
+        out += '<section class="cluster-card"><div class="panelhead"><h3>' + esc(name) + '</h3>'
         if members:
-            out += '<div class="actions">' + shutdown_button("cluster:" + name, "Shut down cluster", s.get("firewall", False)) + '</div>'
-        out += '<details><summary>Cluster settings</summary>' + cluster_form(csrf, name, mode) + "</details>"
+            out += shutdown_button("cluster:" + name, "Shut down cluster", s.get("firewall", False))
+        out += '</div>'
+        for n in members:
+            status, tone = node_display_status(n)
+            out += '<div class="cluster-member">' + PROXMOX_MARK + '<div><strong>' + esc(n["name"]) + '</strong><small>' + esc(n["ip"]) + '</small></div><span class="node-status ' + tone + '" data-node-status="' + esc(n["ip"]) + '" data-enrolled="' + ("yes" if n.get("pinned") else "no") + '" data-receiver="' + esc(n.get("receiver","unverified")) + '">' + esc(status) + '</span></div>'
+        if not members:
+            out += '<p class="muted">No members assigned.</p>'
+        out += '<details><summary>Cluster settings</summary>' + cluster_form(csrf, name, mode)
         if members and isinstance(mode, dict) and mode.get("mode") == "coordinated":
             out += form(csrf, "verify_cluster", hidden("name", name), "Verify cluster (read-only)", "secondary", True)
         if not members:
             out += form(csrf, "remove_cluster", hidden("name", name) + check("confirm", "Confirm removal"), "Remove empty cluster", "danger")
-        out += "</section>"
-    return out + ui_button("Add cluster ID", "add-cluster") + "</section>"
+        out += "</details></section>"
+    return out + '<p class="muted small">Groups are local to UPS Control. No Corosync, quorum or HA settings are changed.</p></section>'
 
 
 # BEGIN MODULE topology.py
@@ -4503,21 +4562,24 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         + "</div>"
     )
     out += (
-        '<div data-page="protection" id="protection"><div class="toolbar"><h1>Shutdown protection</h1><span class="badge">'
+        '<div data-page="protection" id="protection"><div class="toolbar"><h1 class="protection-page-title" id="protection-page-title">Shutdown protection</h1><span class="badge">'
         + ("Enabled" if enabled else "Off")
         + "</span></div>"
         + ui_subnav([("nodes", "Proxmox nodes"), ("policy", "Shutdown policy")])
     )
     out += (
-        "<section><h2>Protection readiness</h2><p>"
-        + esc(" ".join(issues) or ("Protection active." if enabled else "Ready to enable."))
-        + '</p><a href="#policy">Review policy and authorization</a></section>'
+        '<section class="readiness-card' + ('' if issues else ' ready') + '">' + ui_icon("protection") + '<div><h2>'
+        + ("Protection needs attention" if issues else "Protection active" if enabled else "Ready to enable protection")
+        + '</h2>'
+        + ('<p>' + esc(issues[0]) + '</p>' if issues else '')
+        + ('<details><summary>View all readiness issues</summary><ul>' + "".join("<li>" + esc(i) + "</li>" for i in issues) + "</ul></details>" if len(issues) > 1 else "")
+        + '<a href="#policy">Review shutdown policy</a></div></section>'
     )
     out += (
-        '<div data-subpage="nodes" id="nodes"><section><div class="panelhead"><h2>Proxmox management</h2>'
+        '<div data-subpage="nodes" id="nodes"><div class="inventory-layout"><section class="node-inventory"><div class="panelhead inventory-toolbar"><div><h2>Proxmox management</h2><small>Manage secure connections and UPS assignments.</small></div>'
         + '<div class="actions">' + ui_button("Add cluster ID", "add-cluster") + ui_button("Add node", "add-node", True) + '</div>'
         + '</div><datalist id="cluster-suggestions">' + "".join('<option value="' + esc(k) + '"></option>' for k in cluster_order(s)) + '</datalist>'
-        + '<div class="tablewrap"><table id="assignment-table"><thead><tr><th>Node</th><th>IP address</th><th>Cluster ID / Name</th><th>Attached UPS</th><th>Role</th><th>Enrollment</th><th>Actions</th></tr></thead><tbody>'
+        + '<div id="assignment-table">'
     )
     dialogs = ""
     for n in s["nodes"]:
@@ -4531,27 +4593,20 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             if not n["pinned"]
             else ""
         )
+        status, tone = node_display_status(n)
+        power = shutdown_button(a, "Shut down", s.get("firewall", False)).replace('class="danger"', 'class="danger power-icon" aria-label="Shut down" title="Shut down this node"').replace(">Shut down</button>", ">" + ui_icon("power") + "</button>")
         out += (
-            '<tr data-assignment-node="' + esc(a) + '"><td>'
-            + esc(n["name"])
-            + "<br><small>" + esc(n.get("policy_mode", "global")) + " · " + esc(str(n.get("charge", s["policy"]["charge"]))) + "% / " + esc(str(n.get("runtime", s["policy"]["runtime"]))) + " min</small></td><td>"
-            + esc(a)
-            + "</td><td>" + select("cluster", "Cluster", [("", "Standalone")] + [(k, k) for k in cluster_order(s)], n.get("cluster", ""))
-            + '</td><td><details class="inline-ups"><summary>' + esc(ups_assignment_label(n, s)) + '</summary>' + ups_assignment_fields(n, s, compact=True) + '</details></td><td>'
-            + ("VM host · last" if n["local"] else "Parallel")
-            + "</td><td>"
-            + (
-                {"live": "Verified for shutdown", "legacy": "Legacy · re-enroll"}.get(
-                    n.get("receiver"), "Pinned · verify SSH"
-                )
-                if n["pinned"]
-                else "Awaiting key"
-            )
-            + '</td><td><div class="actions">'
-            + generate
-            + manage
-            + shutdown_button(a, "Shut down", s.get("firewall", False))
-            + "</div></td></tr>"
+            '<article class="inventory-node" data-assignment-node="' + esc(a) + '"><div class="inventory-node-header"><div class="inventory-node-name">'
+            + PROXMOX_MARK + '<div><strong>' + esc(n["name"]) + '</strong><small>' + esc(a) + '</small></div></div>'
+            + '<span class="node-status ' + tone + '" data-node-status="' + esc(a) + '" data-enrolled="' + ("yes" if n["pinned"] else "no") + '" data-receiver="' + esc(n.get("receiver","unverified")) + '" title="Last secure receiver verification">' + esc(status) + '</span>'
+            + '<div class="actions">' + manage + power + '</div></div>'
+            + '<div class="inventory-node-fields">' + select("cluster", "Cluster", [("", "Standalone")] + [(k, k) for k in cluster_order(s)], n.get("cluster", ""))
+            + '<div><small>Attached UPS</small><details class="inline-ups"><summary>' + esc(ups_assignment_label(n, s)) + '</summary>' + ups_assignment_fields(n, s, compact=True) + '</details></div></div>'
+            + '<div class="inventory-node-meta"><span>Policy: ' + esc({"global":"Default","custom":"Custom","disabled":"Monitor only"}.get(n.get("policy_mode","global"), n.get("policy_mode","global"))) + '</span>'
+            + '<span>Thresholds: ' + esc(str(n.get("charge", s["policy"]["charge"]))) + "% / " + esc(str(n.get("runtime", s["policy"]["runtime"]))) + ' min</span>'
+            + ('<span>Controller host · last</span>' if n["local"] else '') + '</div>'
+            + ('<div class="inventory-node-enrollment"><p class="warn">Connection not set up. Run the connecting script, then verify the host key in Manage.</p>' + generate + '</div>' if generate else '')
+            + '</article>'
         )
         pin_form = form(
             csrf,
@@ -4593,15 +4648,15 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             inside,
         )
     out += (
-        "</tbody></table></div>"
-        + (form(csrf, "save_assignments", hidden("revision", s.get("revision", "")) + hidden("assignments", "") + '<p class="muted">Save all cluster and UPS assignments together. Automatic protection resets to off.</p>', "Save assignments").replace("<form ", '<form id="assignment-form" ', 1) if s["nodes"] else '<p class="empty">No nodes configured.</p>')
+        "</div>"
+        + (form(csrf, "save_assignments", hidden("revision", s.get("revision", "")) + hidden("assignments", "") + '<p class="muted">Saving assignments turns automatic protection off. Review and re-enable afterward.</p>', "Save assignments").replace("<form ", '<form id="assignment-form" ', 1) if s["nodes"] else '<p class="empty">No nodes configured.</p>')
         + "</section>"
+        + cluster_panel(csrf, s) + '</div>'
         + ui_details("add-cluster", "Add cluster ID / Name", cluster_form(csrf, spec=dict(mode="independent", deadline=180, reserve=60, fallback="hold", outside=False)))
         + dialogs
         + ui_details("add-node", "Add Proxmox node", node_form(csrf, s=s))
-        + cluster_panel(csrf, s)
-        + cleanup_panel(csrf)
-        + actual_shutdown_panel(csrf, s) + "</div>"
+        + actual_shutdown_panel(csrf, s)
+        + '<details class="node-maintenance" id="node-maintenance"><summary>Host cleanup &amp; maintenance</summary>' + cleanup_panel(csrf) + '</details></div>'
     )
     out += (
         '<div data-subpage="policy" id="policy"><section><h2>Shutdown policy</h2><p>ANY UPS on battery can trigger nodes using global defaults. Individual assignments and thresholds are configured in Nodes. Charge or runtime at or below threshold requires consecutive samples. Low or depleted battery alarms act immediately on battery. A nonzero loss timeout applies after two battery samples.</p><p>Saving inventory, UPS assignments or shutdown policy resets automatic protection to off. Monitoring reloads the saved configuration. Review and enable protection again.</p>'
@@ -5208,6 +5263,7 @@ function route(){
 
  for(const p of document.querySelectorAll('[data-page]'))p.hidden=p.dataset.page!==page;
  for(const p of document.querySelectorAll('[data-subpage]'))p.hidden=p.dataset.subpage!==tab;
+ const protectionHeading=document.getElementById('protection-page-title');if(protectionHeading)protectionHeading.textContent=tab==='nodes'?'Proxmox':'Shutdown protection';
  for(const a of document.querySelectorAll('nav a[data-nav]')){if(a.dataset.nav===(page==='protection'&&tab==='nodes'?'nodes':page))a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')}
  for(const a of document.querySelectorAll('a[data-subnav]')){if(a.dataset.subnav===tab)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')}
  window.scrollTo(0,0);
