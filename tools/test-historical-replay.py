@@ -99,5 +99,55 @@ class Tests(unittest.TestCase):
         self.assertEqual(actual,expected)
 
 
+    def test_planner_selection_replay_and_cluster_member_inclusion(self):
+        from unittest.mock import patch
+        first,second,third,fourth = N,"192.0.2.21","192.0.2.22","192.0.2.23"
+        config = dict(self.p,authorization="never retain",clusters={"group":{"mode":"coordinated"}},
+                      nodes=[dict(ip=first,cluster="group",ups_ips=[A]),
+                             dict(ip=second,cluster="group",ups_ips=[B],policy_mode="disabled"),
+                             dict(ip=third,ups_ips=[B]),dict(ip=fourth,ups_ips=[A])])
+        state = dict(history={},sent=None)
+        trace, triggers = {}, {}
+        readings=[(A,dict(R,battery_status=3)),(B,U)]
+        result=c["scoped_plan"](config,state,readings,100,replay_capture=triggers,planner_capture=trace)
+        self.assertEqual([n["ip"] for n in result[0]],[fourth,first,second])
+        replay=c["replay_planner_trace"](trace)
+        self.assertTrue(replay["match"])
+        self.assertEqual(replay["actual"]["targets"],[fourth,first,second])
+        # The coordinator can withhold a node independently of planner selection.
+        observation=c["incident_observation"](config,result[-1],result[0][1:],100,100,{}, {})
+        c["attach_planner_trace"](observation,trace,result[0][1:])
+        c["attach_decision_replay"](observation,result[0][1:],triggers)
+        recorded=c["replay_observation"](observation)
+        self.assertTrue(recorded["planner"]["match"])
+        self.assertEqual(recorded["planner"]["available_after_coordinator"],[first,second])
+        self.assertNotIn("never retain",json.dumps(observation))
+        bad=copy.deepcopy(trace);bad["nodes"][0]["choice"]="hold"
+        self.assertFalse(c["replay_planner_trace"](bad)["match"])
+        bad=copy.deepcopy(trace);bad["groups"][0]["members"].pop()
+        with self.assertRaises(ValueError): c["replay_planner_trace"](bad)
+
+    def test_planner_latched_retry_and_cluster_hold(self):
+        config=dict(self.p,authorization="current",nodes=[dict(ip=N,enrollment_id="secret-enrollment")])
+        state=dict(history={},sent=None,clock_boot_id="boot",
+                   node_scopes={N:dict(history={},sent={"incident_id":"old"},recovery=0,
+                                       authorization="current",retry_blocked=False)},
+                   incidents=[dict(incident_id="old",clock_boot_id="boot",decision_at=50,
+                                   delivery={N:dict(state="readiness_failed",attempt=1,enrollment_id="secret-enrollment")})])
+        trace={}
+        result=c["scoped_plan"](config,state,[(A,dict(R,battery_status=3,runtime=7)),(B,None)],100,
+                                planner_capture=trace)
+        self.assertEqual(result[2],{N:2})
+        self.assertTrue(c["replay_planner_trace"](trace)["match"])
+        self.assertNotIn("secret-enrollment",json.dumps(trace))
+        state["incidents"][0]["delivery"][N]["state"]="uncertain"
+        trace={}
+        result=c["scoped_plan"](config,state,[(A,dict(R,battery_status=3,runtime=7)),(B,None)],105,
+                                planner_capture=trace)
+        self.assertFalse(result[0])
+        self.assertEqual(trace["nodes"][0]["choice"],"hold")
+        self.assertTrue(c["replay_planner_trace"](trace)["match"])
+
+
 if __name__=="__main__":
     unittest.main()

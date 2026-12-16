@@ -3228,8 +3228,9 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
         # Stale collection intervals cannot establish fresh outage evidence.
         readings = [(address, None) for address, _ in readings]
     coordinator_recover(c, readings, clock, state.get("coordinator_epoch", "legacy"), sample_started, recovery_blocked)
-    replay_capture = {}
-    targets, reasons, attempts, selected_groups, readings = scoped_plan(c, state, readings, clock, recovery_blocked, replay_capture=replay_capture)
+    replay_capture, planner_capture = {}, {}
+    targets, reasons, attempts, selected_groups, readings = scoped_plan(
+        c, state, readings, clock, recovery_blocked, replay_capture=replay_capture, planner_capture=planner_capture)
     scopes, cluster_scopes = state["node_scopes"], state["cluster_scopes"]
     retained = retain_battery_cutoffs(c, state, readings, clock, sample_started, recovery_blocked)
     targets = coordinator_available(c, targets)
@@ -3249,6 +3250,7 @@ def scoped_automatic_step(c, state, readings, now, worker=None, clock=None, samp
                   decision_at=clock, clock_boot_id=state.get("clock_boot_id"), attempts=attempts)
     try:
         record["observation"] = incident_observation(c, readings, targets, clock, sample_started, retained, retained_stages)
+        attach_planner_trace(record["observation"], planner_capture, targets)
         attach_decision_replay(record["observation"], targets, replay_capture)
     except Exception:
         # Diagnostic capture must not block otherwise authorized protection.
@@ -4179,9 +4181,10 @@ def attach_decision_replay(observation, targets, captured):
 def replay_observation(observation):
     if not isinstance(observation, dict) or len(json.dumps(observation, allow_nan=False)) > REPLAY_OBSERVATION_LIMIT:
         raise ValueError("Invalid historical observation.")
+    planner = replay_planner_observation(observation)
     block = observation.get("decision_replay")
     if block is None:
-        return dict(scope="node-trigger-only", status="unavailable", results={}, missing=[])
+        return dict(scope="node-trigger-only", status="unavailable", results={}, missing=[], planner=planner)
     if (not isinstance(block, dict) or set(block) != {"schema", "scope", "records", "missing"}
             or type(block["schema"]) is not int or block["schema"] != REPLAY_SCHEMA
             or block["scope"] != "node-trigger-only" or not isinstance(block["records"], dict)
@@ -4196,7 +4199,185 @@ def replay_observation(observation):
     results = {replay_address(a): replay_node_trigger(item) for a, item in block["records"].items()}
     status = ("mismatch" if any(not item["match"] for item in results.values()) else
               "partial" if missing else "matched")
-    return dict(scope="node-trigger-only", status=status, results=results, missing=missing)
+    return dict(scope="node-trigger-only", status=status, results=results, missing=missing, planner=planner)
+
+# Planner selection replay records exact inputs at the pure selection gates.
+# Runtime budget and readiness eligibility are observed inputs, not claims
+# that transport, durable admission or original retry evidence was replayed.
+def planner_node_choice(tripped, disabled, coordinated, latched, external_controller,
+                        retry_blocked, budget, retry_ok):
+    if not tripped or disabled:
+        return "none"
+    if latched and (coordinated or not external_controller or retry_blocked
+                    or budget is None or budget < 45 or not retry_ok):
+        return "hold"
+    if coordinated:
+        return "group"
+    return "retry" if latched else "native"
+
+
+def planner_group_choice(policy, state, triggered, member_latched, restored, blocked, clock):
+    if member_latched:
+        state["sent"] = True
+    if recovery_step(policy, state, restored and not blocked, clock):
+        state["sent"] = None
+    if triggered and state["sent"] is None:
+        return "select"
+    return "hold" if state["sent"] else "none"
+
+
+@functools.lru_cache(maxsize=1)
+def planner_kernel_id():
+    return hashlib.sha256("\n".join(inspect.getsource(fn) for fn in
+        (planner_node_choice, planner_group_choice, recovery_step)).encode()).hexdigest()
+
+
+def planner_recovery_state(state):
+    result = {"sent": None if state["sent"] is None else bool(state["sent"])}
+    if "recovery" in state:
+        result["recovery"] = replay_number(state["recovery"], 0, 2)
+    for key in ("recovery_since", "recovery_last"):
+        if key in state:
+            result[key] = replay_time(state[key], optional=True)
+    return result
+
+
+def planner_trace_node(address, group, inputs, choice):
+    if not isinstance(group, str) or group and not valid_cluster_name(group):
+        raise ValueError("Invalid planner cluster.")
+    if (not isinstance(inputs, list) or len(inputs) != 8
+            or any(type(inputs[i]) is not bool for i in (0, 1, 2, 3, 4, 5, 7))):
+        raise ValueError("Invalid planner selection gates.")
+    budget = inputs[6]
+    if budget is not None and (type(budget) not in (int, float) or not math.isfinite(budget)
+                               or not -2**53 <= budget <= 2**53):
+        raise ValueError("Invalid planner runtime budget.")
+    if inputs[2] and not group:
+        raise ValueError("Missing coordinated group.")
+    if choice not in ("none", "hold", "group", "retry", "native"):
+        raise ValueError("Invalid planner node choice.")
+    return dict(address=replay_address(address), group=group, inputs=list(inputs), choice=choice)
+
+
+def planner_trace_group(name, members, policy, before, restored, blocked, clock, choice):
+    if not valid_cluster_name(name) or not isinstance(members, list) or not 1 <= len(members) <= 32:
+        raise ValueError("Invalid planner group.")
+    members = [replay_address(a) for a in members]
+    if len(set(members)) != len(members) or type(restored) is not bool or type(blocked) is not bool:
+        raise ValueError("Invalid planner group gates.")
+    if choice not in ("select", "hold", "none"):
+        raise ValueError("Invalid planner group choice.")
+    return dict(name=name, members=members, policy={
+        "poll": replay_number(policy["poll"], 5, 60),
+        "recovery_seconds": replay_number(policy.get("recovery_seconds", 0), 0, 3600)},
+        before=planner_recovery_state(before), restored=restored, blocked=blocked,
+        clock=replay_time(clock), choice=choice)
+
+
+def record_planner_trace(capture, kind, factory):
+    if capture is not None and not capture.get("invalid"):
+        try:
+            capture.setdefault(kind, []).append(factory())
+        except Exception:
+            capture["invalid"] = True
+
+
+def finish_planner_trace(capture, targets, attempts, groups):
+    if capture is None or capture.get("invalid"):
+        return
+    try:
+        capture.update(schema=1, kernel=planner_kernel_id(),
+                       expected=dict(targets=[n["ip"] for n in targets],
+                                     attempts=dict(attempts), groups=list(groups)))
+        capture.setdefault("groups", [])
+        capture.setdefault("nodes", [])
+        if len(replay_bytes(capture)) > REPLAY_OBSERVATION_LIMIT:
+            capture.clear()
+            capture["invalid"] = True
+    except Exception:
+        capture.clear()
+        capture["invalid"] = True
+
+
+def replay_planner_trace(trace):
+    if (not isinstance(trace, dict) or set(trace) != {"schema", "kernel", "nodes", "groups", "expected"}
+            or type(trace["schema"]) is not int or trace["schema"] != 1
+            or trace["kernel"] != planner_kernel_id()
+            or not isinstance(trace["nodes"], list) or not 1 <= len(trace["nodes"]) <= 32
+            or not isinstance(trace["groups"], list) or len(trace["groups"]) > 32
+            or len(replay_bytes(trace)) > REPLAY_OBSERVATION_LIMIT):
+        raise ValueError("Invalid or incompatible planner trace.")
+    targets, attempts, selected = [], {}, []
+    nodes, triggered, mismatches = {}, set(), []
+    for row in trace["nodes"]:
+        item = planner_trace_node(row["address"], row["group"], row["inputs"], row["choice"])
+        if replay_bytes(item) != replay_bytes(row) or item["address"] in nodes:
+            raise ValueError("Invalid or duplicate planner node.")
+        address, group, inputs = item["address"], item["group"], item["inputs"]
+        nodes[address] = item
+        choice = planner_node_choice(*inputs)
+        if choice != item["choice"]:
+            mismatches.append(address)
+        if choice == "group":
+            triggered.add(group)
+        elif choice in ("native", "retry"):
+            targets.append(address)
+            if choice == "retry":
+                attempts[address] = 2
+    seen = set()
+    for row in trace["groups"]:
+        item = planner_trace_group(row["name"], row["members"], row["policy"], row["before"],
+                                   row["restored"], row["blocked"], row["clock"], row["choice"])
+        name = item["name"]
+        if replay_bytes(item) != replay_bytes(row) or name in seen:
+            raise ValueError("Invalid or duplicate planner group.")
+        seen.add(name)
+        members = [a for a, node in nodes.items() if node["group"] == name and node["inputs"][2]]
+        if members != item["members"]:
+            raise ValueError("Incomplete coordinated planner group.")
+        choice = planner_group_choice(item["policy"], dict(item["before"]), name in triggered,
+                                      any(nodes[a]["inputs"][3] for a in members),
+                                      item["restored"], item["blocked"], item["clock"])
+        if choice != item["choice"]:
+            mismatches.append(name)
+        if choice == "select":
+            targets.extend(members)
+            selected.append(name)
+    if seen != {n["group"] for n in nodes.values() if n["inputs"][2]}:
+        raise ValueError("Missing coordinated group decision.")
+    actual = dict(targets=targets, attempts=attempts, groups=selected)
+    return dict(scope="planner-selection-with-recorded-retry-gates",
+                match=not mismatches and replay_bytes(actual) == replay_bytes(trace["expected"]),
+                actual=actual, mismatches=mismatches)
+
+
+def attach_planner_trace(observation, capture, available):
+    if not capture or capture.get("invalid"):
+        return
+    # The planner targets precede coordinator availability filtering; store the
+    # actual post-filter addresses separately, never simulate live leases.
+    block = dict(trace=capture, available=[n["ip"] for n in available])
+    observation["planner_replay"] = block
+    if len(json.dumps(observation, allow_nan=False)) > REPLAY_OBSERVATION_LIMIT:
+        observation.pop("planner_replay", None)
+
+
+def replay_planner_observation(observation):
+    block = observation.get("planner_replay")
+    if block is None:
+        return dict(scope="planner-selection-with-recorded-retry-gates", status="unavailable")
+    if not isinstance(block, dict) or set(block) != {"trace", "available"} or not isinstance(block["available"], list):
+        raise ValueError("Invalid planner observation envelope.")
+    result = replay_planner_trace(block["trace"])
+    available = [replay_address(a) for a in block["available"]]
+    planned = observation.get("planned")
+    if (not isinstance(planned, dict) or len(set(available)) != len(available)
+            or set(available) != set(planned)
+            or not set(available) <= set(block["trace"]["expected"]["targets"])):
+        raise ValueError("Planner availability evidence differs from observation.")
+    result["available_after_coordinator"] = available
+    result["status"] = "matched" if result["match"] else "mismatch"
+    return result
 # END MODULE historical_replay.py
 
 
@@ -4345,7 +4526,7 @@ def simulation_report(policy, scenario, charge=25, runtime=8):
 
 
 # BEGIN MODULE scoped_planner.py
-def scoped_plan(c, state, readings, clock, recovery_blocked=False, replay_capture=None):
+def scoped_plan(c, state, readings, clock, recovery_blocked=False, replay_capture=None, planner_capture=None):
     # Independent durable intent per address; prior global intent is inherited
     # conservatively. Reconfiguration/restart never clears an unrecovered latch.
     by_address = dict(readings)
@@ -4387,24 +4568,31 @@ def scoped_plan(c, state, readings, clock, recovery_blocked=False, replay_captur
                 replay_capture[address] = capture_replay_result(snapshot, trips, ns)
             except Exception:
                 pass
-        if not trips or n.get("policy_mode", "global") == "disabled":
-            continue
+        disabled = n.get("policy_mode", "global") == "disabled"
         name = n.get("cluster", "")
         coordinated = bool(name and cluster_mode(c, name) == "coordinated")
-        if ns["sent"] is not None:
-            # Do not replay a coordinated guest operation or a local-controller
-            # sequence. Extra native retries require fresh battery evidence,
-            # enough reserve, the original enrollment, and an exact recorded
-            # pre-POWER failure. A crash, ambiguous ACK or inventory edit holds.
+        latched = ns["sent"] is not None
+        retry_blocked = bool(ns.get("retry_blocked"))
+        budget, retry_ok = None, False
+        if trips and not disabled and latched:
+            # Keep the original runtime and retry evidence checks and their
+            # short-circuit ordering. Record only their bounded outputs.
             ref = ns["sent"]
             prior = known_records.get(ref.get("incident_id")) if isinstance(ref, dict) else None
             budget = runtime_budget(c, [n], relevant, 60)
-            if (coordinated or not external_controller or ns.get("retry_blocked")
-                    or budget is None or budget < 45
-                    or not retryable_readiness(prior, n, clock, state.get("clock_boot_id"))):
-                continue
+            if not (coordinated or not external_controller or retry_blocked
+                    or budget is None or budget < 45):
+                retry_ok = retryable_readiness(prior, n, clock, state.get("clock_boot_id"))
+        gates = [bool(trips), disabled, coordinated, latched, external_controller,
+                 retry_blocked, budget, bool(retry_ok)]
+        choice = planner_node_choice(*gates)
+        record_planner_trace(planner_capture, "nodes",
+                             lambda: planner_trace_node(address, name, gates, choice))
+        if choice in ("none", "hold"):
+            continue
+        if choice == "retry":
             attempts[address] = 2
-        if coordinated:
+        if choice == "group":
             triggered_groups.add(name)
         else:
             targets.append(n)
@@ -4417,20 +4605,24 @@ def scoped_plan(c, state, readings, clock, recovery_blocked=False, replay_captur
         if not members:
             continue
         group_state = cluster_scopes.setdefault(name, dict(sent=None, recovery=0))
-        if any(scopes[n["ip"]]["sent"] is not None for n in members):
-            group_state["sent"] = True
+        member_latched = any(scopes[n["ip"]]["sent"] is not None for n in members)
         selected = [node_policy(c, n)[1] for n in members]
         relevant = [r for a, r in readings if any(not ips or a in ips for ips in selected)]
         restored = bool(relevant) and all(utility_reading(r) for r in relevant)
-        if recovery_step(c, group_state, restored and not any(blocked(n["ip"]) for n in members), clock):
-            group_state["sent"] = None
-        if name in triggered_groups and group_state["sent"] is None:
+        group_blocked = any(blocked(n["ip"]) for n in members)
+        before = dict(group_state) if planner_capture is not None else None
+        choice = planner_group_choice(c, group_state, name in triggered_groups,
+                                      member_latched, restored, group_blocked, clock)
+        record_planner_trace(planner_capture, "groups", lambda: planner_trace_group(
+            name, [n["ip"] for n in members], c, before, restored, group_blocked, clock, choice))
+        if choice == "select":
             targets.extend(members)
             selected_groups.append(name)
-        elif group_state["sent"]:
+        elif choice == "hold":
             for n in members:
                 if scopes[n["ip"]]["sent"] is None:
                     scopes[n["ip"]]["sent"] = True
+    finish_planner_trace(planner_capture, targets, attempts, selected_groups)
     return targets, reasons, attempts, selected_groups, readings
 # END MODULE scoped_planner.py
 
