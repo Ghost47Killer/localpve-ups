@@ -1,6 +1,6 @@
 # Electrical telemetry and power history — deferred design
 
-**Status: parked draft; do not merge or deploy until explicitly approved.** No runtime changes in this PR.
+**Status: owner requested development of draft PR #21; no merge or deployment approval.** Standalone candidate primitives and tests only; no installed runtime changes.
 
 Open [electrical-telemetry-preview.html](electrical-telemetry-preview.html) locally in a browser to see the proposed compact UPS tile, outlet-group load display and power history graph. All data is illustrative.
 
@@ -24,3 +24,7 @@ Open [electrical-telemetry-preview.html](electrical-telemetry-preview.html) loca
 ## Separate existing UI concerns (not changed here)
 
 Live screenshots show the UPS card has excessive whitespace, its metric alignment is disproportionate, and the power dependency SVG scales too large and crops nodes inside a scrollable container. The production UI still needs a closer visual match to the approved preview. Fix these separately from electrical telemetry; do not fold unrelated dashboard redesign into this draft.
+
+## Candidate implementation: measurement and energy primitives
+
+Standard output line count, frequency, per-line voltage/current/true watts/load use the read-only RFC 1628 output table (https://www.rfc-editor.org/rfc/rfc1628). Aggregate output watts require every reported line and a stable line count. Current and frequency retain integer tenths; unsupported measurements remain null. Outlet groups remain unavailable until actual hardware exposes verified measurements. Energy is a bounded trapezoidal estimate from adjacent valid samples, clipped to the requested window, with missing or excessive gaps excluded and explicit covered seconds. A measured zero differs from no measurement. Simultaneous all-UPS totals require complete aligned data and do not establish facility consumption or avoid double-counted cascaded feeds. No monthly projection, storage schema, live polling, dashboard or control integration yet. Tests are inert and wired into historical regression. Real hardware discovery and separate approval remain required.
