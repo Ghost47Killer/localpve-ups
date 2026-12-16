@@ -4222,7 +4222,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out += dashboard_nodes(s) + '</div></div>'
     out += '<div class="dashboard-secondary">' + power_topology(s)
     out += '<section><h2>Shutdown operation status</h2><div id="operation-progress" aria-live="polite">No recent operation loaded.</div><small class="muted">Accepted is not proof of physical poweroff. A running record may survive interruption; check timestamps and host console.</small></section>'
-    out += '<section><h2>Operational health</h2><p id="receiver-health">Waiting for scheduled receiver checks.</p><p id="incident-storage-health" role="status">Checking incident storage capacity.</p><small class="muted">UPS data is checked continuously. Receiver checks are read-only and scheduled when utility is stable. Authorization alone does not prove readiness.</small></section>'
+    out += '<section><h2>Operational health</h2><p id="receiver-health">Waiting for scheduled receiver checks.</p><p id="incident-storage-health" role="status">Checking incident storage capacity.</p><p id="disk-capacity-warning" role="status">Checking disk usage.</p><p id="emergency-reserve-status" role="status">Checking emergency reserve.</p><small class="muted">UPS data is checked continuously. Receiver checks are read-only and scheduled when utility is stable. Authorization alone does not prove readiness.</small></section>'
     out += '<section class="timing-detail"><details><summary>Shutdown timing diagnostics</summary><div id="deadline-diagnostics" aria-live="polite">Waiting for retained timing evidence.</div><small class="muted">Estimates from the last valid decision, not authorization or guaranteed battery life. Readiness, cluster checks and new samples may shorten dispatch time.</small><p id="startup-reconciliation" class="muted small"></p></details></section>'
     out += '</div>'
     out += (
@@ -4781,6 +4781,21 @@ function render(d){
   const label=kind==='critical'?'Insufficient incident storage — shutdown admission may be refused. Preserve evidence and free space now.':kind==='low'?'Low incident storage headroom — optional history may pause. Free space before an outage.':kind==='ready'?'Incident storage headroom available.':'Incident storage capacity unknown.';
   storageEl.textContent=label+(Number.isFinite(storage?.free_bytes)?' Available: '+(storage.free_bytes/1048576).toFixed(1)+' MiB'+(Number.isFinite(storage.free_inodes)?' · '+storage.free_inodes+' free inodes':''):'');
   storageEl.className=kind==='critical'?'critical':kind==='low'?'warn':kind==='ready'?'good':'muted';
+ }
+ const disk=storage?.disk_usage,diskEl=document.getElementById('disk-capacity-warning');
+ if(diskEl){
+  const pct=disk?.used_percent,level=disk?.status;
+  const known=Number.isInteger(pct)&&pct>=0&&pct<=100&&['normal','warning','high','critical'].includes(level);
+  const label=level==='critical'?'Critical — expand the VM disk or free space now.':level==='high'?'High — expand or free space soon.':level==='warning'?'Warning — plan disk expansion or cleanup.':'Normal';
+  diskEl.textContent=known?'Controller filesystem: '+pct+'% used · '+label:'Controller filesystem usage unknown.';
+  diskEl.className=!known?'muted':level==='critical'?'critical':level==='high'||level==='warning'?'warn':'good';
+ }
+ const reserve=storage?.emergency_reserve,reserveEl=document.getElementById('emergency-reserve-status');
+ if(reserveEl){
+  const status=reserve?.status;
+  const ready=status==='ready'&&Number.isFinite(reserve?.allocated_bytes)&&reserve.allocated_bytes>0;
+  reserveEl.textContent=ready?'Emergency reserve: '+Math.floor(reserve.allocated_bytes/1048576)+' MiB allocated.':status==='missing'||status==='partial'?'Emergency reserve not ready — restore free space; automatic replenishment requires stable utility.':'Emergency reserve unavailable or unknown.';
+  reserveEl.className=ready?'good':status==='missing'||status==='partial'?'warn':'muted';
  }
  const health=t.health, healthAge=health?d.server_time-health.at:Infinity;
  set('receiver-health',!d.monitor?'Monitoring stopped':!health||!Number.isFinite(healthAge)||healthAge<0?'Receiver health unknown / not yet tested':(health.ok?'Scheduled receiver checks passed':'Receiver or cluster check failed')+' · '+Object.entries(health.nodes||{}).map(([a,v])=>a+': '+v).join(', ')+' · '+timeText(health.at));

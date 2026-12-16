@@ -25,7 +25,7 @@ New automatic incidents retain a bounded, allowlisted decision-time observation 
 
 ## Coverage added since the third audit
 
-- Exercise 20 UPS devices, 32 nodes and the full 14-day history target. Include transition-heavy data, per-device retention, bounded simulation forms, duplicate fields, inventory changes, CSV pagination and resource pressure.
+- Exercise 20 UPS devices, 10 Proxmox nodes and the full 14-day history target, with separate 32-node maximum-inventory stress coverage. Include transition-heavy data, per-device retention, bounded simulation forms, duplicate fields, inventory changes, CSV pagination and resource pressure.
 - Check the read-only monitoring API for token scope, stale data suppression, password-change revocation and rate limits. Compare vendor profile units, status mappings and failure indications with isolated hardware.
 - Exercise interrupted optional service removal, notification queue retention, receiver retirement competing with migration, trust provisioning, dual-signed rotation and restart recovery.
 - Record passed, failed, partial or unexecuted results against the [deployment readiness matrix](VALIDATION.md). Obtain independent review, measured installed and physical acceptance, resolution of release blockers and explicit owner approval before promotion.

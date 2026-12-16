@@ -73,6 +73,7 @@ def prune_automatic_journals(state, worker):
 
 
 def launch_automatic(state, record, targets, mark, dispatch, worker=None, *, config, busy=()):
+    release_incident_reserve(targets)
     if not incident_capacity_available(targets):
         LOG.error("Incident storage headroom exhausted; automatic shutdown deferred before intent. Administrative action required.")
         return
@@ -141,6 +142,9 @@ def run_manual_operation(config, nodes, kind, execute):
     # A single fixed manual journal is protected by the existing target leases
     # and a separate exclusive manual lock; never overwrite an active journal.
     import fcntl
+    release_incident_reserve(nodes)
+    if not incident_capacity_available(nodes):
+        fail("Insufficient incident storage headroom; no shutdown sent. Preserve evidence and free space.")
     with open(STATE / "manual-operation.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         reconcile_manual_history()

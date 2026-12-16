@@ -524,6 +524,69 @@ class Release(unittest.TestCase):
         w.monitor_command.assert_not_called()
         c.ssh.assert_not_called()
 
+    def test_disk_usage_warning_thresholds_do_not_change_admission(self):
+        # Root-only reserved blocks are excluded from monitor-usable capacity.
+        for percent, level in ((0,"normal"),(74,"normal"),(75,"warning"),
+                               (84,"warning"),(85,"high"),(94,"high"),
+                               (95,"critical"),(100,"critical")):
+            disk=Mock(f_blocks=1100, f_bfree=1100-percent*10,
+                      f_bavail=1000-percent*10, f_frsize=1024*1024,
+                      f_files=10000, f_favail=1000)
+            with patch.object(c.os,"statvfs",return_value=disk):
+                result=c.incident_disk_usage()
+                self.assertEqual(result["status"],level)
+                self.assertEqual(result["used_percent"],percent)
+                self.assertEqual(result["usable_bytes"],1000*1024*1024)
+                self.assertEqual(c.incident_capacity_available([node]),percent<100)
+        for bad in (Mock(f_blocks=1,f_bfree=2,f_bavail=0,f_frsize=1),
+                    Mock(f_blocks=0,f_bfree=0,f_bavail=0,f_frsize=1)):
+            with patch.object(c.os,"statvfs",return_value=bad):
+                self.assertEqual(c.incident_disk_usage()["status"],"unknown")
+        with patch.object(c.os,"statvfs",side_effect=OSError("unavailable")):
+            self.assertIsNone(c.incident_disk_usage()["used_percent"])
+
+    def test_emergency_reserve_allocation_release_and_no_evidence_deletion(self):
+        evidence = self.tmp / "incident-evidence-fixture.json"
+        evidence.write_text("preserve")
+        reserve = self.tmp / c.INCIDENT_RESERVE_NAME
+        size = 1024 * 1024
+        def disk(free):
+            return Mock(f_bavail=free, f_frsize=1, f_files=10000, f_favail=1000)
+        with patch.object(c, "INCIDENT_RESERVE_BYTES", size):
+            with patch.object(c.os, "statvfs", return_value=disk(c.HISTORY_MIN_FREE_BYTES)):
+                self.assertFalse(c.provision_incident_reserve([node]))
+                self.assertFalse(reserve.exists())
+            with patch.object(c.os, "statvfs", return_value=disk(c.HISTORY_MIN_FREE_BYTES + size)):
+                self.assertTrue(c.provision_incident_reserve([node]))
+                self.assertEqual(c.incident_reserve_status()["status"], "ready")
+                self.assertFalse(c.release_incident_reserve([node]))
+            with patch.object(c.os, "statvfs", side_effect=OSError("unavailable")):
+                self.assertFalse(c.release_incident_reserve([node]))
+                self.assertTrue(reserve.exists())
+            with patch.object(c.os, "statvfs", return_value=disk(0)):
+                self.assertTrue(c.release_incident_reserve([node]))
+                self.assertFalse(reserve.exists())
+                # Releasing capacity does not itself authorize a request.
+                self.assertFalse(c.incident_capacity_available([node]))
+                self.assertFalse(c.release_incident_reserve([node]))
+            self.assertEqual(evidence.read_text(), "preserve")
+            reserve.symlink_to(evidence)
+            with patch.object(c.os, "statvfs", return_value=disk(0)):
+                self.assertFalse(c.release_incident_reserve([node]))
+                self.assertTrue(reserve.is_symlink())
+            self.assertEqual(evidence.read_text(), "preserve")
+
+    def test_emergency_reserve_failed_allocation_is_not_reported_ready(self):
+        reserve = self.tmp / c.INCIDENT_RESERVE_NAME
+        fake = Mock(f_bavail=2*c.HISTORY_MIN_FREE_BYTES, f_frsize=1,
+                    f_files=10000, f_favail=1000)
+        with patch.object(c, "INCIDENT_RESERVE_BYTES", 1024 * 1024), \
+                patch.object(c.os, "statvfs", return_value=fake), \
+                patch.object(c.os, "posix_fallocate", side_effect=OSError("allocation refused")):
+            self.assertFalse(c.provision_incident_reserve([node]))
+            self.assertFalse(reserve.exists())
+            self.assertEqual(c.incident_reserve_status()["status"], "missing")
+
     def test_protection(self):
         self.assertFalse(self.d["protection"])
         f = dict(revision=self.d["revision"], confirm="yes")
