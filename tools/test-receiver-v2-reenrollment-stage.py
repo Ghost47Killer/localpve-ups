@@ -123,5 +123,60 @@ class StageTests(unittest.TestCase):
             self.execute()
 
 
+    def activation_ticket(self):
+        self.execute()
+        ticket=dict(schema=1,stage_sha256=digest((self.state/"reenrollment-stage.json").read_bytes()),
+                    controller_revision="2"*32,enrollment=self.new["enrollment"])
+        ticket["fence_identity"]=stage.__globals__["activation_identity"](
+            ticket["stage_sha256"],ticket["controller_revision"],ticket["enrollment"])
+        self.archive["sync"]=Mock()
+        return ticket
+
+    def activate(self,ticket,*,revoke=False):
+        return stage.__globals__["activation"](self.core,self.verify,self.pre,self.archive,self.migration,
+                    self.generated,self.protocol,lambda *a:dict(self.account),ticket,revoke=revoke,helper=self.helper)
+
+    def test_activation_publish_resume_and_revoke(self):
+        ticket=self.activation_ticket()
+        retired=(self.state/"retirement.json").read_bytes()
+        result=self.activate(ticket)
+        self.assertEqual(result["status"],"restricted_key_published")
+        self.assertTrue(result["controller_must_remain_fenced"])
+        self.assertIn(self.new["public_key"],self.core["AUTHKEY"].read_text())
+        self.assertEqual(self.activate(ticket),result)
+        self.ledger.write_bytes(b"new evidence")
+        self.assertEqual(self.activate(ticket,revoke=True)["status"],"activation_revoked")
+        self.assertFalse(self.core["AUTHKEY"].exists())
+        self.assertEqual(self.ledger.read_bytes(),b"new evidence")
+        self.assertEqual((self.state/"retirement.json").read_bytes(),retired)
+        self.assertEqual(self.activate(ticket,revoke=True)["status"],"activation_revoked")
+        with self.assertRaises(ValueError):
+            self.activate(ticket)
+
+    def test_activation_refuses_mismatched_fence_and_ledger(self):
+        ticket=self.activation_ticket()
+        with self.assertRaises(ValueError):
+            self.activate(dict(ticket,fence_identity="0"*64))
+        self.ledger.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            self.activate(ticket)
+        self.assertFalse(self.core["AUTHKEY"].exists())
+
+    def test_activation_resume_after_key_publication_interruption(self):
+        ticket=self.activation_ticket()
+        original=self.core["put"]
+        def interrupt(path,value,mode):
+            if path.name=="reenrollment-activation.json" and json.loads(value)["phase"]=="published":
+                raise ValueError("interrupted after publication")
+            original(path,value,mode)
+        self.core["put"]=interrupt
+        with self.assertRaises(ValueError):
+            self.activate(ticket)
+        self.assertTrue(self.core["AUTHKEY"].exists())
+        self.core["put"]=original
+        self.assertEqual(self.activate(ticket)["status"],"restricted_key_published")
+        self.assertEqual(self.activate(ticket,revoke=True)["status"],"activation_revoked")
+
+
 if __name__=="__main__":
     unittest.main()

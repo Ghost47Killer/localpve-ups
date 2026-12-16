@@ -1,6 +1,7 @@
 """Stage a new v2 enrollment on a fully retired Proxmox receiver.
 
-No authorized key publication, controller mutation, or power command.
+The stage CLI never publishes a key. The activation function is reserved
+for a matching controller-fence workflow and offline rehearsal.
 Trusted host console, matching reviewed checkout and disarmed controller only.
 """
 import argparse
@@ -159,6 +160,150 @@ def stage(c, verify, pre, archive, migration, generated, protocol, account,
         c["put"](plan_path, json.dumps(dict(binding, phase="staged"), sort_keys=True) + "\n", 0o600)
         return dict(status="staged_key_absent", enrollment=new["enrollment"], key_pin=new["key_pin"],
                     ledger_sha256=binding["ledger_sha256"], shutdown_access_enabled=False)
+
+
+
+
+def activation_identity(stage_digest, revision, enrollment):
+    """Digest-bound console handoff, not a remotely authenticated attestation."""
+    value = dict(schema=1, stage_sha256=stage_digest, controller_revision=revision, enrollment=enrollment)
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def activation(c, verify, pre, archive, migration, generated, protocol, account,
+               ticket, *, revoke=False, helper=Path("/usr/local/libexec/pveups-receiver-v2-root")):
+    """Offline candidate: not exposed by CLI until the controller fence exists."""
+    digest = lambda raw: hashlib.sha256(raw).hexdigest()
+    if (not isinstance(ticket, dict) or set(ticket) != {"schema", "stage_sha256",
+            "controller_revision", "enrollment", "fence_identity"}
+            or type(ticket["schema"]) is not int or ticket["schema"] != 1):
+        raise ValueError("Invalid activation handoff.")
+    for key, size in (("stage_sha256", 64), ("controller_revision", 32),
+                      ("enrollment", 32), ("fence_identity", 64)):
+        if not isinstance(ticket[key], str) or not re.fullmatch("[0-9a-f]{"+str(size)+"}", ticket[key]):
+            raise ValueError("Invalid activation handoff identity.")
+    if ticket["fence_identity"] != activation_identity(ticket["stage_sha256"], ticket["controller_revision"], ticket["enrollment"]):
+        raise ValueError("Activation handoff digest differs.")
+    with migration["maintenance_lock"](), archive["locked"](STATE, 0):
+        read = archive["private_bytes"]
+        stage_raw = read(STATE/"reenrollment-stage.json", 0)
+        staged = json.loads(stage_raw)
+        if (digest(stage_raw) != ticket["stage_sha256"] or staged.get("phase") != "staged"
+                or staged.get("schema") != 1 or set(staged) != {"schema","enrollment","account_removal_sha256",
+                    "ledger_sha256","uid","gid","phase"}):
+            raise ValueError("Completed matching stage required.")
+        new = staged["enrollment"]
+        if (set(new) != {"source","target","host_pin","key_pin","public_key","enrollment"}
+                or new["enrollment"] != ticket["enrollment"]
+                or not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/]+={0,2}", new["public_key"])
+                or any(c["ip"](new[k]) != new[k] for k in ("source","target"))
+                or new["source"] == new["target"]
+                or any(not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", new[k]) for k in ("host_pin","key_pin"))
+                or any(type(staged[k]) is not int or not 0 < staged[k] < 1000 for k in ("uid","gid"))):
+            raise ValueError("Invalid staged identity.")
+        retirement_raw = read(STATE/"retirement.json",0)
+        privilege_raw = read(STATE/"privilege-removal.json",0)
+        removal_raw = read(STATE/"account-removal.json",0)
+        retirement, privilege, removal = map(json.loads,(retirement_raw,privilege_raw,removal_raw))
+        old = retirement["identity"]
+        if (digest(removal_raw) != staged["account_removal_sha256"]
+                or retirement["phase"] != "retired" or privilege["phase"] != "removed" or removal["phase"] != "removed"
+                or removal["retirement_sha256"] != digest(retirement_raw)
+                or privilege["retirement_sha256"] != digest(retirement_raw)
+                or removal["privilege_sha256"] != digest(privilege_raw)
+                or removal["identity"] != old or privilege["identity"] != old
+                or any(new[k] != old[k] for k in ("source","target","host_pin"))
+                or new["key_pin"] == old["key_pin"]
+                or digest(retirement["key"].encode("ascii")) != retirement["key_sha256"]
+                or any(staged[k] != removal[k] for k in ("uid","gid"))
+                or removal["shell_sha256"] != digest(generated["pveups-receiver"].encode())
+                or privilege["artifacts"] != {str(c["RULE"]):digest(generated["pveups-v2.sudoers"].encode()),
+                                             str(helper):digest(generated["pveups-receiver-v2-root"].encode())}):
+            raise ValueError("Prior lifecycle evidence differs.")
+        raw_key = (f'from="{new["source"]}",restrict,command="pveups-receiver" '
+                   + new["public_key"] + "\n").encode("ascii")
+        verify["check_key"](raw_key,new["source"],new["key_pin"],pre["fingerprint"])
+        verify["check_key"](retirement["key"].encode("ascii"),old["source"],old["key_pin"],pre["fingerprint"])
+        auth, plan_path = c["AUTHKEY"], STATE/"reenrollment-activation.json"
+        binding = dict(schema=1,ticket=ticket,key_sha256=digest(raw_key),
+                       ledger_sha256=staged["ledger_sha256"])
+        run = lambda args: verify["checked"](verify["local_runner"],args)
+        def store(phase):
+            c["put"](plan_path,json.dumps(dict(binding,phase=phase),sort_keys=True)+"\n",0o600)
+        def present():
+            if os.path.lexists(auth):
+                verify["exact_file"](auth,0o644,pre["regular_bytes"],raw_key)
+                return True
+            return False
+        def host_identity():
+            addresses=run(["/usr/sbin/ip","-4","-o","addr","show"])
+            if new["target"] not in {line.split()[3].split("/")[0] for line in addresses.splitlines() if len(line.split())>=4}:
+                raise ValueError("Target address differs.")
+            if pre["fingerprint"](pre["regular_bytes"](Path("/etc/ssh/ssh_host_ed25519_key.pub"),0).decode())!=new["host_pin"]:
+                raise ValueError("Pinned host differs.")
+            for directory in (c["HB"],c["KEYDIR"]):
+                verify["check_directory"](directory,0o755)
+            if set(c["HB"].iterdir())!={c["KEYDIR"],c["HB"]/".managed"} or set(c["KEYDIR"].iterdir()) not in (set(),{auth}):
+                raise ValueError("Enrollment directory differs.")
+            verify["exact_file"](c["HB"]/".managed",0o600,pre["regular_bytes"],(new["source"]+"\n").encode())
+        def guard(revoked):
+            host_identity()
+            if account(c,staged)!=dict(uid=staged["uid"],gid=staged["gid"]) or present()==revoked:
+                raise ValueError("Staged account or key state differs.")
+            if digest(read(STATE/"requests.json",0,protocol["MAX_STATE"]))!=staged["ledger_sha256"]:
+                raise ValueError("Ledger changed during activation.")
+            records,retired=protocol["read_ledger_state"](STATE/"requests.json",0)
+            summary=protocol["ledger_summary"](records,retired)
+            if summary["unresolved"] or summary["full"] or not summary["retired_remaining"]:
+                raise ValueError("Ledger requires independent reconciliation.")
+            result=verify["inspect_host"](new["source"],new["target"],new["host_pin"],new["key_pin"],revoked=revoked)
+            if result["ledger_unresolved"]:
+                raise ValueError("Unresolved ledger.")
+        host_identity()
+        exists=present()
+        if os.path.lexists(plan_path):
+            plan=json.loads(read(plan_path,0))
+            if plan not in tuple(dict(binding,phase=p) for p in ("planned","published","revoking","revoked")):
+                raise ValueError("Existing activation identity differs.")
+            phase=plan["phase"]
+        else:
+            if exists or revoke:
+                raise ValueError("No matching activation plan.")
+            guard(True)
+            migration["drain"](run,uid=staged["uid"])
+            guard(True)
+            store("planned")
+            phase="planned"
+        if revoke:
+            # Ledger drift or unresolved evidence must not prevent exact-key revocation.
+            if phase=="revoked" and exists:
+                raise ValueError("Revoked key unexpectedly restored.")
+            if phase!="revoked":
+                store("revoking")
+                if exists:
+                    auth.unlink()
+                    archive["sync"](auth.parent)
+                migration["drain"](run,uid=staged["uid"])
+                host_identity()
+                if present():
+                    raise ValueError("Key unexpectedly restored.")
+                store("revoked")
+            return dict(status="activation_revoked",enrollment=new["enrollment"],
+                        fence_identity=ticket["fence_identity"],ledger_preserved=True,shutdown_access_enabled=False)
+        if phase in ("revoking","revoked") or phase=="published" and not exists:
+            raise ValueError("Activation cannot restore revoked or missing key.")
+        guard(not exists)
+        if not exists:
+            migration["drain"](run,uid=staged["uid"])
+            guard(True)
+            c["put"](auth,raw_key.decode("ascii"),0o644)
+        # An interruption leaves a durable plan; resume or revoke with the same handoff.
+        guard(False)
+        store("published")
+        return dict(status="restricted_key_published",enrollment=new["enrollment"],
+                    fence_identity=ticket["fence_identity"],key_pin=new["key_pin"],
+                    ledger_sha256=staged["ledger_sha256"],controller_must_remain_fenced=True,
+                    physical_poweroff_verified=False)
 
 
 def main():
