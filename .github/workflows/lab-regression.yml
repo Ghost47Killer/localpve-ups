@@ -66,6 +66,7 @@ jobs:
           bash -n tools/pveups-host-cleanup.sh
           python3 tools/test-removal.py
           python3 tools/test-retired-receiver-privileges.py
+          python3 tools/test-retired-receiver-account.py
       - name: Check generated firewall in a disposable network namespace
         run: |
           if ! command -v nft >/dev/null; then

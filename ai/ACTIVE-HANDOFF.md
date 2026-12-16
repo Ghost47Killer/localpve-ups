@@ -25,3 +25,5 @@ See the [changelog](../CHANGELOG.md) for version history and [development log](D
 MS-05 continuation: standalone read-only NUT transport and probe candidate with offline parser/loopback regression. Not connected to shutdown policy, firewall, installed monitoring or configuration. MS-03 receiver lifecycle and MS-04 exact replay remain open; no deployment or release promotion.
 
 MS-03 continuation: retired v2 privilege removal candidate with a durable exact-identity plan, ordered sudo rule/root helper deletion and effective sudo-denial check. Account, shell and evidence intentionally retained; full removal and fresh enrollment still pending. Corrected workflow checksum omission from the NUT tranche. No live actions.
+
+MS-03 continuation: retired receiver account/group and exact forced-shell removal candidate, with resumable identity-bound plan and old-UID drain. Retains root-owned enrollment tombstone to block legacy v1 re-enrollment; all request and migration evidence preserved. Fresh v2 enrollment still pending. Prior NUT/privilege-removal push regression 49681755104 passed. No live changes.

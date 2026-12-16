@@ -23,7 +23,7 @@ Optional history yields to storage pressure below 256 MiB or 512 free inodes whe
 
 ## Remaining development
 
-1. **MS-03** Complete transactional removal of receiver v2 artifacts and fresh enrollment while retaining ledger identities and recovery evidence. Retirement revokes access; a separate candidate removes the exact sudo rule and root helper after retirement, retaining the account, forced shell and ledger. Follow the [receiver lifecycle guide](RECEIVER-V2-MIGRATION.md).
+1. **MS-03** Complete transactional removal of receiver v2 artifacts and fresh enrollment while retaining ledger identities and recovery evidence. Retirement revokes access; a separate candidate removes the exact sudo rule and root helper after retirement, followed by dedicated account/group and forced-shell removal. A root-owned enrollment tombstone and all ledgers remain until a reviewed fresh-v2 enrollment path exists. Follow the [receiver lifecycle guide](RECEIVER-V2-MIGRATION.md).
 2. **MS-04** Add exact historical decision replay. Retained observations describe a past decision. Synthetic scenarios exercise policy with injected outcomes and cannot recreate actual transport, retries, deadlines or cluster execution.
 3. **MS-05** Integrate the candidate read-only NUT diagnostic transport (not yet a protection driver) and validate the [UPS model and firmware matrix](UPS-RUNTIME-COMPATIBILITY.md) on isolated devices. Keep existing standard SNMP installations independent of NUT.
 4. **Scope decisions** Confirm whether integrated setup, help and localization remain in scope. Use [the reference project](https://github.com/ffind-dev/pve-ups) for comparison while preserving the single-controller design.
