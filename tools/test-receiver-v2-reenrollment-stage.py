@@ -187,5 +187,52 @@ class StageTests(unittest.TestCase):
         self.assertEqual(self.ledger.read_bytes(),b"original")
 
 
+    def advance(self):
+        return stage.__globals__["advance_revoked_generation"](self.core,self.verify,self.pre,
+            self.archive,self.migration,self.protocol,lambda *a:dict(self.account),self.new["enrollment"])
+
+    def test_generation_archive_preserves_ledger_and_refuses_old_key(self):
+        ticket=self.activation_ticket()
+        with self.assertRaises(ValueError):
+            self.advance()
+        self.activate(ticket,revoke=True)
+        before=self.ledger.read_bytes()
+        result=self.advance()
+        self.assertEqual(result["status"],"host_generation_retired")
+        self.assertEqual(self.ledger.read_bytes(),before)
+        retired=json.loads((self.state/"retirement.json").read_text())
+        self.assertEqual(retired["identity"]["key_pin"],self.new["key_pin"])
+        self.assertFalse((self.state/"reenrollment-stage.json").exists())
+        history=self.state/("reenrollment-history-"+self.new["enrollment"]+".json")
+        original=history.read_bytes()
+        self.assertTrue(self.advance()["already_complete"])
+        self.assertEqual(history.read_bytes(),original)
+        with self.assertRaises(ValueError):
+            stage.__globals__["reject_host_history"](self.archive,self.new)
+        with self.assertRaises(ValueError):
+            stage.__globals__["reject_host_history"](self.archive,dict(self.new,enrollment="2"*32,
+                key_pin=self.identity["key_pin"]))
+        stage.__globals__["reject_host_history"](self.archive,dict(self.new,enrollment="2"*32,
+            key_pin="SHA256:"+"Z"*43))
+
+    def test_generation_pointer_interruption_is_resumable(self):
+        ticket=self.activation_ticket()
+        self.activate(ticket,revoke=True)
+        sync=self.archive["sync"]
+        def interrupt(path):
+            if not (self.state/"privilege-removal.json").exists():
+                raise ValueError("interrupted")
+        self.archive["sync"]=interrupt
+        with self.assertRaises(ValueError):
+            self.advance()
+        self.assertTrue((self.state/"reenrollment-generation-transition.json").exists())
+        with self.assertRaises(ValueError):
+            self.activate(ticket)
+        self.archive["sync"]=sync
+        self.assertEqual(self.advance()["status"],"host_generation_retired")
+        self.assertEqual(self.ledger.read_bytes(),b"original")
+        self.assertFalse((self.state/"reenrollment-generation-transition.json").exists())
+
+
 if __name__=="__main__":
     unittest.main()

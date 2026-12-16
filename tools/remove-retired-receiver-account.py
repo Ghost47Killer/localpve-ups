@@ -78,6 +78,8 @@ def local_account(c, expected=None):
 def remove_account(c, verify, pre, archive, migration, generated, identity,
                    account=local_account, helper=Path("/usr/local/libexec/pveups-receiver-v2-root")):
     with migration["maintenance_lock"](), archive["locked"](STATE, 0):
+        if os.path.lexists(STATE/"reenrollment-generation-transition.json"):
+            raise ValueError("Host generation transition needs exact recovery.")
         retirement_raw = archive["private_bytes"](STATE / "retirement.json", 0)
         retired = json.loads(retirement_raw)
         key = retired["key"].encode("ascii")

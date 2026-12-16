@@ -32,6 +32,8 @@ def stage(c, verify, pre, archive, migration, generated, protocol, account,
     auth = f'from="{new["source"]}",restrict,command="pveups-receiver" {new["public_key"]}\n'.encode()
     verify["check_key"](auth, new["source"], new["key_pin"], pre["fingerprint"])
     with migration["maintenance_lock"](), archive["locked"](STATE, 0):
+        require_generation_idle()
+        reject_host_history(archive,new)
         read = pre["regular_bytes"]
         exact = verify["exact_file"]
         run = lambda args: verify["checked"](verify["local_runner"], args)
@@ -187,6 +189,7 @@ def activation(c, verify, pre, archive, migration, generated, protocol, account,
     if ticket["fence_identity"] != activation_identity(ticket["stage_sha256"], ticket["controller_revision"], ticket["enrollment"]):
         raise ValueError("Activation handoff digest differs.")
     with migration["maintenance_lock"](), archive["locked"](STATE, 0):
+        require_generation_idle()
         read = archive["private_bytes"]
         stage_raw = read(STATE/"reenrollment-stage.json", 0)
         staged = json.loads(stage_raw)
@@ -312,6 +315,171 @@ def activation(c, verify, pre, archive, migration, generated, protocol, account,
                     fence_identity=ticket["fence_identity"],key_pin=new["key_pin"],
                     ledger_sha256=staged["ledger_sha256"],controller_must_remain_fenced=True,
                     physical_poweroff_verified=False)
+
+
+
+
+GENERATION_FILES = ("retirement.json", "privilege-removal.json", "account-removal.json",
+                    "reenrollment-stage.json", "reenrollment-activation.json")
+GENERATION_TRANSITION = "reenrollment-generation-transition.json"
+
+
+def require_generation_idle():
+    if os.path.lexists(STATE/GENERATION_TRANSITION):
+        raise ValueError("Host enrollment generation transition needs exact recovery.")
+
+
+def generation_digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def generation_key(new):
+    return (f'from="{new["source"]}",restrict,command="pveups-receiver" '
+            + new["public_key"] + "\n").encode("ascii")
+
+
+def generation_history(archive, enrollment):
+    if not isinstance(enrollment,str) or not re.fullmatch("[0-9a-f]{32}",enrollment):
+        raise ValueError("Invalid historical host enrollment.")
+    raw=archive["private_bytes"](STATE/("reenrollment-history-"+enrollment+".json"),0,65536)
+    value=json.loads(raw)
+    if (not isinstance(value,dict) or set(value)!={"schema","enrollment","records","next_retirement"}
+            or type(value["schema"]) is not int or value["schema"]!=1 or value["enrollment"]!=enrollment
+            or not isinstance(value["records"],dict) or set(value["records"])!=set(GENERATION_FILES)
+            or any(not isinstance(v,str) or len(v.encode())>8192 for v in value["records"].values())):
+        raise ValueError("Invalid host generation history.")
+    records={name:json.loads(data) for name,data in value["records"].items()}
+    old,privilege,account,stage_record,activation_record=(records[k] for k in GENERATION_FILES)
+    new=stage_record["enrollment"]
+    new_key=generation_key(new)
+    identity={k:new[k] for k in ("source","target","host_pin","key_pin")}
+    expected=dict(schema=1,identity=identity,key=new_key.decode("ascii"),
+                  key_sha256=generation_digest(new_key),phase="retired")
+    ticket=activation_record["ticket"]
+    if (old["phase"]!="retired" or privilege["phase"]!="removed" or account["phase"]!="removed"
+            or stage_record["phase"]!="staged" or activation_record["phase"]!="revoked"
+            or privilege["identity"]!=old["identity"] or account["identity"]!=old["identity"]
+            or generation_digest(old["key"].encode("ascii"))!=old["key_sha256"]
+            or privilege["retirement_sha256"]!=generation_digest(value["records"]["retirement.json"].encode())
+            or account["retirement_sha256"]!=privilege["retirement_sha256"]
+            or account["privilege_sha256"]!=generation_digest(value["records"]["privilege-removal.json"].encode())
+            or stage_record["account_removal_sha256"]!=generation_digest(value["records"]["account-removal.json"].encode())
+            or any(stage_record[k]!=account[k] for k in ("uid","gid"))
+            or new["enrollment"]!=enrollment or ticket["enrollment"]!=enrollment
+            or ticket["stage_sha256"]!=generation_digest(value["records"]["reenrollment-stage.json"].encode())
+            or ticket["fence_identity"]!=activation_identity(ticket["stage_sha256"],ticket["controller_revision"],enrollment)
+            or activation_record["key_sha256"]!=expected["key_sha256"]
+            or activation_record["ledger_sha256"]!=stage_record["ledger_sha256"]
+            or any(identity[k]!=old["identity"][k] for k in ("source","target","host_pin"))
+            or identity["key_pin"]==old["identity"]["key_pin"]
+            or value["next_retirement"]!=expected):
+        raise ValueError("Host generation evidence chain differs.")
+    return value
+
+
+def reject_host_history(archive, new):
+    paths=sorted(STATE.glob("reenrollment-history-*.json"))
+    if len(paths)>1024:
+        raise ValueError("Host enrollment history requires independent review.")
+    for path in paths:
+        ident=path.name.removeprefix("reenrollment-history-").removesuffix(".json")
+        history=generation_history(archive,ident)
+        old=json.loads(history["records"]["retirement.json"])["identity"]
+        if new["enrollment"]==ident or new["key_pin"] in (old["key_pin"],history["next_retirement"]["identity"]["key_pin"]):
+            raise ValueError("Historical host enrollment or key cannot be reused.")
+
+
+def advance_revoked_generation(c,verify,pre,archive,migration,protocol,account,enrollment):
+    """Archive a revoked generation and seed the next retirement chain.
+
+    Offline candidate only. The receiver request ledger is never written.
+    Current receiver privileges remain intact for the normal ordered removal
+    workflow. Never perform this while the key is published or remote jobs run.
+    """
+    if not isinstance(enrollment,str) or not re.fullmatch("[0-9a-f]{32}",enrollment):
+        raise ValueError("Invalid generation identity.")
+    marker=STATE/GENERATION_TRANSITION
+    history_path=STATE/("reenrollment-history-"+enrollment+".json")
+    read=archive["private_bytes"]
+    with migration["maintenance_lock"](), archive["locked"](STATE,0):
+        if not os.path.lexists(history_path):
+            if os.path.lexists(marker):
+                raise ValueError("Transition history missing.")
+            records={name:read(STATE/name,0,8192).decode("utf-8") for name in GENERATION_FILES}
+            staged=json.loads(records["reenrollment-stage.json"])
+            new=staged["enrollment"]
+            if new["enrollment"]!=enrollment or json.loads(records["reenrollment-activation.json"])["phase"]!="revoked":
+                raise ValueError("Exact revoked generation required.")
+            raw=generation_key(new)
+            identity={k:new[k] for k in ("source","target","host_pin","key_pin")}
+            next_retirement=dict(schema=1,identity=identity,key=raw.decode("ascii"),
+                                 key_sha256=generation_digest(raw),phase="retired")
+            value=dict(schema=1,enrollment=enrollment,records=records,next_retirement=next_retirement)
+            # Archive exact bytes, not normalized JSON, for digest verification.
+            c["put"](history_path,json.dumps(value,sort_keys=True)+"\n",0o600)
+        history=generation_history(archive,enrollment)
+        staged=json.loads(history["records"]["reenrollment-stage.json"])
+        identity=history["next_retirement"]["identity"]
+        new_raw=(json.dumps(history["next_retirement"],sort_keys=True)+"\n").encode()
+        original_raw=history["records"]["retirement.json"].encode()
+        binding=dict(schema=1,enrollment=enrollment,history_sha256=generation_digest(read(history_path,0,65536)))
+        def guard():
+            verify["absent"](c["AUTHKEY"])
+            if account(c,staged)!=dict(uid=staged["uid"],gid=staged["gid"]):
+                raise ValueError("Receiver account differs from revoked generation.")
+            verify["check_key"](history["next_retirement"]["key"].encode("ascii"),identity["source"],
+                                identity["key_pin"],pre["fingerprint"])
+            result=verify["inspect_host"](identity["source"],identity["target"],identity["host_pin"],
+                                          identity["key_pin"],revoked=True)
+            records,retired=protocol["read_ledger_state"](STATE/"requests.json",0)
+            if result["ledger_unresolved"] or protocol["ledger_summary"](records,retired)["unresolved"]:
+                raise ValueError("Unresolved receiver request ledger.")
+        if not os.path.lexists(marker):
+            if read(STATE/"retirement.json",0)!=original_raw:
+                # Idempotent terminal check; do not touch a newer generation.
+                if (read(STATE/"retirement.json",0)==new_raw
+                        and not any(os.path.lexists(STATE/name) for name in GENERATION_FILES[1:])):
+                    return dict(status="host_generation_retired",enrollment=enrollment,ledger_preserved=True,
+                                already_complete=True)
+                raise ValueError("Current retirement differs from archived generation.")
+            for name in GENERATION_FILES:
+                if read(STATE/name,0)!=history["records"][name].encode():
+                    raise ValueError("Current host generation differs from archive.")
+            guard()
+            migration["drain"](lambda args:verify["checked"](verify["local_runner"],args),uid=staged["uid"])
+            guard()
+            c["put"](marker,json.dumps(binding,sort_keys=True)+"\n",0o600)
+        elif json.loads(read(marker,0))!=binding:
+            raise ValueError("Another host generation transition is active.")
+        if read(STATE/"retirement.json",0) not in (original_raw,new_raw):
+            raise ValueError("Unexpected retirement pointer.")
+        for name in GENERATION_FILES[1:]:
+            path=STATE/name
+            if os.path.lexists(path) and read(path,0)!=history["records"][name].encode():
+                raise ValueError("Unexpected generation receipt.")
+        guard()
+        migration["drain"](lambda args:verify["checked"](verify["local_runner"],args),uid=staged["uid"])
+        guard()
+        if generation_history(archive,enrollment)!=history:
+            raise ValueError("Host archive changed.")
+        # New retirement is always revoked. Keep transition marker until
+        # every superseded pointer is removed and synced.
+        if read(STATE/"retirement.json",0)!=new_raw:
+            c["put"](STATE/"retirement.json",new_raw.decode(),0o600)
+        for name in GENERATION_FILES[1:]:
+            path=STATE/name
+            if os.path.lexists(path):
+                if read(path,0)!=history["records"][name].encode():
+                    raise ValueError("Generation receipt changed.")
+                path.unlink()
+                archive["sync"](STATE)
+        if read(STATE/"retirement.json",0)!=new_raw:
+            raise ValueError("New retirement did not persist.")
+        guard()
+        marker.unlink()
+        archive["sync"](STATE)
+        return dict(status="host_generation_retired",enrollment=enrollment,ledger_preserved=True,
+                    already_complete=False)
 
 
 def main():

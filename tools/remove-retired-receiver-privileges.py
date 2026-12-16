@@ -19,6 +19,8 @@ def remove_privileges(c, verify, pre, archive, migration, generated, identity,
                       helper=Path("/usr/local/libexec/pveups-receiver-v2-root")):
     """Resume only the exact retired identity and ordered deletion plan."""
     with migration["maintenance_lock"](), archive["locked"](STATE, 0):
+        if os.path.lexists(STATE/"reenrollment-generation-transition.json"):
+            raise ValueError("Host generation transition needs exact recovery.")
         retired = json.loads(archive["private_bytes"](STATE / "retirement.json", 0))
         if (not isinstance(retired, dict)
                 or set(retired) != {"schema", "identity", "key", "key_sha256", "phase"}
