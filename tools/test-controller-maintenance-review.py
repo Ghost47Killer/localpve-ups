@@ -363,5 +363,68 @@ class Tests(unittest.TestCase):
         self.assertFalse((self.cfg/".receiver-maintenance.json").exists())
 
 
+    def test_terminal_cleanup_archive_and_stale_generation(self):
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from hashlib import sha256
+        adapter=runpy.run_path("tools/controller-receiver-maintenance.py")
+        digest=lambda value:sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()
+        host,key="SHA256:"+"H"*43,"SHA256:"+"N"*43
+        original=dict(self.config,nodes=[])
+        plan=dict(schema=1,target="192.0.2.11",source="192.0.2.10",host_pin=host,
+                  retired_key_pin="SHA256:"+"K"*43,revision=REV,enrollment=ENROLL,
+                  config_sha256=digest(original),artifacts={"fixture":1})
+        def safe_json(path,owner,optional=False):
+            return review["safe_json"](path,os.geteuid(),optional=optional)
+        @contextmanager
+        def locked():
+            yield None
+        c=SimpleNamespace(cfg=self.cfg,locked=locked,c=dict(core,keyline=lambda s:s,
+                           maintenance_sync=lambda p:None),
+            t=dict(digest=digest,artifacts=lambda:plan["artifacts"]),r=dict(safe_json=safe_json),
+            pre=dict(fingerprint=lambda s:host))
+        stage=dict(status="staged_key_absent",enrollment=ENROLL,key_pin=key,stage_sha256="a"*64,
+                   ledger_sha256="b"*64,shutdown_access_enabled=False)
+        publication=adapter["fresh_publication_plan"](c,plan,stage,"host-public",dict(key_pin=key))
+        revoked=dict(status="activation_revoked",enrollment=ENROLL,
+                     fence_identity=publication["ticket"]["fence_identity"],
+                     ledger_preserved=True,shutdown_access_enabled=False)
+        terminal=dict(schema=1,action="abort",controller_fence=digest(plan),enrollment=ENROLL,
+                      revision=REV,publication_sha256=digest(publication),revocation=revoked)
+        history=dict(schema=1,plan=plan,publication=publication,verified=None,terminal=terminal)
+        archive=self.cfg/(".fresh-receiver-history-"+ENROLL+".json")
+        self.write(archive,history)
+        for name,value in (("plan",plan),("publication",publication),("terminal",terminal)):
+            self.write(self.cfg/(".fresh-receiver-"+name+".json"),value)
+        directory=self.cfg/(".fresh-receiver-"+ENROLL)
+        directory.mkdir()
+        original_archive=archive.read_bytes()
+        discard=Mock(side_effect=ValueError("interrupted"))
+        args=dict(reviewer=lambda *a:True,discard=discard)
+        cleanup=adapter["archive_completed_fresh"]
+        with self.assertRaises(ValueError):
+            cleanup(c,ENROLL,**args)
+        self.assertTrue((self.cfg/".fresh-receiver-terminal.json").exists())
+        # Simulate a crash after one matching active receipt was removed.
+        (self.cfg/".fresh-receiver-plan.json").unlink()
+        discard.side_effect=lambda *a:directory.rmdir()
+        result=cleanup(c,ENROLL,**args)
+        self.assertEqual(result["status"],"fresh_history_archived")
+        self.assertFalse(result["already_complete"])
+        self.assertEqual(archive.read_bytes(),original_archive)
+        self.assertTrue(cleanup(c,ENROLL,**args)["already_complete"])
+        with self.assertRaises(ValueError):
+            adapter["reject_historical_key"](c,key,"d"*32)
+        with self.assertRaises(ValueError):
+            adapter["reject_historical_key"](c,plan["retired_key_pin"],"d"*32)
+        adapter["reject_historical_key"](c,"SHA256:"+"Z"*43,"d"*32)
+        self.write(self.cfg/".fresh-receiver-plan.json",dict(plan,enrollment="d"*32))
+        with self.assertRaises(ValueError):
+            cleanup(c,ENROLL,**args)
+        self.assertEqual(archive.read_bytes(),original_archive)
+        self.assertEqual(safe_json(self.cfg/".fresh-receiver-plan.json",0)["enrollment"],"d"*32)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

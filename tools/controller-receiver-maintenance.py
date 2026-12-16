@@ -321,6 +321,9 @@ def begin_fresh(c, target, host_pin, retired_key_pin, *, key_stage=stage_fresh_k
         data=c.config()
         plan=c.r["safe_json"](path,0,optional=True)
         if plan is None:
+            for name in (".fresh-receiver-publication.json", ".fresh-receiver-verified.json"):
+                if os.path.lexists(c.cfg/name):
+                    raise ValueError("Unarchived fresh enrollment record.")
             if c.c["maintenance_blocked"](c.cfg):
                 raise ValueError("Another maintenance fence is active.")
             plan=fresh_plan_validate(c,dict(schema=1,target=target,source=c.source(target),
@@ -351,6 +354,7 @@ def begin_fresh(c, target, host_pin, retired_key_pin, *, key_stage=stage_fresh_k
                 or handoff["key_pin"]==plan["retired_key_pin"]
                 or c.pre["fingerprint"](handoff["public_key"])!=handoff["key_pin"]):
             raise ValueError("Fresh controller key handoff differs.")
+        reject_historical_key(c,handoff["key_pin"],plan["enrollment"])
         reviewer(c,data,plan,identity,expected)
         return dict(status="fresh_key_staged",identity=identity,revision=plan["revision"],
                     handoff=handoff,protection=False,active=True,activation_authorized=False)
@@ -696,6 +700,171 @@ def abort_fresh(c, receipt, *, key_stage=stage_fresh_key, reviewer=fresh_invento
         lease.release(plan["revision"],plan["enrollment"],identity,guard)
         return dict(status="fresh_enrollment_aborted",enrollment=plan["enrollment"],
                     history_sha256=history,protection=False,active=False,ledger_preserved=True)
+
+
+
+
+def read_fresh_history(c, enrollment):
+    import re
+    if not isinstance(enrollment,str) or not re.fullmatch("[0-9a-f]{32}",enrollment):
+        raise ValueError("Invalid historical enrollment identity.")
+    history=c.r["safe_json"](c.cfg/(".fresh-receiver-history-"+enrollment+".json"),0)
+    if (not isinstance(history,dict) or set(history)!={"schema","plan","publication","verified","terminal"}
+            or type(history["schema"]) is not int or history["schema"]!=1):
+        raise ValueError("Invalid historical enrollment receipt.")
+    plan=fresh_plan_validate(c,history["plan"])
+    publication,terminal=history["publication"],history["terminal"]
+    identity=c.t["digest"](plan)
+    if plan["enrollment"]!=enrollment or publication.get("controller_fence")!=identity:
+        raise ValueError("Historical enrollment identity differs.")
+    stage=publication["stage_receipt"]
+    if publication!=fresh_publication_plan(c,plan,stage,publication["node"]["hostkey"],dict(key_pin=stage["key_pin"])):
+        raise ValueError("Historical publication differs.")
+    if stage["key_pin"]==plan["retired_key_pin"]:
+        raise ValueError("Historical key reuse.")
+    action=terminal.get("action")
+    if action not in ("finish","abort"):
+        raise ValueError("Unknown historical terminal outcome.")
+    revision=c.t["digest"](dict(fresh=publication))[:32] if action=="finish" else plan["revision"]
+    expected=dict(schema=1,action=action,controller_fence=identity,enrollment=enrollment,
+                  revision=revision,publication_sha256=c.t["digest"](publication))
+    if action=="abort":
+        validate_revocation_receipt(publication,terminal["revocation"])
+        expected["revocation"]=terminal["revocation"]
+    if terminal!=expected:
+        raise ValueError("Historical terminal receipt differs.")
+    verified=history["verified"]
+    if verified is not None:
+        validate_activation_receipt(publication,verified["receipt"])
+        if verified!=dict(schema=1,controller_fence=identity,publication_sha256=c.t["digest"](publication),
+                         receipt=verified["receipt"],revision=c.t["digest"](dict(fresh=publication))[:32],
+                         enrollment=enrollment):
+            raise ValueError("Historical verification differs.")
+    elif action=="finish":
+        raise ValueError("Successful enrollment lacks verification receipt.")
+    return history
+
+
+def reject_historical_key(c, pin, enrollment):
+    paths=sorted(c.cfg.glob(".fresh-receiver-history-*.json"))
+    if len(paths)>1024:
+        raise ValueError("Enrollment history requires reviewed archival.")
+    for path in paths:
+        ident=path.name.removeprefix(".fresh-receiver-history-").removesuffix(".json")
+        history=read_fresh_history(c,ident)
+        if ident==enrollment or pin in (history["plan"]["retired_key_pin"],
+                                      history["publication"]["stage_receipt"]["key_pin"]):
+            raise ValueError("Historical enrollment or key cannot be reused.")
+
+
+def cleanup_terminal_review(c, history):
+    plan,publication,terminal=history["plan"],history["publication"],history["terminal"]
+    current=c.config()
+    identity=c.t["digest"](plan)
+    finished=terminal["action"]=="finish"
+    if current["revision"]!=terminal["revision"] or c.source(plan["target"])!=plan["source"]:
+        raise ValueError("Terminal configuration or route changed; independent review required.")
+    if finished:
+        original=copy.deepcopy(current)
+        if not original["nodes"] or original["nodes"][-1]!=publication["node"]:
+            raise ValueError("Completed enrollment inventory differs.")
+        original["nodes"].pop()
+        original["revision"]=plan["revision"]
+        if fresh_updated_config(c,original,plan,publication)!=current:
+            raise ValueError("Completed controller configuration differs.")
+        if c.pins(current,c.node(current,plan["target"]))!=(plan["host_pin"],publication["stage_receipt"]["key_pin"]):
+            raise ValueError("Completed live key differs.")
+    else:
+        if c.t["digest"](current)!=plan["config_sha256"]:
+            raise ValueError("Aborted controller configuration differs.")
+        key=c.c["keypath"](plan["target"])
+        c.r["require_absent"](key)
+        c.r["require_absent"](key.with_name(key.name+".pub"))
+        expected="".join(n["ip"]+" "+n["hostkey"]+"\n" for n in current["nodes"] if n.get("hostkey"))
+        if c.pre["regular_bytes"](c.cfg/"known_hosts",0)!=expected.encode():
+            raise ValueError("Aborted known-host inventory differs.")
+    c.r["inspect_snapshot"](c.cfg,c.state,WEB,UPDATE,current["revision"],plan["enrollment"],
+        identity,c.c,monitor_owner=c.owner,absent_target=None if finished else plan["target"])
+    if c.config()!=current:
+        raise ValueError("Controller configuration changed during cleanup.")
+    return True
+
+
+def discard_terminal_candidate(c, history):
+    """Erase only the redundant staged key files, never the live key."""
+    plan,publication=history["plan"],history["publication"]
+    directory=c.cfg/(".fresh-receiver-"+plan["enrollment"])
+    if not os.path.lexists(directory):
+        return
+    c.r["safe_directory"](directory,0,private=True)
+    key,pub=directory/"identity",directory/"identity.pub"
+    entries=set(directory.iterdir())
+    if not entries<={key,pub} or (key in entries and pub not in entries):
+        raise ValueError("Unexpected private staging inventory.")
+    if pub in entries:
+        public=c.c["keyline"](c.pre["regular_bytes"](pub,0).decode("ascii"))
+        if c.pre["fingerprint"](public)!=publication["stage_receipt"]["key_pin"]:
+            raise ValueError("Staged public key differs.")
+    if key in entries:
+        st=key.lstat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_nlink!=1
+                or stat.S_IMODE(st.st_mode)!=0o600):
+            raise ValueError("Unsafe staged private key.")
+        if c.c["keyline"](cmd(["/usr/bin/ssh-keygen","-y","-f",str(key)]))!=public:
+            raise ValueError("Staged private key differs.")
+        if history["terminal"]["action"]=="finish":
+            live=c.c["keypath"](plan["target"])
+            if c.pre["regular_bytes"](live,0)!=c.pre["regular_bytes"](key,0):
+                raise ValueError("Live and staged private keys differ.")
+        key.unlink()
+        c.c["maintenance_sync"](directory)
+    if pub in entries:
+        pub.unlink()
+        c.c["maintenance_sync"](directory)
+    directory.rmdir()
+    c.c["maintenance_sync"](c.cfg)
+
+
+def archive_completed_fresh(c, enrollment, *, reviewer=cleanup_terminal_review, discard=discard_terminal_candidate):
+    """Explicit post-release cleanup; receipt remains immutable across generations."""
+    with c.locked():
+        if c.c["maintenance_blocked"](c.cfg):
+            raise ValueError("Do not clean up while a maintenance fence is active.")
+        history=read_fresh_history(c,enrollment)
+        fields=(("plan","plan"),("publication","publication"),("verified","verified"),("terminal","terminal"))
+        terminal=c.cfg/".fresh-receiver-terminal.json"
+        paths=[(c.cfg/(".fresh-receiver-"+name+".json"),history[field]) for name,field in fields]
+        # A stale cleanup cannot touch a newer transaction. Every remaining
+        # active record must match the exact archived receipt before any removal.
+        present=[]
+        for path,value in paths:
+            if os.path.lexists(path):
+                if value is None or c.r["safe_json"](path,0)!=value:
+                    raise ValueError("Active enrollment record differs from archive.")
+                present.append(path)
+        directory=c.cfg/(".fresh-receiver-"+enrollment)
+        if not os.path.lexists(terminal):
+            if present or os.path.lexists(directory):
+                raise ValueError("Terminal marker absent with remaining enrollment artifacts.")
+            return dict(status="fresh_history_archived",enrollment=enrollment,
+                        history_sha256=c.t["digest"](history),already_complete=True)
+        if reviewer(c,history) is not True:
+            raise ValueError("Terminal cleanup review failed.")
+        discard(c,history)
+        if os.path.lexists(directory):
+            raise ValueError("Private staging directory remains.")
+        if read_fresh_history(c,enrollment)!=history:
+            raise ValueError("Enrollment archive changed.")
+        # Terminal marker is last. A crash leaves a resumable cleanup marker,
+        # so begin_fresh cannot accept a newer generation midway through.
+        for path,value in paths:
+            if os.path.lexists(path):
+                if c.r["safe_json"](path,0)!=value:
+                    raise ValueError("Enrollment record changed during cleanup.")
+                path.unlink()
+                c.c["maintenance_sync"](c.cfg)
+        return dict(status="fresh_history_archived",enrollment=enrollment,
+                    history_sha256=c.t["digest"](history),already_complete=False)
 
 
 def main():
