@@ -497,7 +497,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                     server.sessions.clear()
                     expect(page.locator('form[action="/login"]')).to_be_visible(timeout=12000)
                     assert not errors,errors
-                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry','manual_shutdown','save_ups','save_assignments','remove_node','logs','history'} if production else {'status','telemetry'}),calls
+                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry','manual_shutdown','save_ups','save_assignments','remove_node','logs','history','github_update','github_update_status','enable_protection','disable_protection'} if production else {'status','telemetry'}),calls
                     browser.close()
             finally: server.shutdown();worker.join(5)
     print('PASS: actual authenticated HTTPS + browser DOM, clock skew, genuine staleness, missing reading, broker failure/recovery, stopped monitoring, session expiry; no physical transport.')
