@@ -1103,14 +1103,23 @@ class Release(unittest.TestCase):
         ]
         for name in files:
             (self.tmp / name).write_text("original")
-        for lineage in ("local-patched", "fresh", "earlier-v1", "previous-v1", "v1.0.2", "v1.0.3", "v1.0.4", "same-version"):
-            previous = {"earlier-v1": "1.0.0", "previous-v1": "1.0.1", "v1.0.2": "1.0.2", "v1.0.3": "1.0.3", "v1.0.4": "1.0.4", "same-version": c.VERSION}.get(lineage, m.PREVIOUS)
+        for lineage in ("local-patched", "fresh", "earlier-v1", "previous-v1", "v1.0.2", "v1.0.3", "v1.0.4", "github", "same-version"):
+            previous = {"earlier-v1": "1.0.0", "previous-v1": "1.0.1", "v1.0.2": "1.0.2", "v1.0.3": "1.0.3", "v1.0.4": "1.0.4", "github": "1.0.4", "same-version": c.VERSION}.get(lineage, m.PREVIOUS)
             (self.tmp / ".managed").write_text(previous)
             (self.tmp / "config.json").write_text(json.dumps(old))
             (self.tmp / "known_hosts").write_text("")
             c.APP.write_text(lineage)
             (self.tmp / "pveups-web.py").write_text(lineage)
-            m.upgrade(previous, c.VERSION)
+            if lineage == "github":
+                approved = Mock()
+                (self.tmp / ".revision").write_text("a"*40)
+                with patch.dict(os.environ, INVOCATION_ID="test"), patch.object(w, "read_manual_job", return_value=None):
+                    m.upgrade(previous, c.VERSION, github=("b"*40, approved))
+                self.assertEqual(approved.call_count, 2)
+                self.assertEqual((self.tmp / ".revision").read_text().strip(), "b"*40)
+                self.assertEqual((self.tmp / "backup/.revision").read_text(), "a"*40)
+            else:
+                m.upgrade(previous, c.VERSION)
             self.assertEqual((self.tmp / "backup/pveups.py").read_text(), lineage)
             self.assertEqual(c.APP.read_text(), Path("src/pveups.py").read_text())
             self.assertEqual((self.tmp / ".managed").read_text().strip(), c.VERSION)

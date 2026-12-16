@@ -2,6 +2,8 @@
 
 ## 1.0.5 — standard release
 
+- Adds optional dashboard checks and confirmed updates from the approved GitHub production channel. Enable once from the trusted console. SSH remains available. No browser file upload is required.
+
 - Adds the v1.0.4 migration anchor and v1.0.5 repair. Earlier v1 installations need the [verified launcher replacement](docs/LOCAL-APPLIANCE.md#one-time-launcher-bootstrap-for-v100v104).
 - Standard publication uses owner approval, exact GitHub Actions checks and SHA-256. Signed-only installations still require an independently signed bundle. Physical validation remains open and protection defaults to off.
 

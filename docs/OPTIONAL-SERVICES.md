@@ -9,7 +9,7 @@ These procedures apply to v1.0.5. Verify the [production pin](../release-channel
 - Egress is a root-owned, closed IPv4/port inventory: HTTPS 443, SMTPS 465, STARTTLS 587. No DNS or redirects are used by the sender. Certificate hostname verification remains mandatory; a changed address requires trusted console reconfiguration.
 - An unknown or malformed optional egress policy disables optional rules, not core UPS rules. Protected UPS, Proxmox and management IPs are excluded.
 - Notification ingress is best-effort. Once queued, jobs survive service restart. A transport disconnect after transmission is uncertain and not blindly replayed. Terminal deduplication history is bounded. No guarantee of email receipt or physical shutdown.
-- The maintenance browser button cannot choose a URL, executable, public key or arbitrary version. It authorizes one previously staged owner-signed candidate. No production signing key is provided.
+- The signed maintenance browser button cannot choose a URL, executable, public key or arbitrary version. It authorizes one previously staged owner-signed candidate. No production signing key is provided.
 
 ## Provision notifications
 
@@ -86,7 +86,7 @@ A raw 64-byte signature is stored as `release-manifest.sig`. Prepare the manifes
 sudo python3 -I /usr/local/libexec/pveups-browser-update.py stage /absolute/path/to/candidate /absolute/path/to/trusted-ci.json EXACT_COMMIT RUN_ID
 ```
 
-The browser button becomes available only when staging succeeds. It requires the current administrator password, exact candidate, fresh configuration revision, explicit confirmation, disarmed protection, managed firewall and fresh utility readings. It consumes a two-minute authorization and starts only the fixed systemd service. The service revalidates the candidate before executing the signed migration.
+The signed browser button becomes available only when staging succeeds. It requires the current administrator password, exact candidate, fresh configuration revision, explicit confirmation, disarmed protection, managed firewall and fresh utility readings. It consumes a two-minute authorization and starts only the fixed systemd service. The service revalidates the candidate before executing the signed migration.
 
 A failed/interrupted operation is latched for console inspection. Do not reset sequence, revision, operation records or trust anchors to force a retry. A successful install must update version, commit and sequence consistently.
 

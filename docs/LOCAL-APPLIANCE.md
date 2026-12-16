@@ -1,6 +1,22 @@
 # Updating a PVEUPS controller
 
-## GitHub-hosted updater
+## Update from GitHub in the dashboard
+
+**Coming from v1.0.4?** That version cannot download a standard application release from the dashboard. Use the [PowerShell bootstrap](#one-time-launcher-bootstrap-for-v100v104) once to reach v1.0.5. Signed-only installations must stay on the signed procedure. Never remove a trust marker or use a standard update to switch modes.
+
+For standard installations, choose the dashboard or SSH. Both trust GitHub and the repository maintainers. A compromised GitHub release could install privileged code. Neither accepts file uploads or alternate repositories. Back up first, keep independent console access and disable automatic protection before maintenance.
+
+1. On v1.0.5, sign in as the normal administrator over SSH or at the trusted VM console. Enable the optional dashboard service once. This also provisions the isolated theme download account and theme service. No download starts during setup.
+
+   `sudo python3 -I /usr/local/libexec/pveups-web.py provision-github-update`
+
+2. Open **Update UPS Control → GitHub application update**. Enter the current dashboard administrator password, select **Check GitHub**, then refresh Settings after the check finishes.
+3. Review the exact version and commit. Within ten minutes enter your password again and select **Confirm and update**. The service rechecks the pin, main push regression, history, revision ancestry and file checksums. It closes temporary download access before replacement. An altered release requires a new check.
+4. Monitoring may restart. Sign in again, check the version and review receiver readiness. Keep automatic protection off until validation is complete. For failure or interruption inspect `sudo journalctl -u pveups-github-update.service -n 40` privately on the console. Verify the installed files and recovery state before retrying. Never clear a maintenance marker to force a retry.
+
+The dashboard supports newer 1.0.x releases with compatible migration code. It does not write to your SSH home directory. If the home launcher is too old for the next release, follow that version's verified replacement instructions. **Update UI** changes only the theme. **Application update (signed)** is a separate console-staged workflow.
+
+## GitHub-hosted updater over SSH
 
 For ordinary approved updates use the current, verified launcher from the normal VM administrator account.
 
@@ -157,9 +173,9 @@ Disabled by default. From the trusted matching checkout, `sudo python3 -I tools/
 
 After a full v1.0.5 update use `bash ~/pveups-update.sh --ui` for the production theme. Both theme paths require the matching production pin, exact UI workflow success, checksum and bounded schema. A theme-only main push cannot authorize a release.
 
-## Dashboard theme updater (candidate)
+## Dashboard theme updater
 
-After installing the matching full verified application baseline, temporarily disarm protection and run once on the trusted console: `sudo python3 -I /usr/local/libexec/pveups-web.py provision-ui-update`. This provisions an exclusive locked unprivileged download account, fixed root-owned oneshot unit and public non-secret status receipt; no network opens during provisioning. Re-arm separately if appropriate. Dashboard Update now presents Update UI (authenticated administrator session, CSRF, current revision, fixed production theme endpoint; no repeated password or confirmation) and Update Application (existing independently signed, console-staged full release). UI worker downloads only bounded data, verifies exact main push UI workflow and checksum, validates fixed schema against installed code, removes temporary UID-scoped firewall rules before atomic theme replacement, leaves monitoring and protection unchanged. Temporary nft set elements expire after 90 seconds; fixed stop-post cleanup removes the reserved rules/sets and marks incomplete work failed. No arbitrary URL, downloaded executable, automatic signing, or application trust bypass. Signed-only installation refuses this unsigned appearance-update path. Status and revisions are visible; successful data-only update refreshes the dashboard. Application staging remains a trusted console requirement. Installed service, nft, interruption and cleanup acceptance remain required.
+After installing the matching full verified application baseline, temporarily disarm protection and run once on the trusted console: `sudo python3 -I /usr/local/libexec/pveups-web.py provision-ui-update`. This provisions an exclusive locked unprivileged download account, fixed root-owned oneshot unit and public non-secret status receipt; no network opens during provisioning. Re-arm separately if appropriate. Dashboard Update now presents Update UI (authenticated administrator session, CSRF, current revision, fixed production theme endpoint; no repeated password or confirmation) and Update Application (existing independently signed, console-staged full release). UI worker downloads only bounded data, verifies exact main push UI workflow and checksum, validates fixed schema against installed code, removes temporary UID-scoped firewall rules before atomic theme replacement, leaves monitoring and protection unchanged. Temporary nft set elements expire after 90 seconds; fixed stop-post cleanup removes the reserved rules/sets and marks incomplete work failed. No arbitrary URL, downloaded executable, automatic signing, or application trust bypass. Signed-only installation refuses this unsigned appearance-update path. Status and revisions are visible; successful data-only update refreshes the dashboard. Signed application staging requires the trusted console. Installed service, nft, interruption and cleanup acceptance remain required.
 
 ## Production update recovery
 
