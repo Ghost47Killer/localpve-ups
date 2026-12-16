@@ -221,8 +221,11 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(page.locator('#ups')).to_be_visible()
                         expect(page.locator('#ups .legend')).to_be_visible()
                         page.locator('nav a[data-nav=dashboard]').click()
-                        page.locator('#dashboard .summary-link[href="#nodes"]').click()
-                        expect(page.locator('#nodes')).to_be_visible()
+                        for tile_name in ('Proxmox nodes','Clusters'):
+                            page.locator('#dashboard .summary-link[href="#nodes"]').filter(has_text=tile_name).click()
+                            expect(page.locator('#nodes')).to_be_visible()
+                            if tile_name=='Proxmox nodes':
+                                page.locator('nav a[data-nav=dashboard]').click()
                         expect(page.locator('#assignment-table select[name=cluster]')).to_be_visible()
                         page.locator('#nodes .panelhead [data-dialog=add-cluster]').first.click()
                         expect(modal.locator('input[name=name]')).to_be_visible()
