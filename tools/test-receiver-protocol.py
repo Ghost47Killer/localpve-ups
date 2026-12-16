@@ -18,6 +18,8 @@ class ProtocolTests(unittest.TestCase):
         self.tmp=tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root=Path(self.tmp.name)
+        # Fresh provisioning is separate from the power request handler.
+        r.save_ledger(self.root,{})
         self.now=100
         self.ident="a"*32
         self.raw=r.encode_request("poweroff",self.ident,self.now)
@@ -26,6 +28,24 @@ class ProtocolTests(unittest.TestCase):
     def execute(self,raw=None):
         return r.execute_request(raw or self.raw,self.root,clock=lambda:self.now,
                                  runner=self.run_command,owner=os.getuid())
+
+    def test_missing_ledger_is_never_initialized_by_remote_request(self):
+        ledger=self.root/"requests.json"
+        ledger.unlink()
+        with self.assertRaisesRegex(r.Refused,"ledger missing"):
+            self.execute()
+        self.run_command.assert_not_called()
+        self.assertFalse(ledger.exists())
+
+    def test_lost_existing_ledger_refuses_old_and_new_ids(self):
+        self.assertEqual(self.execute(),"PVEUPS_V2_ACCEPTED")
+        ledger=self.root/"requests.json"
+        ledger.unlink()
+        for wire in (self.raw,r.encode_request("poweroff","b"*32,100)):
+            with self.assertRaisesRegex(r.Refused,"ledger missing"):
+                self.execute(wire)
+        self.run_command.assert_called_once()
+        self.assertFalse(ledger.exists())
 
     def test_intent_before_fixed_command_and_duplicate(self):
         def execute(args,**kw):

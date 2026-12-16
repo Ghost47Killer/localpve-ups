@@ -59,7 +59,7 @@ def private_state(path, owner):
         raise Refused("Unsafe receiver state directory.")
 
 
-def read_ledger_state(path, owner):
+def read_ledger_state(path, owner, *, allow_missing=False):
     try:
         with os.fdopen(os.open(path, os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb") as stream:
             st = os.fstat(stream.fileno())
@@ -67,7 +67,11 @@ def read_ledger_state(path, owner):
                 raise Refused("Unsafe receiver ledger.")
             raw = stream.read(MAX_STATE+1)
     except FileNotFoundError:
-        return {}, set()
+        # Never infer that a previously enrolled receiver has no request
+        # history just because its durable ledger disappeared.
+        if allow_missing:
+            return {}, set()
+        raise Refused("Receiver ledger missing; console recovery required.") from None
     if len(raw)>MAX_STATE:
         raise Refused("Receiver ledger exceeds limit.")
     def unique(pairs):
