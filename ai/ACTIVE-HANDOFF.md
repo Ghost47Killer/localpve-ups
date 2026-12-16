@@ -23,3 +23,5 @@ The [roadmap](../docs/PROJECT-ROADMAP.md) owns milestone status and remaining sc
 See the [changelog](../CHANGELOG.md) for version history and [development log](DEVELOPMENT-LOG.md) for historical context.
 
 MS-05 continuation: standalone read-only NUT transport and probe candidate with offline parser/loopback regression. Not connected to shutdown policy, firewall, installed monitoring or configuration. MS-03 receiver lifecycle and MS-04 exact replay remain open; no deployment or release promotion.
+
+MS-03 continuation: retired v2 privilege removal candidate with a durable exact-identity plan, ordered sudo rule/root helper deletion and effective sudo-denial check. Account, shell and evidence intentionally retained; full removal and fresh enrollment still pending. Corrected workflow checksum omission from the NUT tranche. No live actions.

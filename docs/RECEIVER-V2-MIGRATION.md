@@ -111,3 +111,7 @@ The candidate migration console also refuses old-ticket actions whenever a retir
 ### Host console maintenance exclusion
 
 Current migration/rollback/inspection and retirement commands take the same root-only nonblocking host maintenance lock before their per-ticket or ledger lock. Retirement cannot race a current migration that would restore the revoked key. Never use an obsolete checkout or manually replace the lock inode; the lock is a cooperative exclusion boundary, not protection from an unrestricted root administrator. Real concurrent console and interruption acceptance remains required.
+
+### Retired receiver privilege removal (candidate)
+
+After successful retirement, from the exact reviewed host checkout use `python3 -I tools/remove-retired-receiver-privileges.py` with the same four identity arguments and `--confirm-controller-removed --confirm-remote-idle --confirm-retired-privilege-removal`. This removes the exact reviewed sudo rule first, verifies effective sudo denial, then removes the v2 root helper. It retains the disabled account, restricted shell, empty key directory, original retirement marker and all request/migration evidence. A root-private removal plan binds the exact retirement bytes and artifact hashes; interrupted deletion can resume with the same identity. A restored or changed artifact is refused. No account deletion, legacy re-enrollment, ledger reset or power action is permitted. Independent and installed acceptance required; full host cleanup and fresh v2 enrollment remain separate work.
