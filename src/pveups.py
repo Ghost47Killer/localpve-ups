@@ -2520,12 +2520,120 @@ def incident_storage_health(nodes):
                 required_inodes=minimum_inodes)
 
 
+# Disposable allocation, never an evidence file. Linux fallocate is required;
+# sparse or partially allocated files do not count as a ready reserve.
+INCIDENT_RESERVE_BYTES = 256 * 1024 * 1024
+INCIDENT_RELEASE_MARGIN = 16 * 1024 * 1024
+INCIDENT_RESERVE_NAME = ".emergency-capacity.reserve"
+INCIDENT_RESERVE_LOCK = ".emergency-capacity.lock"
+
+
+def incident_reserve_safe(st):
+    return (stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid()
+            and st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == 0o600)
+
+
+def incident_reserve_status():
+    """Read-only diagnostic; blocks on the guest filesystem, not a host guarantee."""
+    try:
+        st = (STATE / INCIDENT_RESERVE_NAME).lstat()
+        if not incident_reserve_safe(st):
+            return dict(status="unsafe", allocated_bytes=0, target_bytes=INCIDENT_RESERVE_BYTES)
+        allocated = min(st.st_size, st.st_blocks * 512)
+        ready = st.st_size == INCIDENT_RESERVE_BYTES and allocated >= INCIDENT_RESERVE_BYTES
+        return dict(status="ready" if ready else "partial", allocated_bytes=allocated,
+                    target_bytes=INCIDENT_RESERVE_BYTES)
+    except FileNotFoundError:
+        return dict(status="missing", allocated_bytes=0, target_bytes=INCIDENT_RESERVE_BYTES)
+    except OSError:
+        return dict(status="unknown", allocated_bytes=0, target_bytes=INCIDENT_RESERVE_BYTES)
+
+
+def incident_reserve_lock(create=False):
+    import fcntl
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    if create:
+        flags |= os.O_CREAT
+    fd = os.open(STATE / INCIDENT_RESERVE_LOCK, flags, 0o600)
+    try:
+        if not incident_reserve_safe(os.fstat(fd)):
+            raise OSError("Unsafe emergency reserve lock.")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return os.fdopen(fd, "r+b")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def provision_incident_reserve(nodes):
+    """Optional maintenance: allocate only with abundant space; no dispatch."""
+    path = STATE / INCIDENT_RESERVE_NAME
+    try:
+        with incident_reserve_lock(create=True):
+            health = incident_storage_health(nodes)
+            status = incident_reserve_status()
+            if status["status"] == "ready":
+                return True
+            if (status["status"] not in ("missing", "partial")
+                    or health["status"] != "ready"
+                    or health["free_bytes"] < HISTORY_MIN_FREE_BYTES + INCIDENT_RESERVE_BYTES
+                    or (health["free_inodes"] is not None
+                        and health["free_inodes"] < HISTORY_MIN_FREE_INODES + 2)):
+                return False
+            if status["status"] == "partial":
+                path.unlink()
+                pending_sync(STATE)
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            try:
+                try:
+                    os.posix_fallocate(fd, 0, INCIDENT_RESERVE_BYTES)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                if incident_reserve_status()["status"] != "ready":
+                    raise OSError("Emergency reserve not fully allocated.")
+                pending_sync(STATE)
+                return True
+            except (OSError, AttributeError):
+                # A failed allocation is disposable, not a journal. The lock
+                # prevents concurrent legitimate reserve maintenance/release.
+                if incident_reserve_status()["status"] in ("partial", "ready"):
+                    path.unlink()
+                    pending_sync(STATE)
+                return False
+    except (OSError, ValueError):
+        return False
+
+
+def release_incident_reserve(nodes):
+    """Release only disposable capacity on byte pressure; never grant authority."""
+    health = incident_storage_health(nodes)
+    if (health["free_bytes"] is None
+            or health["free_bytes"] >= health["required_bytes"] + INCIDENT_RELEASE_MARGIN):
+        return False
+    try:
+        with incident_reserve_lock():
+            # Recheck under the cross-process nonblocking lock.
+            health = incident_storage_health(nodes)
+            if (health["free_bytes"] is None
+                    or health["free_bytes"] >= health["required_bytes"] + INCIDENT_RELEASE_MARGIN
+                    or incident_reserve_status()["status"] not in ("ready", "partial")):
+                return False
+            (STATE / INCIDENT_RESERVE_NAME).unlink()
+            pending_sync(STATE)
+        LOG.warning("Emergency incident capacity released; restore storage headroom before replenishment.")
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def incident_capacity_available(nodes):
     """Conservative pre-intent headroom check; never delete evidence or bypass."""
     return incident_storage_health(nodes)["status"] in ("ready", "low")
 
 
 def coordinator_reserve(config, nodes, operation_id, mode):
+    release_incident_reserve(nodes)
     if not incident_capacity_available(nodes):
         fail("Insufficient incident storage headroom; no shutdown sent. Preserve evidence and free space.")
     # Check all members under their target leases before publishing any intent.
@@ -3072,6 +3180,7 @@ def prune_automatic_journals(state, worker):
 
 
 def launch_automatic(state, record, targets, mark, dispatch, worker=None, *, config, busy=()):
+    release_incident_reserve(targets)
     if not incident_capacity_available(targets):
         LOG.error("Incident storage headroom exhausted; automatic shutdown deferred before intent. Administrative action required.")
         return
@@ -3140,6 +3249,9 @@ def run_manual_operation(config, nodes, kind, execute):
     # A single fixed manual journal is protected by the existing target leases
     # and a separate exclusive manual lock; never overwrite an active journal.
     import fcntl
+    release_incident_reserve(nodes)
+    if not incident_capacity_available(nodes):
+        fail("Insufficient incident storage headroom; no shutdown sent. Preserve evidence and free space.")
     with open(STATE / "manual-operation.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         reconcile_manual_history()
@@ -4308,6 +4420,7 @@ def monitor():
 
     with open(STATE / "monitor.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        release_incident_reserve(c["nodes"])
         started=runtime_monotonic()
         reconcile_automatic_startup()
         reconcile_manual_startup()
@@ -4637,6 +4750,9 @@ def monitor_loop(c, armed):
     health_future = None
     health_due = 0
     health_revision = None
+    reserve_future = None
+    reserve_due = 0
+    utility_since = None
     notification_history = {}
     history_writer = None
     history_status_due = 0
@@ -4658,12 +4774,14 @@ def monitor_loop(c, armed):
     try:
         while True:
             start = runtime_monotonic()
+            release_incident_reserve(c["nodes"])
             if worker is not None:
                 worker.collect(state)
             sample_started = runtime_monotonic()
             readings = parallel(c["ups"], poll)
             sample_completed = runtime_monotonic()
             now = runtime_wall()
+            release_incident_reserve(c["nodes"])
             save_state(
                 {"generation": c.get("generation"), "at": now, "readings": dict(readings),
                  "sample_started": sample_started, "sample_completed": sample_completed, "boot_id": coordinator_boot()}, "telemetry.json"
@@ -4711,6 +4829,19 @@ def monitor_loop(c, armed):
                         history_status_due = runtime_monotonic()+60
                 except Exception:
                     LOG.warning("Optional history sample unavailable.")
+            # Replenish only after observed stable utility and ample free space.
+            # Allocation runs on the maintenance executor, not the decision loop.
+            if readings and all(utility_reading(r) for _, r in readings):
+                if utility_since is None:
+                    utility_since = sample_completed
+                if (sample_completed - utility_since >= 60 and sample_completed >= reserve_due
+                        and not (worker and worker.pending)
+                        and (reserve_future is None or reserve_future.done())
+                        and (health_future is None or health_future.done())):
+                    reserve_future = health_executor.submit(provision_incident_reserve, c["nodes"])
+                    reserve_due = sample_completed + 300
+            else:
+                utility_since = None
             # Receiver checks never block polling or send power-changing commands.
             # Do not start new scheduled checks while an outage or dispatch is active.
             try:
@@ -5103,6 +5234,7 @@ def local_telemetry():
     if data.get("generation") != generation:
         data = {}
     data["incident_storage"] = incident_storage_health(config.get("nodes", []))
+    data["incident_storage"]["emergency_reserve"] = incident_reserve_status()
     p = STATE / "metrics.json"
     if p.is_file():
         extra = json.loads(p.read_text())

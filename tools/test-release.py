@@ -524,6 +524,48 @@ class Release(unittest.TestCase):
         w.monitor_command.assert_not_called()
         c.ssh.assert_not_called()
 
+    def test_emergency_reserve_allocation_release_and_no_evidence_deletion(self):
+        evidence = self.tmp / "incident-evidence-fixture.json"
+        evidence.write_text("preserve")
+        reserve = self.tmp / c.INCIDENT_RESERVE_NAME
+        size = 1024 * 1024
+        def disk(free):
+            return Mock(f_bavail=free, f_frsize=1, f_files=10000, f_favail=1000)
+        with patch.object(c, "INCIDENT_RESERVE_BYTES", size):
+            with patch.object(c.os, "statvfs", return_value=disk(c.HISTORY_MIN_FREE_BYTES)):
+                self.assertFalse(c.provision_incident_reserve([node]))
+                self.assertFalse(reserve.exists())
+            with patch.object(c.os, "statvfs", return_value=disk(c.HISTORY_MIN_FREE_BYTES + size)):
+                self.assertTrue(c.provision_incident_reserve([node]))
+                self.assertEqual(c.incident_reserve_status()["status"], "ready")
+                self.assertFalse(c.release_incident_reserve([node]))
+            with patch.object(c.os, "statvfs", side_effect=OSError("unavailable")):
+                self.assertFalse(c.release_incident_reserve([node]))
+                self.assertTrue(reserve.exists())
+            with patch.object(c.os, "statvfs", return_value=disk(0)):
+                self.assertTrue(c.release_incident_reserve([node]))
+                self.assertFalse(reserve.exists())
+                # Releasing capacity does not itself authorize a request.
+                self.assertFalse(c.incident_capacity_available([node]))
+                self.assertFalse(c.release_incident_reserve([node]))
+            self.assertEqual(evidence.read_text(), "preserve")
+            reserve.symlink_to(evidence)
+            with patch.object(c.os, "statvfs", return_value=disk(0)):
+                self.assertFalse(c.release_incident_reserve([node]))
+                self.assertTrue(reserve.is_symlink())
+            self.assertEqual(evidence.read_text(), "preserve")
+
+    def test_emergency_reserve_failed_allocation_is_not_reported_ready(self):
+        reserve = self.tmp / c.INCIDENT_RESERVE_NAME
+        fake = Mock(f_bavail=2*c.HISTORY_MIN_FREE_BYTES, f_frsize=1,
+                    f_files=10000, f_favail=1000)
+        with patch.object(c, "INCIDENT_RESERVE_BYTES", 1024 * 1024), \
+                patch.object(c.os, "statvfs", return_value=fake), \
+                patch.object(c.os, "posix_fallocate", side_effect=OSError("allocation refused")):
+            self.assertFalse(c.provision_incident_reserve([node]))
+            self.assertFalse(reserve.exists())
+            self.assertEqual(c.incident_reserve_status()["status"], "missing")
+
     def test_protection(self):
         self.assertFalse(self.d["protection"])
         f = dict(revision=self.d["revision"], confirm="yes")
