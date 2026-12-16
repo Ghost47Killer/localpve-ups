@@ -87,5 +87,71 @@ class NutTests(unittest.TestCase):
             self.assertEqual(result["runtime_seconds"], 119)
 
 
+    def test_candidate_profile_is_explicit_and_closed(self):
+        profile = dict(ip="192.168.50.20", driver="nut", nut_device="lab",
+                       nut_isolated_network=True)
+        self.assertEqual(m["nut_candidate_endpoint"](profile), ("192.168.50.20","lab",3493))
+        calls = []
+        def reader(*args):
+            calls.append(args)
+            return normalize(parse(response(), "lab"))
+        actual = m["read_nut_candidate"](profile, reader=reader)
+        self.assertEqual(actual, dict(transport="nut", battery_status=3, seconds=None,
+                                      runtime=1, runtime_seconds=119, charge=22, source=5))
+        self.assertEqual(calls, [("192.168.50.20","lab",3493)])
+        for patch in ({"nut_isolated_network":False},{"nut_isolated_network":1},
+                      {"ip":"8.8.8.8"},{"ip":"127.0.0.1"},{"ip":"example.com"},
+                      {"ip":"169.254.1.1"},{"nut_device":"lab\nFSD lab"},
+                      {"port":True},{"port":0},{"version":"3"},{"password":"bad"}):
+            with self.subTest(patch=patch), self.assertRaises(error):
+                m["read_nut_candidate"](dict(profile, **patch), reader=reader)
+        self.assertEqual(len(calls),1)
+
+    def test_tagged_contract_preserves_unknown_duration(self):
+        r = m["nut_controller_reading"](normalize(parse(response("OL CHRG","99","600"),"lab")))
+        self.assertEqual(r["source"],3)
+        self.assertIsNone(r["seconds"])
+        for patch in ({"seconds":0},{"transport":"snmp"},{"source":4},
+                      {"battery_status":4},{"charge":True},{"runtime_seconds":601,"runtime":9},
+                      {"charge":0},{"secret":"not permitted"}):
+            with self.subTest(patch=patch), self.assertRaises(error):
+                m["validate_nut_controller_reading"](dict(r,**patch))
+
+    def test_candidate_decisions_use_existing_engine(self):
+        from unittest.mock import patch
+        decision = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                                      "src/pveups_modules/decision.py"))
+        original = decision["validate_reading"]
+        evaluate = decision["evaluate"]
+        c = dict(poll=5,loss_timeout=30,max_battery_seconds=10,charge=20,runtime=2,confirm=2)
+        a = "192.168.50.20"
+        h = {}
+        def reading(status="OB", charge="90", runtime="600"):
+            return m["nut_controller_reading"](normalize(parse(response(status,charge,runtime),"lab")))
+        def validate(r):
+            return m["candidate_reading_validator"](r,original)
+        with self.assertRaises(RuntimeError):
+            original(reading())
+        # This deliberately exercises the existing decision kernel in isolation,
+        # not a modified installed controller or a live network.
+        with patch.dict(evaluate.__globals__,validate_reading=validate):
+            self.assertFalse(evaluate(c,h,a,reading(),100)[0])
+            self.assertFalse(evaluate(c,h,a,reading(),105)[0])
+            self.assertTrue(evaluate(c,h,a,reading(),110)[0])
+            self.assertTrue(decision["utility_reading"](reading("OL")))
+            self.assertFalse(evaluate(c,h,a,reading("OL"),115)[0])
+            self.assertFalse(h[a]["confirmed"])
+            self.assertTrue(evaluate(c,h,a,reading("OB LB"),120)[0])
+            self.assertFalse(evaluate(c,h,a,reading(),125)[0])
+            self.assertTrue(evaluate(c,h,a,None,155)[0])
+            invalid=dict(reading(),seconds=0)
+            self.assertFalse(evaluate(c,h,a,invalid,160)[0])
+            # Unmodified SNMP retains the exact original contract.
+            legacy=dict(source=3,battery_status=2,seconds=0,runtime=10,charge=99)
+            self.assertIs(validate(legacy),legacy)
+            with self.assertRaises(RuntimeError):
+                validate(dict(legacy,seconds=None))
+
+
 if __name__ == "__main__":
     unittest.main()

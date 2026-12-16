@@ -131,3 +131,79 @@ def read_variables(address, name, port=3493, timeout=3.0):
 
 def read_observation(address, name, port=3493, timeout=3.0):
     return normalize(read_variables(address, name, port, timeout))
+
+# Explicit, closed candidate contract for the controller. This adapter does
+# not enable configured polling, firewall changes, recovery or live dispatch.
+# One configured endpoint per IPv4 address is retained for compatibility with
+# the existing dependency graph; sharing an upsd address needs a new identity model.
+NUT_CANDIDATE_FIELDS = frozenset(("driver", "ip", "port", "nut_device",
+                                 "nut_isolated_network", "name", "thresholds"))
+NUT_READING_FIELDS = frozenset(("transport", "battery_status", "seconds",
+                               "runtime", "runtime_seconds", "charge", "source"))
+
+
+def nut_candidate_endpoint(ups):
+    if (not isinstance(ups, dict) or not set(ups) <= NUT_CANDIDATE_FIELDS
+            or ups.get("driver") != "nut" or ups.get("nut_isolated_network") is not True):
+        raise NutReadError("Explicit isolated-network NUT profile required.")
+    address = ups.get("ip")
+    if not isinstance(address, str):
+        raise NutReadError("Use a literal IPv4 NUT server address.")
+    try:
+        ip = ipaddress.IPv4Address(address)
+    except ValueError as exc:
+        raise NutReadError("Invalid NUT server address.") from exc
+    if (str(ip) != address or ip.is_unspecified or ip.is_multicast or ip.is_loopback
+            or ip.is_link_local or int(ip) == 0xffffffff or not ip.is_private):
+        raise NutReadError("Use a reviewed private isolated-network IPv4 NUT endpoint.")
+    name = device_name(ups.get("nut_device"))
+    port = ups.get("port", 3493)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise NutReadError("Invalid NUT port.")
+    return address, name, port
+
+
+def validate_nut_controller_reading(reading):
+    """Validate a tagged NUT reading without manufacturing elapsed telemetry."""
+    if (not isinstance(reading, dict) or set(reading) != NUT_READING_FIELDS
+            or reading["transport"] != "nut" or reading["seconds"] is not None
+            or any(type(reading[k]) is not int for k in
+                   ("battery_status", "runtime", "runtime_seconds", "charge", "source"))
+            or reading["battery_status"] not in (2, 3)
+            or reading["source"] not in (3, 5)
+            or not 0 <= reading["runtime_seconds"] <= 604800
+            or reading["runtime"] != reading["runtime_seconds"] // 60
+            or not 0 <= reading["charge"] <= 100
+            or (reading["charge"] == 0 and reading["battery_status"] != 3)):
+        raise NutReadError("Invalid tagged NUT controller reading.")
+    return reading
+
+
+def nut_controller_reading(observation):
+    fields = {"power", "low_battery", "charge_percent", "runtime_seconds",
+              "runtime_minutes", "elapsed_on_battery_seconds", "diagnostic_only"}
+    if (not isinstance(observation, dict) or set(observation) != fields
+            or observation["power"] not in ("utility", "battery")
+            or type(observation["low_battery"]) is not bool
+            or observation["elapsed_on_battery_seconds"] is not None
+            or observation["diagnostic_only"] is not True):
+        raise NutReadError("Invalid normalized NUT observation.")
+    return validate_nut_controller_reading(dict(
+        transport="nut", battery_status=3 if observation["low_battery"] else 2,
+        seconds=None, runtime=observation["runtime_minutes"],
+        runtime_seconds=observation["runtime_seconds"], charge=observation["charge_percent"],
+        source=3 if observation["power"] == "utility" else 5))
+
+
+def candidate_reading_validator(reading, validate_snmp):
+    """SNMP contract is unchanged; an invalid NUT reading never falls back."""
+    if isinstance(reading, dict) and "transport" in reading:
+        return validate_nut_controller_reading(reading)
+    return validate_snmp(reading)
+
+
+def read_nut_candidate(ups, *, reader=None):
+    address, name, port = nut_candidate_endpoint(ups)
+    reader = read_observation if reader is None else reader
+    return nut_controller_reading(reader(address, name, port))
+
