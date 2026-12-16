@@ -5504,6 +5504,9 @@ class Server(http.server.ThreadingHTTPServer):
         self.context = context
         self.config = config
         self.sessions = Sessions()
+        # Independent bounded budget for authenticated, CSRF-protected
+        # release lookups. Never spend the power/authentication budget here.
+        self.release_checks = Sessions()
         self.slots = threading.BoundedSemaphore(8)
         self.api_lock = threading.Lock()
         self.api_next = 0.0
@@ -6630,7 +6633,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     str(e) if isinstance(e, ValueError) else "Local maintenance service unavailable."
                 )
                 return self.send(message, 422, plain=True)
-        if action in (
+        release_lookup = action == "github_update" and f.get("operation") == "check"
+        if release_lookup:
+            # Match only the check-only contract. Reject malformed requests
+            # before the worker can receive them; never classify install as check.
+            if set(f) != {"operation", "revision"}:
+                return self.send("Invalid update check fields.", 400, plain=True)
+            if not self.server.release_checks.attempt(self.client_address[0]):
+                return self.send("Update checks rate limited. Retry in one minute.", 429, plain=True)
+        elif action in (
             "manual_shutdown",
             "enable_protection",
             "disable_protection",

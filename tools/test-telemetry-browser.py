@@ -207,6 +207,12 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(page.locator('#ui-dialog .update-card')).to_have_count(1)
                         expect(page.locator('#ui-dialog')).to_contain_text('Latest version')
                         assert 'github_update' in calls
+                        # This automatic read-only request must consume only
+                        # the dedicated lookup budget, not the power/auth budget.
+                        with server.sessions.lock:
+                            assert sum(map(len, server.sessions.failures.values())) == 1
+                        with server.release_checks.lock:
+                            assert sum(map(len, server.release_checks.failures.values())) == 1
                         expect(page.locator('#ui-dialog input[type=password]')).to_have_count(0)
                         expect(page.locator('#ui-dialog').get_by_text('Interface update',exact=True)).to_have_count(0)
                         expect(page.locator('#ui-dialog [data-update-backups]')).to_have_count(0)
