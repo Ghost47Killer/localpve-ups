@@ -1,6 +1,6 @@
-# Optional services — release candidate
+# Optional services — v1.0.5
 
-**Unpublished.** These procedures apply to v1.0.4 on main. The approved production channel remains v0.5.4. Complete exact-head regression, independent security review and disposable Debian 13 VM acceptance first.
+These procedures apply to v1.0.5. Verify the [production pin](../release-channel.json) and validate optional services on a disposable Debian 13 VM before use.
 
 ## Security boundary
 

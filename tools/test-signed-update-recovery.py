@@ -23,7 +23,7 @@ class Recovery(unittest.TestCase):
         self.root = root
         self.enterContext(patch.multiple(m, BACKUPS=root/"backups", SYSTEM=root/"system",
                                          MSTATE=root/"maintenance"))
-        self.backup = m.BACKUPS/"pveups-pre-1.0.4-abcdefgh"
+        self.backup = m.BACKUPS/"pveups-pre-1.0.5-abcdefgh"
         self.backup.mkdir(mode=0o700)
         def put(path, raw, mode=0o644, gid=0):
             path.write_text(raw)
@@ -32,7 +32,7 @@ class Recovery(unittest.TestCase):
             UNIT=m.SYSTEM/"pveups.service", FWUNIT=m.SYSTEM/"pveups-firewall.service", put=put)
         self.w = SimpleNamespace(LIB=root/"lib", cmd=Mock(), active=Mock(return_value=True),
                                  firewall_ok=Mock(return_value=True))
-        self.signed = dict(version="1.0.4", commit="b"*40, sequence=4, previous="1.0.2",
+        self.signed = dict(version="1.0.5", commit="b"*40, sequence=4, previous="1.0.2",
                            previous_commit="a"*40, previous_sequence=3, channel="production")
         self.changes = {p:"new " + p.name for p in m.managed_paths(self.c,self.w)}
         for p in self.changes:
@@ -45,7 +45,7 @@ class Recovery(unittest.TestCase):
         self.invalidate = self.enterContext(patch.object(m, "invalidate_pending_indexes"))
         self.services = self.enterContext(patch.object(m, "recover_services"))
         self.operation = m.MSTATE/"operation.json"
-        put(self.operation,m.canonical(dict(state="running",commit="b"*40,version="1.0.4")),0o600)
+        put(self.operation,m.canonical(dict(state="running",commit="b"*40,version="1.0.5")),0o600)
 
     def prepare(self):
         return m.prepare_recovery(self.c,self.w,self.changes,{},self.backup,

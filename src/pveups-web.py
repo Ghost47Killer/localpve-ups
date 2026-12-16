@@ -1178,8 +1178,8 @@ def ui_update_guard():
                  ".signed-release.json", ".signed-provision.json", ".removal"):
         if os.path.lexists(c.CFG / name):
             fail("Theme download blocked by maintenance or signed-only installation.")
-    if ui_update_read(c.CFG / ".managed", 128).strip() != b"1.0.4" or not firewall_ok():
-        fail("Require the v1.0.4 production baseline and active managed firewall.")
+    if ui_update_read(c.CFG / ".managed", 128).strip() != b"1.0.5" or not firewall_ok():
+        fail("Require the v1.0.5 production baseline and active managed firewall.")
     st = WCFG.lstat()
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
         fail("Unsafe web configuration directory.")
@@ -1392,7 +1392,7 @@ def ui_update_download(user, addresses, path, limit, child=ui_update_child):
 def ui_update_verified(fetch, phase):
     head = json.loads(fetch("head", 8192))
     sha = head.get("commit", "")
-    if head.get("version") != "1.0.4" or not re.fullmatch(r"[0-9a-f]{40}", sha):
+    if head.get("version") != "1.0.5" or not re.fullmatch(r"[0-9a-f]{40}", sha):
         fail("Invalid main revision.")
     phase("downloading", available=sha)
     runs = [r for r in json.loads(fetch("runs:" + sha, 512 * 1024)).get("workflow_runs", [])
@@ -3615,7 +3615,7 @@ def wrap(body, title="UPS Control", csrf=None):
         + CSS
         + (installed_ui_theme_css() if csrf else "")
         + '</style><script src="/appearance.js"></script></head><body' + (' class="workspace"' if csrf else '') + '><header>'
-        + ('<strong class="brand"><img src="/favicon.svg" alt=""><span>UPS Control <small>v1.0.4 · Workspace</small></span></strong><button type="button" class="secondary sidebar-toggle" id="sidebar-toggle" aria-label="Collapse sidebar" aria-expanded="true">☰</button>' if csrf else '<strong>◈ UPS Control <small>v1.0.4</small></strong>')
+        + ('<strong class="brand"><img src="/favicon.svg" alt=""><span>UPS Control <small>v1.0.5 · Workspace</small></span></strong><button type="button" class="secondary sidebar-toggle" id="sidebar-toggle" aria-label="Collapse sidebar" aria-expanded="true">☰</button>' if csrf else '<strong>◈ UPS Control <small>v1.0.5</small></strong>')
         + nav
         + right
         + "</header><main>"
@@ -4207,7 +4207,7 @@ def browser_update_panel(csrf, s):
     update = s.get("browser_update", {})
     state = update.get("state")
     out = ('<section class="update-card"><div class="update-card-head"><div><h3>Application update</h3>'
-           '<small class="muted">Installed: v1.0.4</small></div>')
+           '<small class="muted">Installed: v1.0.5</small></div>')
     if state == "ready" and not s.get("protection"):
         out += '</div><p>Version ' + esc(update["version"]) + ' ready to install.</p>'
         out += '<details class="update-auth"><summary>Update application</summary><p>Install the verified release? Monitoring may restart. Automatic protection stays off; review and re-enable after maintenance.</p>' + form(csrf, "browser_update", hidden("revision", s.get("revision", "")) + hidden("candidate", update["candidate"])
@@ -4719,7 +4719,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     )
     out += notification_panel(csrf, s)
     out += (
-        '<div data-settings-tile="backups" id="backups"><section><h2>Backup &amp; updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.4</strong></div><div class="settingsrow"><span>Update source</span><strong>Verified signed staging / console</strong></div>'
+        '<div data-settings-tile="backups" id="backups"><section><h2>Backup &amp; updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.5</strong></div><div class="settingsrow"><span>Update source</span><strong>Verified signed staging / console</strong></div>'
         + '<details id="software-update" open><summary>Update UPS Control</summary>' + ui_theme_update_panel(csrf, s) + browser_update_panel(csrf, s) + '<section class="update-card"><div class="update-card-head"><div><h3>Backups</h3><small class="muted">Configuration and recovery</small></div><a href="#backups" data-update-backups>Manage backups</a></div></section></details>'
         + '<div class="maintenance-block" id="local-backups"><h3>Private local backups</h3><p class="settings-note">Root-only backups contain private configuration. Export and reviewed policy restore require the trusted VM console. Never restore power authorization from a backup.</p>'
         + form(csrf, "backup", "", "Create backup", "", True)

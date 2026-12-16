@@ -17,7 +17,7 @@ digest = hashlib.sha256(raw).hexdigest()
 
 class BrowserThemeTests(unittest.TestCase):
     def setUp(self):
-        self.head = dict(version="1.0.4", commit=sha)
+        self.head = dict(version="1.0.5", commit=sha)
         self.run = dict(id=42, head_sha=sha, head_branch="main", event="push", status="completed",
                         conclusion="success", name="PVEUPS UI theme checks", path=".github/workflows/ui-theme.yml",
                         repository=dict(full_name="Ghost47Killer/localpve-ups"))
@@ -90,7 +90,7 @@ class BrowserThemeTests(unittest.TestCase):
             if path == "head":
                 calls += 1
                 if calls == 2:
-                    return json.dumps(dict(version="1.0.4",commit="b"*40)).encode()
+                    return json.dumps(dict(version="1.0.5",commit="b"*40)).encode()
             return self.fetch(path,limit)
         with self.assertRaisesRegex(ValueError,"Production pin changed"):
             verify(moving_fetch,self.phase)
@@ -156,7 +156,7 @@ class BrowserThemeTests(unittest.TestCase):
         self.assertNotIn('name="current"',html)
         self.assertNotIn('name="confirm"',html)
         self.assertIn('name="revision" value="r"',html)
-        app=w["browser_update_panel"]("csrf",{"revision":"r","browser_update":{"state":"ready","version":"1.0.4","commit":sha,"sequence":1,"candidate":sha+":1"}})
+        app=w["browser_update_panel"]("csrf",{"revision":"r","browser_update":{"state":"ready","version":"1.0.5","commit":sha,"sequence":1,"candidate":sha+":1"}})
         self.assertIn('name="current"',app)
         self.assertIn('name="confirm"',app)
         self.assertIn('name="candidate"',app)

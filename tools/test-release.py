@@ -106,7 +106,7 @@ class Release(unittest.TestCase):
 
     def test_browser_update_requires_password_revision_fresh_utility_and_fixed_service(self):
         import time
-        candidate = dict(state="ready", commit="a"*40, sequence=4, version="1.0.4", candidate="a"*40+":4")
+        candidate = dict(state="ready", commit="a"*40, sequence=4, version="1.0.5", candidate="a"*40+":4")
         self.stub(w, "browser_update_info", return_value=candidate)
         self.d["generation"] = "current"
         w.monitor_command.return_value = json.dumps(dict(generation="current", at=time.time(), readings={ups["ip"]: utility}))
@@ -1103,8 +1103,8 @@ class Release(unittest.TestCase):
         ]
         for name in files:
             (self.tmp / name).write_text("original")
-        for lineage in ("local-patched", "fresh", "earlier-v1", "previous-v1", "v1.0.2", "v1.0.3", "same-version"):
-            previous = {"earlier-v1": "1.0.0", "previous-v1": "1.0.1", "v1.0.2": "1.0.2", "v1.0.3": "1.0.3", "same-version": c.VERSION}.get(lineage, m.PREVIOUS)
+        for lineage in ("local-patched", "fresh", "earlier-v1", "previous-v1", "v1.0.2", "v1.0.3", "v1.0.4", "same-version"):
+            previous = {"earlier-v1": "1.0.0", "previous-v1": "1.0.1", "v1.0.2": "1.0.2", "v1.0.3": "1.0.3", "v1.0.4": "1.0.4", "same-version": c.VERSION}.get(lineage, m.PREVIOUS)
             (self.tmp / ".managed").write_text(previous)
             (self.tmp / "config.json").write_text(json.dumps(old))
             (self.tmp / "known_hosts").write_text("")

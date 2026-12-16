@@ -1,3 +1,5 @@
-# UPS Control v1.0.4 maintenance handoff
+# UPS Control v1.0.5 maintenance handoff
 
-Candidate only. Approved production remains v0.5.4. No live deployment. See [release gates](../docs/RELEASE.md), [milestones](../docs/PROJECT-ROADMAP.md) and [physical checks](../docs/VALIDATION.md). The owner approved v1.0.4 and [deferred physical checks](../docs/RELEASE.md#v104-decision). Remaining MS-06 checks and signing are still required. Keep PR #21 excluded. Preserve signed recovery, maintenance locks, shutdown evidence and disarmed migration. Prior audits and the [previous handoff](../archive/v1.0.3/ACTIVE-HANDOFF.md) are historical.
+PR #35 fixes sudo listing compatibility during enrollment and clarifies Legacy labels. Check the [live pin](../release-channel.json) for publication status. Follow the [standard or signed release rules](../docs/RELEASE.md) and [launcher migration guide](../docs/LOCAL-APPLIANCE.md). PR #21 remains separate.
+
+MS-06 installed, sustained and physical checks remain open. Prior v1.0.4 VM evidence applies only to that build. Keep protection off pending [validation](../docs/VALIDATION.md). Preserve signed recovery, maintenance locks, shutdown evidence and disarmed migration. See the [roadmap](../docs/PROJECT-ROADMAP.md) and [historical handoff](../archive/v1.0.3/ACTIVE-HANDOFF.md).

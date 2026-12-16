@@ -22,7 +22,7 @@ class SignedRelease(unittest.TestCase):
         self.private = self.root / "private.pem"
         self.openssl("genpkey", "-algorithm", "ED25519", "-out", str(self.private))
         self.openssl("pkey", "-in", str(self.private), "-pubout", "-out", str(self.key))
-        self.manifest = dict(schema=1, channel="production", version="1.0.4",
+        self.manifest = dict(schema=1, channel="production", version="1.0.5",
                              commit="a"*40, run_id=123, sequence=4, payloads={})
         for name in v.PAYLOADS:
             path = self.root / name

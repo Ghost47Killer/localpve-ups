@@ -44,7 +44,7 @@ PY
 # Keep this guard shared between the self-test and the actual update path.
 supports_target(){
     local i
-    (( $1 >= 0 && $1 <= 24 )) || return 1
+    (( $1 >= 0 && $1 <= 25 )) || return 1
     for (( i=20; i<=$1; i++ )); do
         [[ ${versions[i]:-} == "1.0.$((i-20))" ]] || return 1
     done
@@ -108,7 +108,13 @@ if [[ "${1:-}" == --self-test ]]; then
     supports_target 23 || die '1.0.3 migration unexpectedly blocked'
     [[ $(index_of 1.0.4) == 24 && $(first_migration 23 24) == 24 && $(first_migration 24 24) == 24 ]]
     supports_target 24 || die "1.0.4 migration unexpectedly blocked"
-    if supports_target 25; then die 'Unsupported future migration accepted'; fi
+    versions+=(1.0.5)
+    [[ $(index_of 1.0.5) == 25 && $(first_migration 24 25) == 25 && $(first_migration 25 25) == 25 ]]
+    supports_target 25 || die "1.0.5 migration unexpectedly blocked"
+    versions[24]=1.0.5
+    if supports_target 25; then die 'Missing 1.0.4 anchor accepted'; fi
+    versions[24]=1.0.4
+    if supports_target 26; then die 'Unsupported future migration accepted'; fi
     [[ $(first_migration 19 23) == 20 ]]
     [[ $(first_migration 22 23) == 23 ]]
     [[ $(first_migration 23 23) == 23 ]]
@@ -203,12 +209,12 @@ EOF
 CURL=(curl -q -4 --fail --silent --show-error --connect-timeout 10 --max-time 60 --proto '=https' --tlsv1.2 --noproxy '*' --resolve "api.github.com:443:$api" --resolve "raw.githubusercontent.com:443:$raw")
 if (( ui_only )); then
     echo '===== VERIFIED UI THEME UPDATE ====='
-    [[ $installed == 1.0.4 ]] || die 'Install the full UI-theme-capable v1.0.4 baseline first.'
+    [[ $installed == 1.0.5 ]] || die 'Install the full UI-theme-capable v1.0.5 baseline first.'
     "${CURL[@]}" "https://raw.githubusercontent.com/$REPO/main/release-channel.json" -o "$WORK/head.json"
     head=$(python3 -I - "$WORK/head.json" <<'PYUIHEAD'
 import json,re,sys
 d=json.load(open(sys.argv[1])); sha=d.get("commit","")
-if d.get("version")!="1.0.4" or not re.fullmatch(r"[0-9a-f]{40}",sha): sys.exit("Invalid main head.")
+if d.get("version")!="1.0.5" or not re.fullmatch(r"[0-9a-f]{40}",sha): sys.exit("Invalid main head.")
 print(sha)
 PYUIHEAD
 )
@@ -242,7 +248,7 @@ from pathlib import Path
 root=Path("/etc/pveups"); directory=Path("/etc/pveups-web")
 for name in (".receiver-maintenance.json",".update-recovery.json",".update-write-in-progress",".signed-release.json",".signed-provision.json",".removal"):
     if os.path.lexists(root/name): sys.exit("UI update blocked by maintenance or signed-only installation.")
-if (root/".managed").read_text().strip()!="1.0.4": sys.exit("Unexpected installed version.")
+if (root/".managed").read_text().strip()!="1.0.5": sys.exit("Unexpected installed version.")
 runtime=Path("/usr/local/libexec/pveups-web.py")
 st=runtime.lstat()
 if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_nlink!=1 or st.st_mode&0o022: sys.exit("Unsafe installed web runtime.")

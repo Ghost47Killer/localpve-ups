@@ -1,20 +1,26 @@
 # Production maintenance
 
-Main is canonical. Isolate changes in branches and PRs. Give each independently released fix or improvement a new version. Use v1.0.5, v1.0.6 and subsequent patches for fixes, v1.1.0 and subsequent minors for substantial compatible additions, and v2.0.0 or another major for incompatible changes. Unpublished attempts need no release. Never reuse a published version for changed code.
+## Standard publication
 
-1. Record changes in CHANGELOG.md, synchronize versions, run `python3 tools/checksums.py`, verify assembly and checksums and pass applicable regression gates. For this launcher require integrated backend regression and owner-reviewed acceptance before merge.
-2. Record the exact merged application SHA, successful main push regression run and UI checks. Complete the [MS-06](NEXT-AUDIT-CHECKPOINT.md) and [validation](VALIDATION.md) requirements for publication, applying only the physical testing exception below. Obtain separate owner approval before promotion. Earlier runs cannot authorize a new commit.
-3. Generate artifacts from that SHA. Follow [signed preparation](LOCAL-APPLIANCE.md) for owner-controlled signing. Obtain the required owner signature and verify checksums and signatures. Tag the application commit once. Publish release notes with its SHA and regression links.
-4. Publish the approved version, commit and run ID in release-channel.json in a separate main commit. Append 1.0.0 through 1.0.4 in order to the historical migrations for this transition. Refresh SHA256SUMS. Verify publication CI, tag, artifacts, production discovery and installation on a disposable controller. Record both SHAs. Keep protection off until explicitly reviewed.
+The owner may publish a standard release without a signing key after the software checks below pass. Standard installations trust GitHub, repository maintainers and the approved workflow. SHA-256 detects a changed download against its pinned inventory. It cannot independently authenticate a compromised repository.
 
-## Owner deferral of physical testing
+1. Use a new version for each release. Merge reviewed changes through a PR. Update the changelog, controller, dashboard, installation instructions and migration support together. Refresh pins with `python3 tools/checksums.py`. Verify deterministic assembly, the complete checksum inventory, migration order and signed-only refusal paths.
+2. Require successful PR regression and successful main push regression and UI checks on the exact application commit. Resolve software failures before publishing. Record the application SHA, regression run ID, owner approval and limitations in the release notes.
+3. Tag the exact application commit once. Attach its SHA256SUMS and installer and verify the published downloads. Publish the approved version, application SHA, run ID and ordered migration history in a separate main PR. Preserve every existing anchor. Refresh SHA256SUMS for the changed channel file. Never pin the publication commit itself.
+4. Verify publication CI, both commit IDs, the tag, fresh installer, PowerShell bootstrap and normal VM updater discovery. Earlier launchers with lower version limits require the [verified one-time replacement](LOCAL-APPLIANCE.md).
 
-The owner may approve publication before specific physical tests have run. This applies to real UPS readings and outages, physical host and guest shutdown, power restoration, and the hardware portion of extended reliability tests.
+## Signed-only installations
 
-Record the owner's decision in the release notes with the version, full application commit, outstanding checks, risks and follow-up owner. Mark each deferred check **NOT RUN — owner deferred**. Keep it open in the readiness matrix until measured results are recorded. A different commit requires its own decision. Failures and known release blockers cannot be reclassified as deferrals.
+Signature verification is mandatory for every signed installation. Follow [signed preparation and staging](LOCAL-APPLIANCE.md) with an owner-controlled Ed25519 key, exact CI receipt and increasing sequence. Publish signed metadata only after validating it against the approved application. When no matching signature exists, signed clients must remain on their trusted version. Never remove trust markers, relax rollback checks or substitute the standard launcher for signed staging. Browser application updates still require a verified signed bundle.
 
-Independent software acceptance, installed security and recovery checks, simulated scale and soak checks, exact-commit CI, checksums, owner-controlled signing and signature verification remain mandatory. Publication grants no permission to run live shutdown tests. Keep automatic protection off until the applicable physical checks pass and the operator explicitly reviews and enables it.
+## Deployment readiness
+
+[Independent and installed acceptance](NEXT-AUDIT-CHECKPOINT.md), recovery exercises, effective security checks, extended scale and soak measurements and [physical validation](VALIDATION.md) remain required before operational reliance on automatic protection. Track incomplete tests separately from standard publication. Never report an unperformed test as passed. Keep protection disabled until the applicable checks pass and the operator explicitly reviews and enables it. Publication does not authorize a shutdown test.
+
+## v1.0.5 decision
+
+The owner requested standard publication following PR #35. No signed bundle is planned for this release. Physical tests, installed v1.0.5 acceptance and long-duration testing remain open. Previous VM observations cover only v1.0.4. Verify real telemetry, guest and host shutdown sequencing, recovery and sustained operation before relying on this version.
 
 ### v1.0.4 decision
 
-The project owner approved publication of `6db8c398295d3a76e93c2e3c9e6384af5e202e6e` subject to the remaining requirements and accepted the risk of postponing the physical checks above. All are **NOT RUN — owner deferred** for this candidate. The owner will verify telemetry accuracy, actual shutdown ordering, recovery and sustained hardware behavior before relying on automatic protection.
+The owner deferred physical testing on candidate `6db8c398295d3a76e93c2e3c9e6384af5e202e6e`. It was never published. Preserve its test record separately from v1.0.5.

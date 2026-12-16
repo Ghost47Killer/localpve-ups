@@ -1,6 +1,6 @@
-# MS-06 acceptance checklist for UPS Control v1.0.4
+# MS-06 acceptance checklist for UPS Control v1.0.5
 
-**Pending.** See the [milestones](PROJECT-ROADMAP.md) and [historical remediation register](CODEX-REMEDIATION-V1.0.3.md). This checklist records release prerequisites, not a new development plan.
+**Pending.** See the [milestones](PROJECT-ROADMAP.md) and [historical remediation register](CODEX-REMEDIATION-V1.0.3.md). Use this checklist for deployment readiness. See [publication requirements](RELEASE.md).
 
 ## Independent acceptance procedure
 
@@ -15,9 +15,9 @@
 
 Use an isolated appliance and fake telemetry/transport with no production network access, plus separately authorized representative installed testing. Run a long-duration monitor soak with stable utility, recurring simulated outages, recovery, disarm/rearm, independent and coordinated topology, known delays and invalid samples. Include restarts during pending work and at quiescence; create representative large historical storage and near-capacity receiver ledger using controlled fixtures. Measure startup reconciliation duration (journal and dashboard), RSS, disk bytes and free inodes, poll latency, history query latency, pending counts and deduplication results. Record environment, exact commit, duration, sample count, maximum observed latency and any failure. Verify every completed/uncertain request remains non-replayed. Actual pass/fail thresholds for hardware performance must be agreed before testing; no unmeasured performance guarantee is asserted.
 
-## Release gates
+## Deployment readiness
 
-Publication requires independent P0 acceptance, full exact-head CI, installed R-03/R-04/R-05 checks, representative scale and soak evidence, and owner approval. Apply the [physical testing exception](RELEASE.md#owner-deferral-of-physical-testing) only to the specified hardware checks. No HA, Ceph, quorum override, ntfy or production signing key generation. Existing production remains unchanged.
+The [release policy](RELEASE.md) governs publication. Before relying on automatic protection, complete independent P0 acceptance, installed R-03/R-04/R-05 checks, representative scale and soak tests and physical validation. Preserve all findings and unresolved evidence.
 
 ## Recorded decision evidence
 
@@ -28,7 +28,7 @@ New automatic incidents retain a bounded, allowlisted decision-time observation 
 - Exercise 20 UPS devices, 10 Proxmox nodes and the full 14-day history target, with separate 32-node maximum-inventory stress coverage. Include transition-heavy data, per-device retention, bounded simulation forms, duplicate fields, inventory changes, CSV pagination and resource pressure.
 - Check the read-only monitoring API for token scope, stale data suppression, password-change revocation and rate limits. Compare vendor profile units, status mappings and failure indications with isolated hardware.
 - Exercise interrupted optional service removal, notification queue retention, receiver retirement competing with migration, trust provisioning, dual-signed rotation and restart recovery.
-- Record passed, failed, partial or unexecuted results against the [deployment readiness matrix](VALIDATION.md). Obtain independent review, measured installed acceptance and either physical results or a documented owner deferral, resolution of release blockers and explicit owner approval before promotion.
+- Record each passed, failed, partial or unexecuted result in the [deployment readiness matrix](VALIDATION.md). Resolve blockers and obtain operator approval before enabling automatic protection.
 
 This checklist does not authorize production changes, live power commands or production key generation.
 

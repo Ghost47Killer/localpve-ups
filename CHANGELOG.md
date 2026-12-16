@@ -1,9 +1,14 @@
 # Changelog
 
-## 1.0.4 — unpublished production candidate
+## 1.0.5 — standard release
+
+- Adds the v1.0.4 migration anchor and v1.0.5 repair. Earlier v1 installations need the [verified launcher replacement](docs/LOCAL-APPLIANCE.md#one-time-launcher-bootstrap-for-v100v104).
+- Standard publication uses owner approval, exact GitHub Actions checks and SHA-256. Signed-only installations still require an independently signed bundle. Physical validation remains open and protection defaults to off.
 
 - Fixes fresh Proxmox enrollment when sudo renders the expected unit argument with an escaped equals sign. Exact restricted permission verification and negative authorization checks remain mandatory; generated enrollment payloads use the same verifier.
 - Labels MD5 and DES as Legacy in SNMPv3 forms without changing stored protocol values or compatibility.
+
+## 1.0.4 — unpublished production candidate
 
 - Consolidates the integrated v1.0.3 work, including NUT monitoring, receiver lifecycle, incident replay and shutdown reliability updates.
 - Supports v0.5.4 and v1.0.0 through v1.0.3 migration plus v1.0.4 repair. Checks each v1 migration anchor and the pinned regression run ID. Rejects the legacy development option and restricts signed preparation, provisioning and verification to production.

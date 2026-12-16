@@ -11,7 +11,7 @@ f = runpy.run_path("updates/fetch-published-release.py")
 v = runpy.run_path("updates/verify-release.py")
 COMMIT, OLD, PUB, MAIN = "a"*40, "b"*40, "c"*40, "d"*40
 RUN = 42
-CURRENT = dict(schema=1, channel="production", version="1.0.3", commit=OLD, sequence=5)
+CURRENT = dict(schema=1, channel="production", version="1.0.4", commit=OLD, sequence=5)
 
 
 class Tests(unittest.TestCase):
@@ -42,13 +42,13 @@ class Tests(unittest.TestCase):
         self.urls={}
         self.calls=[]
         self.files={name: ("fixture "+name).encode() for name in v["PAYLOADS"]}
-        self.meta=dict(schema=1,channel="production",version="1.0.4",commit=COMMIT,run_id=RUN,sequence=6,
+        self.meta=dict(schema=1,channel="production",version="1.0.5",commit=COMMIT,run_id=RUN,sequence=6,
                        payloads={name:hashlib.sha256(raw).hexdigest() for name,raw in self.files.items()})
         for name,raw in self.files.items():
             self.urls[f["endpoint"]("payload",COMMIT,name)]=raw
         self.put_json("head",("signed-releases",),dict(ref="refs/heads/signed-releases",object={"sha":PUB}))
         self.put_json("head",("main",),dict(ref="refs/heads/main",object={"sha":COMMIT}))
-        self.put_json("pin",(COMMIT,),dict(version="1.0.4",commit=COMMIT,run_id=RUN))
+        self.put_json("pin",(COMMIT,),dict(version="1.0.5",commit=COMMIT,run_id=RUN))
         for old,new in ((COMMIT,MAIN),(OLD,COMMIT)):
             self.put_json("compare",(old,new),dict(status="ahead",base_commit={"sha":old},merge_base_commit={"sha":old}))
         self.ci=dict(id=RUN,head_sha=COMMIT,status="completed",conclusion="success",event="push",
@@ -66,7 +66,7 @@ class Tests(unittest.TestCase):
         return f["discover_candidate"](v,CURRENT,self.key,self.fetch)
     def test_complete_signed_candidate(self):
         self.put_json("head",("main",),dict(ref="refs/heads/main",object={"sha":MAIN}))
-        self.put_json("pin",(MAIN,),dict(version="1.0.4",commit=COMMIT,run_id=RUN))
+        self.put_json("pin",(MAIN,),dict(version="1.0.5",commit=COMMIT,run_id=RUN))
         meta,ci,files=self.discover()
         self.assertEqual(meta,self.meta)
         self.assertEqual(ci,self.ci)
@@ -95,7 +95,7 @@ class Tests(unittest.TestCase):
         self.put_json("runs",(COMMIT,),dict(workflow_runs=[self.ci,dict(self.ci,id=RUN+1,conclusion="failure")]))
         with self.assertRaises(RuntimeError): self.discover()
     def test_only_approved_payload_is_eligible(self):
-        self.put_json("pin",(MAIN,),dict(version="1.0.4",commit=MAIN,run_id=RUN))
+        self.put_json("pin",(MAIN,),dict(version="1.0.5",commit=MAIN,run_id=RUN))
         self.put_json("head",("main",),dict(ref="refs/heads/main",object={"sha":MAIN}))
         with self.assertRaisesRegex(ValueError, "Current main"):
             self.discover()

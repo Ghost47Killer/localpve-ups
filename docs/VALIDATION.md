@@ -1,6 +1,6 @@
-# Physical acceptance for v1.0.4
+# Physical acceptance for v1.0.5
 
-**Open.** The administrator performs these checks. Automated tests use inert transports. Prior operator evidence covers Eaton 5PX polling (including MD5/DES), SSH pinning, restricted checks, old receiver receipt and a previous fresh install. Those results do not establish graceful poweroff or v1.0.4 installation.
+**Open.** The administrator performs these checks. Automated tests use inert transports. Prior operator evidence covers Eaton 5PX polling (including MD5/DES), SSH pinning, restricted checks, old receiver receipt and a previous fresh install. Those results do not establish graceful poweroff or v1.0.5 installation.
 
 ## Before using real equipment
 
@@ -8,7 +8,7 @@
 - [ ] Install on a fresh Debian 13 VM. Confirm SSH remains reachable from a second authorized session, HTTPS 8443 responds and the TLS fingerprint matches. Verify unauthorized clients are blocked.
 - [ ] Check multiple networks, management interface, source routes, firewall persistence, default-deny egress and service identities. Disable and re-enable management SSH from the website with a console open.
 - [ ] Add the UPS, test its read-only profile, verify real charge, runtime, source, input/output voltage and load. Check automatic startup, reboot recovery, an unreachable device, telemetry expiry and an intentional monitoring stop across saves and reboot. Resume monitoring.
-- [ ] Upgrade disposable v1.0.0, v1.0.1, v1.0.2 and v1.0.3 VMs to v1.0.4 with the verified launcher bootstrap, then run the ordinary updater and check-only mode again. Check revision, launcher, service status, monitoring and preserved settings. Confirm protection remains off after migration.
+- [ ] Upgrade disposable v1.0.0, v1.0.1, v1.0.2, v1.0.3 and v1.0.4 VMs to v1.0.5 with the verified launcher bootstrap, then run the ordinary updater and check-only mode again. Check revision, launcher, service status, monitoring and preserved settings. Confirm protection remains off after migration.
 - [ ] On disposable VM copies, compare the locally patched and consolidated 0.5.4 upgrades. Confirm credentials, pins, TLS, firewall, network, history and backups survive. Verify restoration after a failed update and removal of temporary egress rules.
 
 ## Actual shutdown on the disposable R620
@@ -71,11 +71,11 @@ The controller can label a bounded receiver response as busy, uncertain, refused
 ## Consolidated next audit
 Use [NEXT-AUDIT-CHECKPOINT.md](NEXT-AUDIT-CHECKPOINT.md) for the finding-by-finding independent review and soak protocol. See [UPS-RUNTIME-COMPATIBILITY.md](UPS-RUNTIME-COMPATIBILITY.md) for the implemented telemetry contract and unverified hardware matrix. Code availability, exact-head CI, independent audit and installed-system acceptance are separate evidence categories.
 
-## v1.0.4 deployment readiness matrix
+## v1.0.5 deployment readiness matrix
 
 Do not count fixture success as installed acceptance. Record exact commit, environment, measured result, evidence location and PASS/FAIL/NOT RUN for each gate. Use disposable isolated VMs and stubbed power dispatch unless the owner explicitly authorizes a physical shutdown test. Keep production protection, release channel and keys untouched during review.
 
-For v1.0.4 the [owner decision](RELEASE.md#v104-decision) leaves real UPS telemetry and outage tests, physical guest and host shutdown, power restoration and hardware soak **NOT RUN — owner deferred**. Keep the checkboxes open. The [release policy](RELEASE.md#owner-deferral-of-physical-testing) governs publication. Complete the applicable physical checks before enabling automatic protection.
+Follow the [release policy](RELEASE.md) for standard publication. Prior candidate results do not establish installed or physical acceptance for v1.0.5. Complete the applicable checks before enabling automatic protection.
 
 | Gate | Evidence to record |
 | --- | --- |
@@ -87,6 +87,6 @@ For v1.0.4 the [owner decision](RELEASE.md#v104-decision) leaves real UPS teleme
 | Updates | Initial trust setup interruption/resume, signed staging and expiry, exact CI receipt, wrong key/sequence rejection, interrupted migration/boot recovery, firewall and service readback. |
 | Recovery | Redacted policy export, apply, rollback via same review flow, current trust preserved, stale digest/changed inventory refused, monitor remains stopped, reverify and explicitly rearm only after approval. |
 | Security | Effective systemd, SSH, sudo, TLS, nftables, account and path checks, negative privilege tests, no credential leaks. |
-| Release | Independent Codex finding-by-finding acceptance, scale acceptance, physical results or a documented owner deferral, reviewed exact main CI, owner-controlled signature and separate production promotion approval. |
+| Release | Owner approval, successful exact main regression and UI checks, verified SHA-256 inventory and migration order. Signed distribution additionally requires the owner signature and verified staging. |
 
 No actual installed or 14-day wall-clock soak result is recorded. Synthetic datasets demonstrate capacity, not uninterrupted production operation. Record poll/write/query latency, queue drops, WAL and DB bytes, RSS, evidence growth and per-device coverage; investigate every missed critical poll or unexpected dispatch. Do not relax deadline or evidence safeguards to obtain a pass.

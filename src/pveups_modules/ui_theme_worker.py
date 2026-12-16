@@ -77,8 +77,8 @@ def ui_update_guard():
                  ".signed-release.json", ".signed-provision.json", ".removal"):
         if os.path.lexists(c.CFG / name):
             fail("Theme download blocked by maintenance or signed-only installation.")
-    if ui_update_read(c.CFG / ".managed", 128).strip() != b"1.0.4" or not firewall_ok():
-        fail("Require the v1.0.4 production baseline and active managed firewall.")
+    if ui_update_read(c.CFG / ".managed", 128).strip() != b"1.0.5" or not firewall_ok():
+        fail("Require the v1.0.5 production baseline and active managed firewall.")
     st = WCFG.lstat()
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
         fail("Unsafe web configuration directory.")
@@ -291,7 +291,7 @@ def ui_update_download(user, addresses, path, limit, child=ui_update_child):
 def ui_update_verified(fetch, phase):
     head = json.loads(fetch("head", 8192))
     sha = head.get("commit", "")
-    if head.get("version") != "1.0.4" or not re.fullmatch(r"[0-9a-f]{40}", sha):
+    if head.get("version") != "1.0.5" or not re.fullmatch(r"[0-9a-f]{40}", sha):
         fail("Invalid main revision.")
     phase("downloading", available=sha)
     runs = [r for r in json.loads(fetch("runs:" + sha, 512 * 1024)).get("workflow_runs", [])
