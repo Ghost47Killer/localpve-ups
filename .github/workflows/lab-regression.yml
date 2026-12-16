@@ -90,6 +90,8 @@ jobs:
           python3 tools/test-browser-update.py
           python3 tools/test-signed-update-recovery.py
           python3 tools/test-controller-effective.py
+      - name: Test automatic production publication gates
+        run: python3 tools/test-auto-publish.py
       - name: Verify release updater launcher
         if: ${{ steps.scope.outputs.scope == 'full' }}
         run: |
