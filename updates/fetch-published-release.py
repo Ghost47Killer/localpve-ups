@@ -29,6 +29,8 @@ PAYLOADS = frozenset(("src/pveups.py", "src/pveups-web.py",
 
 
 def endpoint(kind, *parts):
+    if kind == "pin" and len(parts) == 1 and re.fullmatch(SHA, parts[0]):
+        return RAW + parts[0] + "/release-channel.json"
     if kind == "head" and len(parts) == 1 and parts[0] in ("main", PUBLICATION_REF):
         return API + "git/ref/heads/" + parts[0]
     if kind == "compare" and len(parts) == 2 and all(re.fullmatch(SHA, p) for p in parts):
@@ -38,7 +40,7 @@ def endpoint(kind, *parts):
     if kind == "runs" and len(parts) == 1 and re.fullmatch(SHA, parts[0]):
         return API + "actions/workflows/lab-regression.yml/runs?branch=main&event=push&head_sha=" + parts[0] + "&per_page=20"
     if (kind == "manifest" and len(parts) == 3 and re.fullmatch(SHA, parts[0])
-            and parts[1] in ("development", "production")
+            and parts[1] in ("production",)
             and parts[2] in ("release-manifest.json", "release-manifest.sig")):
         return RAW + "/".join(parts)
     if kind == "payload" and len(parts) == 2 and re.fullmatch(SHA, parts[0]) and parts[1] in PAYLOADS:
@@ -75,7 +77,7 @@ def workstation_fetch(url, limit):
 def identity(current):
     if (not isinstance(current, dict) or set(current) != {"schema", "channel", "version", "commit", "sequence"}
             or type(current["schema"]) is not int or current["schema"] != 1
-            or current["channel"] not in ("development", "production")
+            or current["channel"] not in ("production",)
             or not isinstance(current["version"], str) or not re.fullmatch(VERSION, current["version"])
             or not isinstance(current["commit"], str) or not re.fullmatch(SHA, current["commit"])
             or type(current["sequence"]) is not int or not 0 <= current["sequence"] < 2**63):
@@ -137,8 +139,11 @@ def discover_candidate(verifier, current, public_key, fetch, progress=lambda _: 
     if version_tuple(meta["version"]) < version_tuple(current["version"]):
         raise ValueError("Refusing a signed version downgrade.")
     main = head("main")
-    if commit != main:
-        raise ValueError("Current main has no matching owner-signed release. Do not install an older candidate.")
+    pin = obj("pin", main)
+    if (pin.get("commit") != commit or pin.get("version") != meta["version"]
+            or type(pin.get("run_id")) is not int or pin["run_id"] != run):
+        raise ValueError("Current main production pin does not match signed release.")
+    ancestor(commit, main)
     ancestor(current["commit"], commit)
     ci = obj("ci", str(run))
     verifier["verify_ci_record"](ci, commit, run)
@@ -159,7 +164,7 @@ def discover_candidate(verifier, current, public_key, fetch, progress=lambda _: 
         if hashlib.sha256(raw).hexdigest() != meta["payloads"][name]:
             raise ValueError("Signed release payload hash mismatch.")
         files[name] = raw
-    if head("main") != commit:
+    if head("main") != main:
         raise ValueError("Main changed during release verification. Retry.")
     progress("verified")
     return meta, ci, files

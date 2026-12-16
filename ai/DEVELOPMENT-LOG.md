@@ -2,6 +2,10 @@
 
 For current work see the [active handoff](ACTIVE-HANDOFF.md). Branch names, release status and pending work below describe earlier checkpoints.
 
+## v1.0.4 transition
+
+See the [candidate changes](../CHANGELOG.md) and [maintenance handoff](ACTIVE-HANDOFF.md). Previous entries are historical.
+
 ## v1.0.2 handoff
 
 ### Status at that checkpoint

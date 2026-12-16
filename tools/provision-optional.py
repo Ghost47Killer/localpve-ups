@@ -283,7 +283,7 @@ def notification_remove(core):
 
 
 def trust_state(channel, version, commit, sequence):
-    if channel not in ("development", "production"):
+    if channel not in ("production",):
         raise RuntimeError("Invalid release channel.")
     if not re.fullmatch(r"[1-9][0-9]{0,3}\.[0-9]{1,4}\.[0-9]{1,4}", version):
         raise RuntimeError("Browser maintenance requires a supported v1 installation.")
@@ -546,7 +546,7 @@ def main():
     upgrade.add_argument("--confirm-reviewed-bootstrap",action="store_true",required=True)
     browser = actions.add_parser("browser-update")
     browser.add_argument("public_key", type=Path)
-    browser.add_argument("--channel", choices=("development", "production"), required=True)
+    browser.add_argument("--channel", choices=("production",), required=True)
     browser.add_argument("--sequence", type=int, required=True)
     browser.add_argument("--resume", action="store_true", help="Resume only the identical interrupted initial plan.")
     args = parser.parse_args()

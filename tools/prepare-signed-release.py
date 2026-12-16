@@ -91,7 +91,7 @@ def main():
     parser.add_argument("--commit", required=True)
     parser.add_argument("--run-id", required=True, type=int)
     parser.add_argument("--sequence", required=True, type=int)
-    parser.add_argument("--channel", required=True, choices=("development", "production"))
+    parser.add_argument("--channel", required=True, choices=("production",))
     parser.add_argument("--ci-record", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()

@@ -1,4 +1,4 @@
-# Fixed, development-only browser theme worker. No remote executable payloads.
+# Fixed, production browser theme worker. No remote executable payloads.
 UI_FETCH_USER = "pveups-ui-fetch"
 UI_FETCH_UNIT = "pveups-ui-theme-update.service"
 UI_FETCH_TAG = "pveups-ui-theme-fetch-v1"
@@ -6,7 +6,7 @@ UI_FETCH_SETS = {"ui_theme_dns", "ui_theme_https"}
 UI_FETCH_PENDING = {"queued", "checking", "downloading", "verifying", "backing_up", "installing", "validating", "rolling_back"}
 UI_FETCH_STATES = UI_FETCH_PENDING | {"idle", "applied", "unchanged", "rolled_back", "failed"}
 UI_FETCH_UNIT_TEXT = """[Unit]
-Description=UPS Control development theme update
+Description=UPS Control production theme update
 After=network-online.target pveups-firewall.service
 [Service]
 Type=oneshot
@@ -77,8 +77,8 @@ def ui_update_guard():
                  ".signed-release.json", ".signed-provision.json", ".removal"):
         if os.path.lexists(c.CFG / name):
             fail("Theme download blocked by maintenance or signed-only installation.")
-    if ui_update_read(c.CFG / ".managed", 128).strip() != b"1.0.3" or not firewall_ok():
-        fail("Require the v1.0.3 development baseline and active managed firewall.")
+    if ui_update_read(c.CFG / ".managed", 128).strip() != b"1.0.4" or not firewall_ok():
+        fail("Require the v1.0.4 production baseline and active managed firewall.")
     st = WCFG.lstat()
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
         fail("Unsafe web configuration directory.")
@@ -270,7 +270,7 @@ def ui_update_download(user, addresses, path, limit, child=ui_update_child):
     api = "https://api.github.com/repos/Ghost47Killer/localpve-ups/"
     raw = "https://raw.githubusercontent.com/Ghost47Killer/localpve-ups/"
     if path == "head":
-        url = api + "git/ref/heads/main"
+        url = raw + "main/release-channel.json"
     elif re.fullmatch(r"runs:[0-9a-f]{40}", path):
         url = api + "actions/workflows/ui-theme.yml/runs?branch=main&event=push&head_sha=" + path[5:] + "&per_page=20"
     elif re.fullmatch(r"[0-9a-f]{40}/ui/theme\.(?:json|sha256)", path):
@@ -290,8 +290,8 @@ def ui_update_download(user, addresses, path, limit, child=ui_update_child):
 
 def ui_update_verified(fetch, phase):
     head = json.loads(fetch("head", 8192))
-    sha = head.get("object", {}).get("sha", "")
-    if head.get("ref") != "refs/heads/main" or not re.fullmatch(r"[0-9a-f]{40}", sha):
+    sha = head.get("commit", "")
+    if head.get("version") != "1.0.4" or not re.fullmatch(r"[0-9a-f]{40}", sha):
         fail("Invalid main revision.")
     phase("downloading", available=sha)
     runs = [r for r in json.loads(fetch("runs:" + sha, 512 * 1024)).get("workflow_runs", [])
@@ -312,8 +312,8 @@ def ui_update_verified(fetch, phase):
         fail("UI payload checksum mismatch.")
     ui_theme_css(raw)
     latest = json.loads(fetch("head", 8192))
-    if latest.get("ref") != "refs/heads/main" or latest.get("object", {}).get("sha") != sha:
-        fail("Main changed while checking for UI updates. Retry.")
+    if latest != head:
+        fail("Production pin changed while checking for UI updates. Retry.")
     return sha, digest, raw, r["id"]
 
 

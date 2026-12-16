@@ -99,7 +99,7 @@ def installed():
     state = read_json(CFG / ".signed-release.json")
     if (not isinstance(state, dict) or set(state) != {"schema", "channel", "version", "commit", "sequence"}
             or type(state["schema"]) is not int or state["schema"] != 1
-            or state["channel"] not in ("development", "production")
+            or state["channel"] not in ("production",)
             or not isinstance(version, str) or not re.fullmatch(r"[1-9][0-9]{0,3}\.[0-9]{1,4}\.[0-9]{1,4}", version)
             or not re.fullmatch(r"[0-9a-f]{40}", commit)
             or state["version"] != version or state["commit"] != commit

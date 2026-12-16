@@ -30,10 +30,10 @@ class ProvisionTests(unittest.TestCase):
             p.egress_entries(a, dests, {"192.0.2.50"})
 
     def test_trust_baseline_rejects_invalid_state(self):
-        self.assertEqual(p.trust_state("development", "1.0.2", "a"*40, 3)["sequence"], 3)
-        for args in (("bad", "1.0.2", "a"*40, 3), ("development", "0.5.4", "a"*40, 3),
-                     ("development", "1.0.2", "bad", 3), ("development", "1.0.2", "a"*40, -1),
-                     ("development", "1.0.2", "a"*40, True)):
+        self.assertEqual(p.trust_state("production", "1.0.2", "a"*40, 3)["sequence"], 3)
+        for args in (("bad", "1.0.2", "a"*40, 3), ("production", "0.5.4", "a"*40, 3),
+                     ("production", "1.0.2", "bad", 3), ("production", "1.0.2", "a"*40, -1),
+                     ("production", "1.0.2", "a"*40, True)):
             with self.subTest(args=args), self.assertRaises(RuntimeError):
                 p.trust_state(*args)
 
@@ -58,7 +58,7 @@ class ProvisionTests(unittest.TestCase):
             files={cfg/".signed-release.json":(b"baseline",0o600),
                    cfg/"update-signing-public.pem":(b"public",0o600),
                    unit:(b"unit",0o644)}
-            baseline=p.trust_state("development","1.0.3","a"*40,3)
+            baseline=p.trust_state("production","1.0.4","a"*40,3)
             core=Mock()
             def put(path,value,mode):
                 path.write_text(value)

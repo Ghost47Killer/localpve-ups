@@ -1,6 +1,6 @@
-# Optional services — development candidate
+# Optional services — release candidate
 
-**Development only.** These procedures apply to v1.0.3 on main. The approved production channel remains v0.5.4. Complete exact-head regression, independent security review and disposable Debian 13 VM acceptance first.
+**Unpublished.** These procedures apply to v1.0.4 on main. The approved production channel remains v0.5.4. Complete exact-head regression, independent security review and disposable Debian 13 VM acceptance first.
 
 ## Security boundary
 
@@ -68,7 +68,7 @@ Both commands require disarmed protection and shared maintenance locks. A failed
 The release owner must independently control an Ed25519 signing key. Only the public PEM belongs on the controller. Do not store the private key in the repository, browser, notification config, or controller. Establish the installed version, commit and owner-approved baseline sequence through trusted console review.
 
 ```sh
-sudo python3 -I tools/provision-optional.py browser-update /absolute/path/to/owner-public.pem --channel development --sequence OWNER_APPROVED_SEQUENCE
+sudo python3 -I tools/provision-optional.py browser-update /absolute/path/to/owner-public.pem --channel production --sequence OWNER_APPROVED_SEQUENCE
 ```
 
 The sequence argument is a placeholder, not a suggested baseline. The provisioner refuses existing trust state; key rotation/reset needs a separate reviewed procedure. It does not generate a key or fetch releases.
@@ -148,4 +148,4 @@ The owner creates a JSON rotation manifest with exactly `schema` (1), `kind` (`p
 
 ### Published signed application candidates (candidate discovery)
 
-The fixed publication contract is the separate `signed-releases` branch, with only `development/release-manifest.json`, `development/release-manifest.sig` (or the corresponding `production/` pair). The owner publishes the exact offline-signed manifest and raw signature; no private key is committed. The downloader resolves the publication branch to an immutable commit, verifies the signature against the previously provisioned public key, checks channel, increasing sequence, version and ancestry from installed release to candidate to main, independently checks the signed CI run and latest exact push regression, then retrieves only the four signed payloads from the immutable source commit. It does not execute them. A trusted network-enabled workstation can use `python3 -I updates/fetch-published-release.py --installed-identity /path/to/installed-signed-identity.json --public-key /path/to/owner-public.pem --output /new/private/candidate`. Use the exact installed signed identity (not a guessed sequence); the CLI refuses root and does not install. The output includes the independently fetched CI receipt for the existing trusted console staging process. No publication branch, signing key, signed release or automatic application activation is created by this code. The next tranche must wire the injectable downloader to a restricted dashboard staging service and preserve independent signed authorization. The existing Update Application button still installs only a verified staged release.
+The fixed publication contract is the separate `signed-releases` branch, with only `production/release-manifest.json`, `production/release-manifest.sig`. The owner publishes the exact offline-signed manifest and raw signature; no private key is committed. The downloader resolves the publication branch to an immutable commit, verifies the signature against the previously provisioned public key, checks channel, increasing sequence, version and ancestry from installed release to candidate to main, independently checks the signed CI run and latest exact push regression, then retrieves only the four signed payloads from the immutable source commit. It does not execute them. A trusted network-enabled workstation can use `python3 -I updates/fetch-published-release.py --installed-identity /path/to/installed-signed-identity.json --public-key /path/to/owner-public.pem --output /new/private/candidate`. Use the exact installed signed identity (not a guessed sequence); the CLI refuses root and does not install. The output includes the independently fetched CI receipt for the existing trusted console staging process. No publication branch, signing key, signed release or automatic application activation is created by this code. The existing Update Application button still installs only a verified staged release.

@@ -43,7 +43,12 @@ PY
 }
 # Keep this guard shared between the self-test and the actual update path.
 supports_target(){
-    (( $1 >= 0 && $1 <= 23 ))
+    local i
+    (( $1 >= 0 && $1 <= 24 )) || return 1
+    for (( i=20; i<=$1; i++ )); do
+        [[ ${versions[i]:-} == "1.0.$((i-20))" ]] || return 1
+    done
+    return 0
 }
 first_migration(){
     local current=$1 target=$2
@@ -60,7 +65,7 @@ parse_options(){
     ui_only=0
     for option in "$@"; do
         case "$option" in
-            --production|--development) ;; # Compatibility with existing invocations.
+            --production) ;; # Compatibility with existing invocations.
             --check) check_only=1 ;;
             --ui) ui_only=1 ;;
             --repair) ;;
@@ -69,7 +74,8 @@ parse_options(){
     done
 }
 if [[ "${1:-}" == --self-test ]]; then
-    parse_options --development --check
+    if (parse_options --development --check) 2>/dev/null; then die "Legacy channel accepted"; fi
+    parse_options --check
     [[ $check_only == 1 && $ui_only == 0 ]]
     parse_options --production --ui
     [[ $check_only == 0 && $ui_only == 1 ]]
@@ -94,9 +100,15 @@ if [[ "${1:-}" == --self-test ]]; then
     [[ $(first_migration 20 22) == 21 ]]
     [[ $(first_migration 21 22) == 22 ]]
     [[ $(first_migration 22 22) == 22 ]]
+    versions+=(1.0.0 1.0.1 1.0.2 1.0.4)
+    if supports_target 23; then die 'Missing migration anchor accepted'; fi
+    versions[23]=1.0.3
+    versions+=(1.0.4)
     supports_target 22 || die '1.0.2 migration unexpectedly blocked'
     supports_target 23 || die '1.0.3 migration unexpectedly blocked'
-    if supports_target 24; then die 'Unsupported future migration accepted'; fi
+    [[ $(index_of 1.0.4) == 24 && $(first_migration 23 24) == 24 && $(first_migration 24 24) == 24 ]]
+    supports_target 24 || die "1.0.4 migration unexpectedly blocked"
+    if supports_target 25; then die 'Unsupported future migration accepted'; fi
     [[ $(first_migration 19 23) == 20 ]]
     [[ $(first_migration 22 23) == 23 ]]
     [[ $(first_migration 23 23) == 23 ]]
@@ -191,12 +203,12 @@ EOF
 CURL=(curl -q -4 --fail --silent --show-error --connect-timeout 10 --max-time 60 --proto '=https' --tlsv1.2 --noproxy '*' --resolve "api.github.com:443:$api" --resolve "raw.githubusercontent.com:443:$raw")
 if (( ui_only )); then
     echo '===== VERIFIED UI THEME UPDATE ====='
-    [[ $installed == 1.0.3 ]] || die 'Install the full UI-theme-capable v1.0.3 baseline first.'
-    "${CURL[@]}" "https://api.github.com/repos/$REPO/git/ref/heads/main" -o "$WORK/head.json"
+    [[ $installed == 1.0.4 ]] || die 'Install the full UI-theme-capable v1.0.4 baseline first.'
+    "${CURL[@]}" "https://raw.githubusercontent.com/$REPO/main/release-channel.json" -o "$WORK/head.json"
     head=$(python3 -I - "$WORK/head.json" <<'PYUIHEAD'
 import json,re,sys
-d=json.load(open(sys.argv[1])); sha=d.get("object",{}).get("sha","")
-if d.get("ref")!="refs/heads/main" or not re.fullmatch(r"[0-9a-f]{40}",sha): sys.exit("Invalid main head.")
+d=json.load(open(sys.argv[1])); sha=d.get("commit","")
+if d.get("version")!="1.0.4" or not re.fullmatch(r"[0-9a-f]{40}",sha): sys.exit("Invalid main head.")
 print(sha)
 PYUIHEAD
 )
@@ -230,7 +242,7 @@ from pathlib import Path
 root=Path("/etc/pveups"); directory=Path("/etc/pveups-web")
 for name in (".receiver-maintenance.json",".update-recovery.json",".update-write-in-progress",".signed-release.json",".signed-provision.json",".removal"):
     if os.path.lexists(root/name): sys.exit("UI update blocked by maintenance or signed-only installation.")
-if (root/".managed").read_text().strip()!="1.0.3": sys.exit("Unexpected installed version.")
+if (root/".managed").read_text().strip()!="1.0.4": sys.exit("Unexpected installed version.")
 runtime=Path("/usr/local/libexec/pveups-web.py")
 st=runtime.lstat()
 if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_nlink!=1 or st.st_mode&0o022: sys.exit("Unsafe installed web runtime.")
@@ -279,10 +291,10 @@ current=$(index_of "${installed%-local-lab-web}") || die "Unsupported installed 
 target=$(index_of "${release[0]}") || die 'Unknown channel target.'
 commit="${release[1]}"; run="${release[2]}"
 "${CURL[@]}" "https://api.github.com/repos/$REPO/actions/runs/$run" -o "$WORK/ci.json"
-python3 - "$WORK/ci.json" "$commit" <<'PY'
+python3 -I - "$WORK/ci.json" "$commit" "$run" <<'PY'
 import json,sys
 d=json.load(open(sys.argv[1]))
-if not (d.get('head_sha')==sys.argv[2] and d.get('conclusion')=='success' and d.get('status')=='completed' and d.get('name') in ('Lab regression checks','PVEUPS regression checks') and d.get('event')=='push' and d.get('head_branch')=='main' and d.get('path')=='.github/workflows/lab-regression.yml' and d.get('repository',{}).get('full_name')=='Ghost47Killer/localpve-ups'):
+if not (d.get('id')==int(sys.argv[3]) and d.get('head_sha')==sys.argv[2] and d.get('conclusion')=='success' and d.get('status')=='completed' and d.get('name') in ('Lab regression checks','PVEUPS regression checks') and d.get('event')=='push' and d.get('head_branch')=='main' and d.get('path')=='.github/workflows/lab-regression.yml' and d.get('repository',{}).get('full_name')=='Ghost47Killer/localpve-ups'):
     sys.exit('Release CI has not passed for this exact commit.')
 PY
 echo "[PASS] Verified release: ${release[0]} ($commit)"

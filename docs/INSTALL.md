@@ -1,10 +1,10 @@
-# Installing UPS Control v1.0.3 (release candidate)
+# Installing UPS Control v1.0.4 (release candidate)
 
 ## Fresh installation — copy and paste
 
 Use a fresh dedicated Debian 13 VM or physical PC with a normal sudo administrator, trusted console and temporary internet access. Do not use a Proxmox host or container. Take a snapshot or backup first. A physical PC requires an additional DEDICATED confirmation in the installer.
 
-The following block selects the exact current main commit, requires its successful push regression, obtains its installer and SHA-256 manifest from that same immutable revision, and runs the verified installer. This trusts GitHub and repository maintainers; it is not an independent signature.
+The following block selects the approved v1.0.4 commit after publication, requires its successful push regression, obtains its installer and SHA-256 manifest from that same immutable revision, and runs the verified installer. This trusts GitHub and repository maintainers; it is not an independent signature.
 
 ```bash
 clear
@@ -25,20 +25,22 @@ clear
     WORK=$(mktemp -d)
     trap 'rm -rf -- "$WORK"' EXIT
     curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 60 \
-        "https://api.github.com/repos/$REPO/git/ref/heads/main" -o "$WORK/head.json"
-    PVEUPS_COMMIT=$(python3 -I - "$WORK/head.json" <<'PY'
+        "https://raw.githubusercontent.com/$REPO/main/release-channel.json" -o "$WORK/head.json"
+    identity=$(python3 -I - "$WORK/head.json" <<'PY'
 import json,re,sys
 d=json.load(open(sys.argv[1]))
-s=d.get("object",{}).get("sha","")
-if d.get("ref")!="refs/heads/main" or not re.fullmatch(r"[a-f0-9]{40}",s):
-    sys.exit("Invalid main revision")
-print(s)
+s=d.get("commit","")
+if d.get("version")!="1.0.4" or not re.fullmatch(r"[a-f0-9]{40}",s):
+    sys.exit("No approved v1.0.4 release")
+if type(d.get("run_id")) is not int or d["run_id"] <= 0: sys.exit("Invalid regression run")
+print(s,d["run_id"])
 PY
 )
+    read -r PVEUPS_COMMIT run_id <<< "$identity"
     export PVEUPS_COMMIT
     curl -q -fsS --proto '=https' --connect-timeout 10 --max-time 60 \
         "https://api.github.com/repos/$REPO/actions/workflows/lab-regression.yml/runs?branch=main&event=push&head_sha=$PVEUPS_COMMIT&per_page=20" -o "$WORK/ci.json"
-    python3 -I - "$WORK/ci.json" "$PVEUPS_COMMIT" "$REPO" <<'PY'
+    python3 -I - "$WORK/ci.json" "$PVEUPS_COMMIT" "$REPO" "$run_id" <<'PY'
 import json,sys
 d=json.load(open(sys.argv[1]))
 runs=[r for r in d.get("workflow_runs",[]) if r.get("head_sha")==sys.argv[2]
@@ -46,7 +48,7 @@ runs=[r for r in d.get("workflow_runs",[]) if r.get("head_sha")==sys.argv[2]
 if not runs:
     sys.exit("No exact-main regression. Installation stopped.")
 r=max(runs,key=lambda r:r["id"])
-if not (r.get("repository",{}).get("full_name")==sys.argv[3]
+if not (r.get("id")==int(sys.argv[4]) and r.get("repository",{}).get("full_name")==sys.argv[3]
         and r.get("path")==".github/workflows/lab-regression.yml"
         and r.get("status")=="completed" and r.get("conclusion")=="success"):
     sys.exit("Exact-main regression not successful. Installation stopped.")
@@ -74,7 +76,7 @@ Open the printed HTTPS URL on port 8443 and compare the certificate SHA-256 fing
 
 ### Check the installed candidate
 
-The fresh installer installs v1.0.3 directly and configures the single Production updater without a channel preference file. It does not install 0.5.4 first or silently retain an incompatible home-directory launcher. Protection starts off. The production channel remains unchanged.
+The fresh installer installs v1.0.4 directly and configures the single Production updater without a channel preference file. It does not install 0.5.4 first or silently retain an incompatible home-directory launcher. Protection starts off. The production channel remains unchanged.
 
 From the normal controller administrator account, with console access and protection off:
 
@@ -87,7 +89,7 @@ The updater refuses pending/failed exact-main CI. Check the resulting revision a
 
 ### Dedicated physical controller
 
-The same verified installer supports a dedicated Debian 13 physical PC with explicit local confirmation. Alternatively transfer an exact passing current-main source checkout privately, verify its SHA256SUMS and run `bash pveups-install.sh install` as the normal sudo administrator. Never run the controller installer on Proxmox or inside an LXC. Keep the controller, UPS management interfaces and switches powered until shutdown completes.
+The same verified installer supports a dedicated Debian 13 physical PC with explicit local confirmation. Alternatively transfer the approved, CI-verified v1.0.4 source checkout privately, verify its SHA256SUMS and run `bash pveups-install.sh install` as the normal sudo administrator. Never run the controller installer on Proxmox or inside an LXC. Keep the controller, UPS management interfaces and switches powered until shutdown completes.
 
 ### Management access
 
