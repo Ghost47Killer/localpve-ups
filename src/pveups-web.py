@@ -211,8 +211,28 @@ def ui_protection_targets(s):
             or n.get("cluster") in active_groups]
 
 
-def missing(s):
+def observed_receiver_checks(s):
+    """Advisory evidence only. Never use a monitor report as authorization."""
+    if not s.get("monitor",True) or not s.get("revision"):
+        return {}
+    telemetry = s.get("telemetry")
+    health = telemetry.get("health") if isinstance(telemetry,dict) else None
+    if not isinstance(health,dict) or health.get("revision") != s["revision"]:
+        return {}
+    at = health.get("at")
+    interval = s.get("policy",{}).get("health_interval",3600)
+    nodes = health.get("nodes")
+    if (type(at) not in (int,float) or type(interval) is not int or not 900<=interval<=86400
+            or not 0<=time.time()-at<=interval+120 or not isinstance(nodes,dict)
+            or set(nodes)!={n["ip"] for n in s["nodes"]}
+            or any(not isinstance(status,str) or status not in ("live","legacy","unverified") for status in nodes.values())):
+        return {}
+    return nodes
+
+
+def missing(s, *, defer_receiver=False):
     issues = []
+    observed = observed_receiver_checks(s)
     if not s["ups"]:
         issues.append("Add a UPS.")
     if any(u.get("driver")=="nut" for u in s["ups"]):
@@ -225,10 +245,12 @@ def missing(s):
     for n in targets:
         if not n["pinned"]:
             issues.append(n["name"] + " — pin the host key.")
-        elif n.get("receiver") == "legacy":
-            issues.append(n["name"] + " — disconnect the old receiver and re-enroll.")
-        elif n.get("receiver") != "live":
-            issues.append(n["name"] + " — verify restricted SSH and shutdown capability.")
+        elif not defer_receiver:
+            status = observed.get(n["ip"],n.get("receiver","unverified"))
+            if status == "legacy":
+                issues.append(n["name"] + " — disconnect the old receiver and re-enroll.")
+            elif status != "live":
+                issues.append(n["name"] + " — verify restricted SSH and shutdown capability.")
     if not s.get("firewall"):
         issues.append("Restore the managed firewall.")
     if s.get("protection") and not s.get("monitor", True):
@@ -2609,7 +2631,10 @@ def perform(action, f):
     if action == "enable_protection":
         authorize_protection_enable(d, f)
         validate_draft(d)
-        issues = missing(dict(sanitized(d), firewall=True))
+        # A stored unverified receiver may have recovered since upgrade.
+        # Only fresh restricted SSH verification below can admit it, never
+        # an advisory health report or a browser-supplied status.
+        issues = missing(dict(sanitized(d), firewall=True), defer_receiver=True)
         if issues:
             fail(" ".join(issues)[:330])
         targets = c.protection_targets(d)
@@ -2624,6 +2649,12 @@ def perform(action, f):
                 fail("Coordinated cluster preflight failed. Verify full membership, quorum, receiver upgrade, no HA and controller placement.")
         # Fresh SNMP success is mandatory before automatic protection is authorized.
         monitor_command("web-test-all-ups", timeout=45)
+        if draft() != d:
+            fail("Configuration changed during protection verification. Refresh and review.")
+        verified = {n["ip"] for n in targets}
+        for n in d["nodes"]:
+            if n["ip"] in verified:
+                n["receiver"] = "live"
         d.update(protection=True, authorization=secrets.token_hex(16))
         save_config(d, arming=True)
         if not active("pveups.service"):
@@ -5314,7 +5345,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out += dashboard_nodes(s) + '</div></div>'
     out += '<div class="dashboard-secondary">' + power_topology(s)
     out += '<section><h2>Last shutdown activity</h2><div id="operation-progress" aria-live="polite">No recent shutdown activity.</div><details><summary>About shutdown results</summary><small>Accepted means the command was acknowledged, not that a host is physically off. Verify power independently.</small></details></section>'
-    out += '<section><h2>System health</h2><p>Firewall: <strong id="dashboard-firewall" class="' + ("good" if s["firewall"] else "critical") + '">' + ("Active" if s["firewall"] else "Inactive") + '</strong></p><p id="receiver-health">Waiting for receiver checks.</p><p id="incident-storage-health" role="status">Checking storage.</p><p id="disk-capacity-warning" role="status">Checking disk usage.</p><p id="emergency-reserve-status" role="status">Checking emergency reserve.</p><details class="health-detail"><summary>Details</summary><p id="receiver-health-detail" class="muted"></p><p id="storage-health-detail" class="muted"></p><small>Receiver checks are read-only and scheduled when utility is stable.</small></details></section>'
+    out += '<section><h2>System health</h2><p>Firewall: <strong id="dashboard-firewall" class="' + ("good" if s["firewall"] else "critical") + '">' + ("Active" if s["firewall"] else "Inactive") + '</strong></p><p id="receiver-health">Waiting for receiver checks.</p><p id="incident-storage-health" role="status">Checking storage.</p><p id="disk-capacity-warning" role="status">Checking disk usage.</p><p id="emergency-reserve-status" role="status">Checking emergency reserve.</p><details class="health-detail"><summary>Details</summary><p id="receiver-health-detail" class="muted"></p><p id="storage-health-detail" class="muted"></p><small>Receiver checks are read-only and scheduled when utility is stable. Failed checks retry once. A recovered receiver is verified again and saved when protection is explicitly enabled, or when Refresh all nodes is used.</small></details></section>'
     out += '<section class="timing-detail"><h2>Protection timing</h2><p>Shutdown follows your battery and runtime settings.</p><details><summary>Timing details</summary><div id="deadline-diagnostics" aria-live="polite">Waiting for timing information.</div><small class="muted">Estimates only; readiness and new readings may change dispatch time.</small><p id="startup-reconciliation" class="muted small"></p></details></section>'
     out += '</div>'
     out += '<section><div class="panelhead"><h2>Protection coverage</h2><span id="dashboard-protection" class="badge">' + ("Enabled" if enabled else "Off") + '</span></div><div class="coverage-list">'
@@ -5950,9 +5981,10 @@ function render(d){
   const ip=el.dataset.nodeStatus||el.dataset.mapNode,n=nodeData.get(ip);
   const observed=healthValid?health.nodes?.[ip]:null,pinned=n?n.pinned:el.dataset.enrolled==='yes',stored=n?n.receiver:el.dataset.receiver;
   const ready=pinned&&stored==='live'&&(!healthValid||observed==='live');
-  const label=!pinned?'Not connected':ready?'Ready':observed==='legacy'||stored==='legacy'?'Legacy receiver':'Attention';
+  const recovered=pinned&&stored!=='live'&&observed==='live';
+  const label=!pinned?'Not connected':ready?'Ready':recovered?'Verified · needs save':(observed||stored)==='legacy'?'Legacy receiver':'Attention';
   const tone=!pinned?'muted':ready?'good':'warn';
-  const detail=label+' · Secure receiver verification, not host power'+(healthValid&&observed?' · Checked '+timeText(health.at):'');
+  const detail=label+' · Secure receiver verification, not host power'+(healthValid&&observed?' · Checked '+timeText(health.at):' · No current scheduled result')+(recovered?' · Refresh nodes or enable protection after fresh verification.':'');
   if(el.hasAttribute('data-map-node')){el.setAttribute('class',tone);const title=el.querySelector('title');if(title)title.textContent=detail;}
   else{el.textContent=label;el.className='node-status '+tone;el.title=detail;}
  }

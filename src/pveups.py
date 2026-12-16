@@ -5889,9 +5889,18 @@ def health_snapshot(config, verify, cluster_check, targets, parallel, now):
 # END MODULE health.py
 
 
+def verify_scheduled_receiver(n):
+    status = verify_node(n)
+    if n.get("hostkey") and status == "unverified":
+        # Bounded retry on the maintenance executor, never the shutdown loop.
+        runtime_sleep(2)
+        status = verify_node(n)
+    return status
+
+
 def scheduled_health(config):
     try:
-        data = health_snapshot(config, verify_node, cluster_preflight, protection_targets(config), parallel, runtime_wall)
+        data = health_snapshot(config, verify_scheduled_receiver, cluster_preflight, protection_targets(config), parallel, runtime_wall)
         save_state(data, "health.json")
     except Exception:
         LOG.warning("Scheduled receiver health check failed")

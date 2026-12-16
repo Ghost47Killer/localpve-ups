@@ -1066,6 +1066,36 @@ class Release(unittest.TestCase):
         c.firewall_apply_config.assert_not_called()
         w.cmd.assert_not_called()
 
+    def test_recovered_receiver_requires_fresh_arming_verification(self):
+        self.d["nodes"][0]["receiver"]="unverified"
+        before=copy.deepcopy(self.d)
+        s=dict(w.sanitized(self.d),firewall=True,monitor=True,telemetry={"health":{
+            "at":w.time.time(),"revision":self.d["revision"],"nodes":{node["ip"]:"live"}}})
+        self.assertEqual(w.missing(s),[])
+        s["telemetry"]["health"]["revision"]="stale"
+        self.assertTrue(w.missing(s))
+        request=dict(revision=self.d["revision"],confirm="yes")
+        w.monitor_command.return_value='["unverified"]'
+        with self.assertRaisesRegex(ValueError,"Receiver verification failed"):
+            w.perform("enable_protection",request)
+        self.assertEqual(self.d,before)
+        w.write_config.assert_not_called()
+        w.monitor_command.return_value='["live"]'
+        w.perform("enable_protection",request)
+        self.assertTrue(self.d["protection"])
+        self.assertEqual(self.d["nodes"][0]["receiver"],"live")
+        self.assertEqual(self.d["nodes"][0]["hostkey"],before["nodes"][0]["hostkey"])
+
+    def test_scheduled_receiver_retries_only_pinned_unverified(self):
+        with patch.object(c,"verify_node",side_effect=["unverified","live"]) as verify, patch.object(c,"runtime_sleep") as sleep:
+            self.assertEqual(c.verify_scheduled_receiver(node),"live")
+            self.assertEqual(verify.call_count,2)
+            sleep.assert_called_once_with(2)
+        with patch.object(c,"verify_node",return_value="unverified") as verify, patch.object(c,"runtime_sleep") as sleep:
+            self.assertEqual(c.verify_scheduled_receiver(dict(node,hostkey=None)),"unverified")
+            verify.assert_called_once()
+            sleep.assert_not_called()
+
     def test_refresh_receiver_statuses_armed_read_only(self):
         self.d.update(protection=True, authorization="a"*32)
         original = copy.deepcopy(self.d)
