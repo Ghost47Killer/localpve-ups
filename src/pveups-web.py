@@ -3930,6 +3930,36 @@ body:not(.workspace) .login p:last-child{margin:14px 0 0}
 .workspace .power-map [data-map-node].critical{color:var(--danger)}
 .workspace .power-map [data-map-node] .map-node{stroke:currentColor;stroke-width:1.8;fill:color-mix(in srgb,var(--field) 88%,currentColor)}
 .workspace .power-map [data-map-node].good .map-node{filter:drop-shadow(0 0 2px currentColor)}
+/* UPS management: live values, bounded recorded graphs and configured dependencies. */
+.workspace .ups-management-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,660px),1fr));gap:14px}
+.workspace .ups-management-card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;min-width:0}
+.workspace .ups-management-head{padding-bottom:9px;border-bottom:1px solid var(--line)}
+.workspace .ups-management-head h2{margin:0 0 4px}
+.workspace .ups-management-body{display:grid;grid-template-columns:minmax(0,2fr) minmax(150px,1fr);gap:12px;align-items:start;margin:12px 0}
+.workspace .ups-management-body h3,.workspace .ups-connected h3{font-size:13px;margin:0}
+.workspace .ups-management-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.workspace .ups-management-metric,.workspace .ups-detail-stat{background:var(--field);border:1px solid var(--line);border-radius:7px;padding:8px;min-width:0}
+.workspace .ups-management-metric>small,.workspace .ups-detail-stat>span{display:block;color:var(--mut);font-size:12px}
+.workspace .ups-management-metric>strong,.workspace .ups-detail-stat>strong{display:block;font-size:clamp(16px,1.6vw,22px);font-variant-numeric:tabular-nums}
+.workspace .ups-mini-chart{height:50px;display:flex;flex-direction:column;justify-content:center;min-width:0;gap:2px}
+.workspace .ups-mini-chart svg{display:block;width:100%;height:34px;color:var(--accent);overflow:visible}
+.workspace .ups-mini-chart small{font-size:10px;line-height:1.15}
+.workspace .ups-connected{background:var(--field);border:1px solid var(--line);border-radius:7px;padding:9px;min-width:0}
+.workspace .ups-connected-group{border-top:1px solid var(--line);padding:8px 0;overflow-wrap:anywhere}
+.workspace .ups-connected-group>small{display:block;color:var(--mut)}
+.workspace .ups-connected-node{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px;padding-top:6px;font-size:12px}
+.workspace .ups-connected-node .node-status{font-size:11px}
+.workspace .ups-management-footer{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;border-top:1px solid var(--line);padding-top:9px}
+.workspace .ups-management-footer .actions button:not(.ups-trash){min-width:64px;padding-inline:9px}
+.workspace .ups-detail-panel .panelhead small{display:block}
+.workspace .ups-detail-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:12px 0}
+.workspace .ups-detail-stat progress{width:100%;height:7px}
+.workspace .ups-detail-stat progress[hidden]{display:none}
+.workspace .ups-detail-groups{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.workspace .ups-detail-groups section{min-width:0;padding:9px;margin:0 0 10px}
+.workspace .ups-detail-groups h3{font-size:14px;margin:0 0 8px}
+.workspace .ups-detail-groups strong{overflow-wrap:anywhere}
+@media(max-width:650px){.workspace .ups-management-body,.workspace .ups-detail-groups{grid-template-columns:minmax(0,1fr)}.workspace .ups-management-metrics,.workspace .ups-detail-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
 /* UI-07: responsive infrastructure management, original form contracts. */
 .workspace #protection .toolbar{align-items:center}
 .workspace #protection .protection-page-title{margin:0}
@@ -4988,6 +5018,84 @@ def incident_detail_page(data):
                 +'</p><pre>'+esc(detail)+'</pre></section>', "Recorded shutdown decision")
 
 
+UPS_TILE_METRICS = (("charge", "Battery charge"), ("runtime", "Runtime"),
+                    ("load", "Output load"), ("watts", "Measured output power"),
+                    ("input", "Input voltage"), ("output", "Output voltage"))
+
+
+def ups_connected_infrastructure(s, address):
+    """Configured trigger assignments, not discovered physical cabling."""
+    groups = []
+    for group in topology_groups(s):
+        members = [n for n in group["nodes"]
+                   if address in {u["ip"] for u in topology_feeds(s, n)}]
+        if not members:
+            continue
+        group_name = group["name"] or "Standalone"
+        body = '<div class="ups-connected-group"><strong>' + esc(group_name) + '</strong><small>' + str(len(members)) + (' node' if len(members) == 1 else ' nodes') + '</small>'
+        for n in members:
+            label, tone = node_display_status(n)
+            body += ('<div class="ups-connected-node"><span>' + esc(n["name"]) + '</span>'
+                     '<span class="node-status ' + tone + '" data-node-status="' + esc(n["ip"])
+                     + '" data-enrolled="' + ("yes" if n.get("pinned") else "no")
+                     + '" data-receiver="' + esc(n.get("receiver", "unverified"))
+                     + '" title="Receiver verification, not physical power">' + esc(label) + '</span></div>')
+        groups.append(body + '</div>')
+    return ('<div class="ups-connected"><div class="panelhead"><h3>Connected infrastructure</h3>'
+            '<a href="#nodes">Manage</a></div>'
+            + (''.join(groups) if groups else '<p class="muted">No configured node assignments.</p>')
+            + '<small class="muted">Configured UPS dependencies</small></div>')
+
+
+def ups_management_card(csrf, s, u):
+    address = u["ip"]
+    suffix = esc(address)
+    recorded = bool(s.get("policy", {}).get("history_days"))
+    query = urllib.parse.urlencode(dict(ip=address, hours=24))
+    out = ('<article class="ups-management-card" id="row-' + suffix
+           + '" data-ups-preview="' + suffix + '" data-history-enabled="' + ("yes" if recorded else "no") + '">'
+           '<div class="panelhead ups-management-head"><div><h2>' + esc(u["name"]) + '</h2>'
+           '<small>' + esc(" · ".join(str(x) for x in (u.get("brand"), address, u.get("location")) if x))
+           + '</small></div><span class="state muted" data-reading="state">Waiting for readings</span></div>'
+           '<div class="ups-management-body"><div><div class="panelhead"><h3>Measurements</h3>'
+           '<small>Last 24 hours</small></div><div class="ups-management-metrics">')
+    for key, label in UPS_TILE_METRICS:
+        initial = "Output voltage is live-only" if key == "output" else ("Loading recorded samples…" if recorded else "History disabled")
+        out += ('<div class="ups-management-metric"><small>' + label + '</small><strong data-reading="'
+                + key + '">—</strong><div class="ups-mini-chart" data-mini-metric="' + key + '">'
+                '<small class="muted">' + initial + '</small></div></div>')
+    out += '</div></div>' + ups_connected_infrastructure(s, address) + '</div>'
+    out += '<div class="ups-management-footer"><a href="/pveups-history-view?' + esc(query) + '">Full history</a>' if recorded else '<div class="ups-management-footer"><small class="muted">History disabled</small>'
+    out += ('<div class="actions">' + ui_button("Details", "details-" + address)
+            + ui_button("Edit", "edit-" + address)
+            + '<button type="button" class="ups-trash" data-dialog="remove-' + suffix
+            + '" title="Remove UPS" aria-label="Remove UPS"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M5 6l1 15h12l1-15M10 10v7M14 10v7"/></svg></button></div></div></article>')
+    return out
+
+
+def ups_details_panel(u, s):
+    suffix = esc(u["ip"])
+    def value(key, label, metric=False):
+        return ('<div class="' + ("ups-detail-stat" if metric else "settingsrow") + '"><span>'
+                + label + '</span><strong id="detail-' + suffix + '-' + key + '">—</strong>'
+                + ('<progress hidden max="100" id="detail-' + suffix + '-' + key + '-meter" aria-label="' + label + '"></progress>' if metric and key in ("charge","load") else '')
+                + '</div>')
+    out = ('<div class="ups-detail-panel"><div class="panelhead"><div><strong>'
+           + esc(u["name"]) + '</strong><small>' + esc(" · ".join(str(x) for x in (u.get("brand"), u["ip"], u.get("location")) if x))
+           + '</small></div><strong class="state muted" id="detail-' + suffix + '-state">Waiting for readings</strong></div>'
+           '<div class="ups-detail-stats">'
+           + ''.join(value(k, label, True) for k, label in UPS_TILE_METRICS[:4]) + '</div>'
+           '<div class="ups-detail-groups"><section><h3>Electrical and telemetry</h3>'
+           + ''.join(value(k, label) for k, label in (("input","Input voltage"),("output","Output voltage"),("seconds","Seconds on battery"),("query","Last query")))
+           + '</section><section><h3>Device and security</h3>')
+    for label, data in (("IP address", u["ip"]), ("Brand", u.get("brand") or "Not set"), ("Location", u.get("location") or "Not set")):
+        out += '<div class="settingsrow"><span>' + label + '</span><strong>' + esc(data) + '</strong></div>'
+    security = ("NUT · monitoring only" if u.get("driver") == "nut" else
+                "SNMP v" + str(u.get("version","—")) + (" · " + str(u.get("level","authPriv")) if u.get("version") == "3" else "") + " · UDP " + str(u.get("port",161)))
+    out += '<div class="settingsrow"><span>Connection</span><strong>' + esc(security) + '</strong></div></section></div>'
+    return out + ups_connected_infrastructure(s, u["ip"]) + '</div>'
+
+
 def history_panel(s):
     out = '<div data-page="history" id="history"><div class="toolbar"><h1>UPS history</h1></div>'
     days = s.get("policy", {}).get("history_days", 0)
@@ -5085,72 +5193,13 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         '<div data-page="ups" id="ups"><div class="toolbar"><h1>UPS management</h1><div class="actions">'
         + '<span id="ups-refresh-status" role="status" aria-live="polite"></span><button type="button" class="secondary" id="ups-refresh">Refresh</button>'
         + ui_button("+ Add UPS", "add-ups", True)
-        + '</div></div><section><div class="tablewrap"><table><thead><tr><th>Device</th><th>Brand</th><th>Location</th><th>Status</th><th>Battery</th><th>Runtime</th><th>Load</th><th>Output power</th><th>Input voltage</th><th>Output voltage</th><th>Actions</th></tr></thead><tbody>'
+        + '</div></div><div class="ups-management-grid">'
     )
     dialogs = ""
     for u in s["ups"]:
         a = u["ip"]
-        suffix = esc(a)
-        out += (
-            '<tr id="row-'
-            + suffix
-            + '"><td><strong>'
-            + esc(u["name"])
-            + "</strong><br><small>"
-            + suffix
-            + (" · NUT (monitoring only)" if u.get("driver")=="nut" else " · SNMP v"+esc(u.get("version","—")))
-            + "</small></td><td>"
-            + esc(u.get("brand") or "—")
-            + "</td><td>"
-            + esc(u.get("location") or "—")
-            + '</td><td data-reading="state">—</td><td data-reading="charge">—</td><td data-reading="runtime">—</td><td data-reading="load">—</td><td data-reading="watts">—</td><td data-reading="input">—</td><td data-reading="output">—</td><td><div class="actions">'
-            + ui_button("Details", "details-" + a)
-            + ui_button("Edit", "edit-" + a)
-            + '<button type="button" class="ups-trash" data-dialog="remove-' + suffix
-            + '" title="Remove UPS" aria-label="Remove UPS"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M5 6l1 15h12l1-15M10 10v7M14 10v7"/></svg></button>'
-            + "</div></td></tr>"
-        )
-        details = (
-            '<div class="settingsrow"><span>IP address</span><strong>'
-            + suffix
-            + "</strong></div>"
-            + "".join(
-                '<div class="settingsrow"><span>'
-                + title
-                + "</span><strong>"
-                + esc(u.get(k) or "Not set")
-                + "</strong></div>"
-                for k, title in [("brand", "Brand"), ("location", "Location")]
-            )
-        )
-        for k, label in [
-            ("state", "Power / battery status"),
-            ("charge", "Battery charge"),
-            ("runtime", "Remaining runtime"),
-            ("input", "Input voltage"),
-            ("output", "Output voltage"),
-            ("load", "Output load"),
-            ("watts", "Measured output power"),
-            ("seconds", "Seconds on battery"),
-            ("query", "Last query"),
-        ]:
-            details += (
-                '<div class="settingsrow"><span>'
-                + label
-                + '</span><strong id="detail-'
-                + suffix
-                + "-"
-                + k
-                + '">—</strong></div>'
-            )
-        if u.get("version") == "3":
-            details += (
-                '<div class="settingsrow"><span>SNMP security</span><strong>v3 · '
-                + esc(u.get("level", "authPriv"))
-                + " · UDP "
-                + esc(u.get("port", 161))
-                + "</strong></div>"
-            )
+        out += ups_management_card(csrf, s, u)
+        details = ups_details_panel(u, s)
         dialogs += (
             ui_details("details-" + a, u["name"] + " — UPS details", details)
             + ui_details("edit-" + a, "Edit " + u["name"], ups_form(csrf, u))
@@ -5167,10 +5216,8 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             )
         )
     out += (
-        "</tbody></table></div>"
-        + ("" if s["ups"] else '<p class="empty">No UPS devices configured.</p>')
-        + "</section>"
-        + ui_legend()
+        ("" if s["ups"] else '<p class="empty">No UPS devices configured.</p>')
+        + "</div>"
         + dialogs
         + ui_details("add-ups", "Add UPS", ups_form(csrf))
         + "</div>"
@@ -5562,6 +5609,61 @@ function status(r,fresh,running,known){
 }
 function value(v,unit=''){return v==null?'—':String(v)+unit}
 function timeText(t){return t?new Date(t*1000).toLocaleTimeString():'—'}
+let historyPreviewBusy=false;
+const historyPreviewCache=new Map();
+function miniGraph(host, points, start, end, gap, label, unit, bounds=null){
+ host.replaceChildren();
+ const valid=points.filter(p=>Number.isFinite(p[1]));
+ if(!valid.length){add(host,'small','No recorded samples','muted');return;}
+ const low=bounds?bounds[0]:0,high=Math.max(low+1,bounds?bounds[1]:0,...valid.map(p=>p[1]));
+ const x=t=>2+96*(t-start)/Math.max(1,end-start),y=v=>30-27*(v-low)/(high-low);
+ const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg');
+ svg.setAttribute('viewBox','0 0 100 32');svg.setAttribute('role','img');svg.setAttribute('aria-label',label+' recorded samples, last 24 hours');
+ const segments=[];let line=[],prior=null;
+ for(const [at,v,connect] of points){
+  if(!Number.isFinite(v)||prior!==null&&(at-prior>gap||connect===false)){if(line.length)segments.push(line);line=[];}
+  if(Number.isFinite(v)){line.push([at,v]);prior=at;if(connect===false){segments.push(line);line=[];prior=null;}}else prior=null;
+ }
+ if(line.length)segments.push(line);
+ for(const part of segments){
+  const el=document.createElementNS(ns,part.length===1?'circle':'polyline');
+  if(part.length===1){el.setAttribute('cx',x(part[0][0]));el.setAttribute('cy',y(part[0][1]));el.setAttribute('r','1.5');el.setAttribute('fill','currentColor');}
+  else{el.setAttribute('points',part.map(p=>x(p[0]).toFixed(2)+','+y(p[1]).toFixed(2)).join(' '));el.setAttribute('stroke','currentColor');el.setAttribute('fill','none');el.setAttribute('stroke-width','1.5');el.setAttribute('vector-effect','non-scaling-stroke');}
+  svg.appendChild(el);
+ }
+ host.appendChild(svg);
+ const values=valid.map(p=>p[1]),fmt=n=>Number(n.toFixed(1))+unit;
+ add(host,'small',fmt(Math.min(...values))+' – '+fmt(Math.max(...values)),'muted');
+}
+function paintHistoryPreview(card,data){
+ const definitions={charge:[2,'Battery charge','%',[0,100]],runtime:[3,'Runtime',' min',null],load:[4,'Load','%',[0,100]],input:[5,'Input voltage',' V',null]};
+ for(const [key,[index,label,unit,bounds]] of Object.entries(definitions)){
+  const host=card.querySelector('[data-mini-metric="'+key+'"]');
+  if(host)miniGraph(host,data.rows.map(row=>[row[0],row[index],true]),data.start,data.end,Math.max(120,2*data.bucket_seconds),label,unit,bounds);
+ }
+ const power=card.querySelector('[data-mini-metric="watts"]');
+ if(power)miniGraph(power,(data.power?.points||[]).map(row=>[(row[0]+row[1])/2,row[3],row[9]===true]),data.start,data.end,Math.max(120,2*data.bucket_seconds),'Measured average output power',' W');
+}
+async function loadHistoryPreviews(force=false){
+ const area=document.getElementById('ups');
+ if(!area||area.hidden||historyPreviewBusy||document.hidden)return;
+ historyPreviewBusy=true;
+ try{
+  // One bounded authenticated request at a time, never on the dashboard.
+  for(const card of Array.from(area.querySelectorAll('[data-ups-preview][data-history-enabled="yes"]')).slice(0,20)){
+   if(area.hidden||document.hidden)break;
+   const ip=card.dataset.upsPreview,cached=historyPreviewCache.get(ip);
+   if(!force&&cached&&performance.now()-cached.at<60000){paintHistoryPreview(card,cached.data);continue;}
+   try{
+    const response=await fetch('/pveups-history-preview?'+new URLSearchParams({ip,hours:'24'}),{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(12000)});
+    if(response.redirected||response.status===401){window.location.replace('/login');return;}
+    if(!response.ok)throw Error('History unavailable');
+    const data=await response.json();
+    historyPreviewCache.set(ip,{at:performance.now(),data});paintHistoryPreview(card,data);
+   }catch{for(const host of card.querySelectorAll('[data-mini-metric]:not([data-mini-metric="output"])')){host.replaceChildren();add(host,'small','History unavailable · retry','muted');}}
+  }
+ }finally{historyPreviewBusy=false;}
+}
 function render(d){
  last=d;
  clearTimeout(expiry);
@@ -5593,7 +5695,9 @@ function render(d){
   const b=add(foot,'button','Details','secondary');b.type='button';b.dataset.dialog='details-'+u.ip;
   const row=document.getElementById('row-'+u.ip);
   if(row){for(const [key,v] of [['state',st[0]],['charge',value(r?.charge,'%')],['runtime',value(r?.runtime,' min')],['load',value(m.load,'%')],['watts',Number.isFinite(m.output_watts)&&m.output_watts>=0?value(m.output_watts,' W'):'—'],['input',value(m.input_voltage,' V')],['output',value(m.output_voltage,' V')]]){const cell=row.querySelector('[data-reading="'+key+'"]');if(cell){cell.textContent=v;if(key==='state')cell.className='state '+st[1]}}}
-  for(const [k,v] of Object.entries({state:st[0],charge:value(r?.charge,'%'),runtime:value(r?.runtime,' min'),input:value(m.input_voltage,' V'),output:value(m.output_voltage,' V'),load:value(m.load,'%'),watts:Number.isFinite(m.output_watts)&&m.output_watts>=0?value(m.output_watts,' W'):'—',seconds:value(r?.seconds,' s'),query:fresh?timeText(t.at):'—'}))set('detail-'+u.ip+'-'+k,v);
+  for(const [k,v] of Object.entries({state:st[0],charge:value(r?.charge,'%'),runtime:value(r?.runtime,' min'),input:value(m.input_voltage,' V'),output:value(m.output_voltage,' V'),load:value(m.load,'%'),watts:Number.isFinite(m.output_watts)&&m.output_watts>=0?value(m.output_watts,' W'):'—',seconds:value(r?.seconds,' s'),query:r?timeText(t.at):'—'}))set('detail-'+u.ip+'-'+k,v);
+  const detailState=document.getElementById('detail-'+u.ip+'-state');if(detailState)detailState.className='state '+st[1];
+  for(const [key,v] of [['charge',r?.charge],['load',m.load]]){const meter=document.getElementById('detail-'+u.ip+'-'+key+'-meter');if(meter){meter.hidden=!(Number.isFinite(v)&&v>=0&&v<=100);if(!meter.hidden)meter.value=v;}}
  }
  const alert=document.getElementById('power-alert');
  if(alert){
@@ -5741,10 +5845,13 @@ document.addEventListener('click',e=>{
  }
  const b=e.target.closest('#ups-refresh,[data-dialog^="details-"]');
  if(b)refresh(true);
+ if(b?.id==='ups-refresh')loadHistoryPreviews(true);
 });
 const settingsDefault=document.querySelector('[data-settings-jump=network]');if(settingsDefault){for(const tile of document.querySelectorAll('[data-settings-tile]'))tile.hidden=tile.dataset.settingsTile!=='network';settingsDefault.setAttribute('aria-pressed','true');}
 if(live)refresh();
-window.addEventListener('hashchange',()=>{if(!location.hash||['#dashboard','#ups'].includes(location.hash))refresh()});
+document.addEventListener('ups-control-ups-open',()=>loadHistoryPreviews());
+window.addEventListener('hashchange',()=>{if(!location.hash||['#dashboard','#ups'].includes(location.hash))refresh();if(location.hash==='#ups')setTimeout(()=>loadHistoryPreviews(),0)});
+if(document.getElementById('ups')&&!document.getElementById('ups').hidden&&location.hash==='#ups')setTimeout(()=>loadHistoryPreviews(),0);
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&last)render({...last,telemetry:{}});else if(!document.hidden)refresh()});
 for(const button of document.querySelectorAll('button[data-local-probe]')){
  const form=button.form;if(!form)continue;
@@ -5906,6 +6013,7 @@ function route(){
  window.scrollTo(0,0);
  try{sessionStorage.setItem('pveups-page',target)}catch{}
  if(page==='events')document.dispatchEvent(new Event('ups-control-events-open'));
+ if(page==='ups')document.dispatchEvent(new Event('ups-control-ups-open'));
 }
 window.addEventListener('hashchange',route);route();
 const dismiss=document.getElementById('ui-dismiss-result');if(dismiss)dismiss.addEventListener('click',()=>{const result=document.getElementById('ui-action-result');if(result)result.remove();});
@@ -6500,6 +6608,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send(github_update_panel(csrf, state))
             except (ValueError, OSError, KeyError):
                 return self.send("Update status temporarily unavailable", 503, plain=True)
+        if path == "/pveups-history-preview":
+            try:
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=2, strict_parsing=True)
+                if set(query) != {"ip","hours"} or query.get("hours") != ["24"] or len(query["ip"]) != 1:
+                    return self.send("Invalid history preview", 400, plain=True)
+                address = addr(query["ip"][0])
+                data = checked_history(ui_rpc("history", {"ip":address,"hours":"24"}), address)
+                return self.send(json.dumps(data, allow_nan=False), json_body=True)
+            except (ValueError, OSError, KeyError, TypeError):
+                return self.send("History preview unavailable", 503, plain=True)
         if path in ("/pveups-history", "/pveups-history-view", "/pveups-history-events"):
             try:
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=3, strict_parsing=True)

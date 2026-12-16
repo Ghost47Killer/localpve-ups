@@ -108,6 +108,8 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                     if production:
                         assert page.request.get(origin+'/pveups-history?ip='+address+'&hours=24',max_redirects=0).status==303
                         assert 'history' not in calls
+                        assert page.request.get(origin+'/pveups-history-preview?ip='+address+'&hours=24',max_redirects=0).status==303
+                        assert 'history' not in calls
                         assert page.request.get(origin+'/history.js').status==401
                     page.locator('input[name=username]').fill('admin')
                     page.locator('input[name=password]').fill('test password 12345')
@@ -122,6 +124,14 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(page.locator('header')).not_to_contain_text('LAB')
                         page.locator('nav a[data-nav=ups]').click()
                         expect(page.locator('#ups-refresh')).to_be_visible()
+                        ups_card=page.locator('#ups .ups-management-card')
+                        expect(ups_card).to_have_count(1)
+                        expect(ups_card).to_contain_text('Fixture PVE')
+                        expect(ups_card).to_contain_text('Configured UPS dependencies')
+                        expect(ups_card.locator('[data-mini-metric="charge"] svg')).to_be_visible(timeout=15000)
+                        expect(ups_card.locator('[data-mini-metric="charge"] svg polyline')).to_have_count(1)
+                        expect(ups_card.locator('[data-mini-metric="watts"]')).to_contain_text('No recorded samples')
+                        expect(ups_card.locator('[data-mini-metric="output"]')).to_contain_text('live-only')
                         before=calls.count('telemetry')
                         page.locator('#ups-refresh').click()
                         expect(page.locator('#ups-refresh-status')).to_contain_text('Latest monitor readings loaded')
@@ -129,6 +139,10 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         with page.expect_response(lambda res: '/pveups-local-telemetry' in res.url):
                             page.locator('#ups').get_by_role('button',name='Details').click()
                         expect(page.locator('#ui-dialog')).to_be_visible()
+                        expect(page.locator('#ui-dialog .ups-detail-stats')).to_be_visible()
+                        expect(page.locator('#ui-dialog .ups-detail-stat')).to_have_count(4)
+                        expect(page.locator('#ui-dialog')).to_contain_text('Electrical and telemetry')
+                        expect(page.locator('#ui-dialog')).to_contain_text('Device and security')
                         page.locator('#ui-dialog-close').click()
                         expect(page.locator('#ups').get_by_role('button',name='Remove UPS')).to_be_visible()
                         page.locator('nav a[data-nav=events]').click()
@@ -267,7 +281,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(page.locator('#dashboard .legend')).to_have_count(0)
                         page.locator('#dashboard .summary-link[href="#ups"]').click()
                         expect(page.locator('#ups')).to_be_visible()
-                        expect(page.locator('#ups .legend')).to_be_visible()
+                        expect(page.locator('#ups .legend')).to_have_count(0)
                         page.locator('nav a[data-nav=dashboard]').click()
                         for tile_name in ('Proxmox nodes','Clusters'):
                             page.locator('#dashboard .summary-link[href="#nodes"]').filter(has_text=tile_name).click()
