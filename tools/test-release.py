@@ -173,7 +173,9 @@ class Release(unittest.TestCase):
         expected = c.SUDO_COMMANDS.copy()
         escaped = expected.copy()
         escaped[1] = escaped[1].replace("=", r"\=")
-        payload = c.enrollment_text("192.0.2.6", "192.0.2.2", "ssh-ed25519 TESTKEY")
+        # The Release fixture mocks keyline; the script generator inspects real functions.
+        fresh = module("src/pveups")
+        payload = fresh.enrollment_text("192.0.2.6", "192.0.2.2", "ssh-ed25519 TESTKEY")
         embedded = payload.split("<<'PVEUPS_HOST_PY'\n", 1)[1].split("\nPVEUPS_HOST_PY", 1)[0]
         namespace = {"__name__": "enrollment_test"}
         exec(compile(embedded, "enroll.py", "exec"), namespace)
