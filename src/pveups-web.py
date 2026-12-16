@@ -1661,6 +1661,9 @@ def gh_download(user, addresses, resource, limit):
         url = raw + "main/release-channel.json"
     elif re.fullmatch(r"actions/runs/[1-9][0-9]{0,18}", resource):
         url = api + resource
+    elif re.fullmatch(r"security-runs/[0-9a-f]{40}", resource):
+        url = (api + "actions/workflows/security.yml/runs?branch=main&event=push&head_sha="
+               + resource.split("/")[1] + "&per_page=20")
     elif re.fullmatch(r"compare/[0-9a-f]{40}\.\.\.[0-9a-f]{40}", resource):
         url = api + resource + "?per_page=1&page=2"
     elif re.fullmatch("[0-9a-f]{40}", resource[:40]) and resource[40:41] == "/" and resource[41:] in (*GH_FILES, "SHA256SUMS"):
@@ -1687,6 +1690,38 @@ def gh_json(raw):
     return json.loads(raw, object_pairs_hook=unique)
 
 
+def gh_security_run(fetch, sha, target):
+    """Require an exact successful main-push security receipt for future releases."""
+    if (not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha)
+            or not isinstance(target, str) or not re.fullmatch(r"1\.0\.(0|[1-9][0-9]?)", target)):
+        fail("Invalid release identity for security verification.")
+    # Existing production releases predate this workflow. Do not strand them.
+    if int(target.split(".")[-1]) < 7:
+        return None
+    data = gh_json(fetch("security-runs/" + sha, 1024*1024))
+    runs = data.get("workflow_runs") if isinstance(data, dict) else None
+    if not isinstance(runs, list) or len(runs) > 20:
+        fail("Invalid release security response.")
+    matches = []
+    for item in runs:
+        if (isinstance(item, dict) and type(item.get("id")) is int
+                and 0 < item["id"] < 2**63 and item.get("head_sha") == sha
+                and item.get("event") == "push" and item.get("head_branch") == "main"
+                and item.get("path") == ".github/workflows/security.yml"
+                and item.get("name") == "PVEUPS security checks"
+                and isinstance(item.get("repository"), dict)
+                and item["repository"].get("full_name") == GH_REPO):
+            matches.append(item)
+    # Prefer the latest exact run; do not fall back to a stale success after a
+    # newer failure, cancellation or incomplete rerun.
+    if not matches:
+        fail("Release security check not found for this exact commit.")
+    latest = max(matches, key=lambda item: item["id"])
+    if latest.get("status") != "completed" or latest.get("conclusion") != "success":
+        fail("Release security check has not passed for this exact commit.")
+    return latest["id"]
+
+
 def gh_verify(fetch, installed, old, expected=None):
     pin = gh_json(fetch("pin", 8192))
     sha, run, target = pin["commit"], pin["run_id"], pin["version"]
@@ -1706,6 +1741,9 @@ def gh_verify(fetch, installed, old, expected=None):
             or ci["event"] != "push" or ci["status"] != "completed" or ci["conclusion"] != "success"
             or ci["path"] != ".github/workflows/lab-regression.yml" or ci["name"] != "PVEUPS regression checks"):
         fail("Release regression not verified.")
+    security_run = gh_security_run(fetch, sha, target)
+    if expected and expected.get("security_run") != security_run:
+        fail("Approved security receipt changed. Check again.")
     if target == installed or sha == old:
         if target != installed or sha != old or expected:
             fail("Refusing conflicting or replayed release.")
@@ -1727,7 +1765,10 @@ def gh_verify(fetch, installed, old, expected=None):
             files[name] = data
     if gh_json(fetch("pin", 8192)) != pin:
         fail("Release changed during download.")
-    return dict(version=target, commit=sha, run=run, digest=digest, old=old), files
+    release = dict(version=target, commit=sha, run=run, digest=digest, old=old)
+    if security_run is not None:
+        release["security_run"] = security_run
+    return release, files
 
 
 def gh_admit(d):
@@ -2055,7 +2096,82 @@ def checked_history(data, address):
                 or diag["estimated_days"] is not None and (type(diag["estimated_days"]) not in (int,float) or not 0<=diag["estimated_days"]<=250000)):
             raise ValueError("Invalid history diagnostics.")
         result["diagnostics"]=diag
+    if "power" in data:
+        result["power"] = checked_power_history(data["power"],start,end)
     return result
+
+
+def checked_power_history(power,start,end):
+    if (not isinstance(power,dict) or set(power)!={"schema","covered_seconds","output_kwh","points"}
+            or type(power["schema"]) is not int or power["schema"]!=1
+            or not 0<end-start<=14*86400 or type(power["covered_seconds"]) is not int
+            or not 0<=power["covered_seconds"]<=end-start
+            or not isinstance(power["points"],list) or not 1<=len(power["points"])<=720):
+        raise ValueError("Invalid electrical history.")
+    def number(v, maximum):
+        return type(v) in (int,float) and 0<=v<=maximum
+    prior, covered, energy = start, 0, 0.0
+    for row in power["points"]:
+        if not isinstance(row,list) or len(row)!=10:
+            raise ValueError("Invalid electrical history bucket.")
+        lo,hi,seconds,average,kwh,minimum,maximum,valid,missing,continuous=row
+        if (type(lo) is not int or type(hi) is not int or lo!=prior or not lo<hi<=end
+                or type(seconds) is not int or not 0<=seconds<=hi-lo
+                or type(continuous) is not bool or continuous!=(seconds==hi-lo)
+                or any(type(n) is not int or not 0<=n<=241936 for n in (valid,missing))
+                or (valid==0)!=(minimum is None and maximum is None)
+                or valid and (type(minimum) is not int or type(maximum) is not int
+                              or not 0<=minimum<=maximum<=10000000)
+                or (seconds==0 and (average is not None or kwh is not None))
+                or seconds and (not number(average,10000000) or not number(kwh,10000000*(hi-lo)/3600000)
+                                or abs(kwh-average*seconds/3600000)>1e-6)):
+            raise ValueError("Invalid electrical history value.")
+        prior=hi
+        covered+=seconds
+        energy+=kwh or 0
+    total=power["output_kwh"]
+    if (prior!=end or covered!=power["covered_seconds"]
+            or covered==0 and total is not None
+            or covered and (not number(total,10000000*(end-start)/3600000) or abs(total-energy)>1e-5)):
+        raise ValueError("Invalid electrical history totals.")
+    return power
+
+
+def history_power_csv(data):
+    out=io.StringIO()
+    writer=csv.writer(out)
+    writer.writerow(("start_utc_epoch","end_utc_epoch","covered_seconds","average_output_watts",
+                     "estimated_output_kwh","minimum_measured_watts","peak_measured_watts",
+                     "valid_samples","missing_samples","continuous"))
+    writer.writerows(data["power"]["points"])
+    return out.getvalue()
+
+
+def history_power_panel(data,query):
+    power=data.get("power")
+    if power is None:
+        return '<section><h2>Output energy</h2><p class="muted">No measured wattage history in this window. Electrical summaries support ranges up to 14 days. Older readings without watts are not estimated.</p></section>'
+    points=power["points"]
+    span=data["end"]-data["start"]
+    peak=max((r[6] for r in points if r[6] is not None),default=None)
+    maximum=max(1,peak or 0,max((r[3] or 0 for r in points),default=0))
+    total=power["output_kwh"]
+    out='<section><h2>Measured output power and estimated energy</h2><div class="history-current"><strong>'+esc("—" if total is None else f"{total:.3f} kWh")+'</strong><small>UPS output only · '+esc(f"{100*power['covered_seconds']/span:.1f}% time coverage")+' · Peak measured: '+esc("—" if peak is None else str(peak)+" W")+'</small></div>'
+    out+='<p class="muted">Energy integrates only adjacent valid measured samples from the same monitoring session, with gaps at most 180 seconds. No extrapolation or utility-bill estimate. Bars show covered-time average; faded bars indicate partial coverage; dots show observed peak watts.</p><a href="/pveups-history?'+esc(query)+'&amp;format=power">Export electrical CSV</a>'
+    out+='<svg class="history-plot" viewBox="0 0 720 183" width="100%" role="img" aria-label="Measured output watts"><defs><clipPath id="history-clip-power"><rect x="56" y="12" width="648" height="148"/></clipPath></defs>'
+    for ratio in (0,.25,.5,.75,1):
+        yy=160-148*ratio
+        out+=f'<path d="M56 {yy:.2f} H704" stroke="currentColor" opacity=".16"/><text x="49" y="{yy+4:.2f}" text-anchor="end" font-size="10" fill="currentColor">{ratio*maximum:g}</text>'
+    out+='<g clip-path="url(#history-clip-power)"><g data-history-plot="">'
+    for lo,hi,seconds,average,kwh,low,high,valid,missing,continuous in points:
+        x=56+648*(lo-data["start"])/span
+        width=648*(hi-lo)/span
+        if average is not None:
+            height=148*average/maximum
+            out+=f'<rect x="{x:.2f}" y="{160-height:.2f}" width="{width:.2f}" height="{height:.2f}" fill="#36c5ad" opacity="{1 if continuous else .42}"/>'
+        if high is not None:
+            out+=f'<ellipse cx="{x+width/2:.2f}" cy="{160-148*high/maximum:.2f}" rx="2.5" ry="2.5" fill="currentColor"/>'
+    return out+'</g></g><text data-history-edge="start" x="56" y="177" font-size="10" fill="currentColor">Start</text><text data-history-edge="end" x="704" y="177" text-anchor="end" font-size="10" fill="currentColor">End</text></svg></section>'
 
 
 def history_csv(data):
@@ -4054,7 +4170,7 @@ def wrap(body, title="UPS Control", csrf=None):
         + CSS
         + (installed_ui_theme_css() if csrf else "")
         + '</style><script src="/appearance.js"></script></head><body' + (' class="workspace"' if csrf else '') + '><header>'
-        + ('<strong class="brand"><img src="/favicon.svg" alt=""><span>UPS Control <small>v1.0.6 · Workspace</small></span></strong><button type="button" class="secondary sidebar-toggle" id="sidebar-toggle" aria-label="Collapse sidebar" aria-expanded="true">☰</button>' if csrf else '<strong>◈ UPS Control <small>v1.0.6</small></strong>')
+        + ('<strong class="brand"><img src="/favicon.svg" alt=""><span>UPS Control <small>v1.0.7 · Workspace</small></span></strong><button type="button" class="secondary sidebar-toggle" id="sidebar-toggle" aria-label="Collapse sidebar" aria-expanded="true">☰</button>' if csrf else '<strong>◈ UPS Control <small>v1.0.7</small></strong>')
         + nav
         + right
         + "</header><main>"
@@ -4658,7 +4774,7 @@ def browser_update_panel(csrf, s):
     update = s.get("browser_update", {})
     state = update.get("state")
     out = ('<section class="update-card"><div class="update-card-head"><div><h3>Application update (signed)</h3>'
-           '<small class="muted">Installed: v1.0.6</small></div>')
+           '<small class="muted">Installed: v1.0.7</small></div>')
     if state == "ready" and not s.get("protection"):
         out += '</div><p>Version ' + esc(update["version"]) + ' ready to install.</p>'
         out += '<details class="update-auth"><summary>Update application</summary><p>Install the verified release? Monitoring may restart. Automatic protection stays off; review and re-enable after maintenance.</p>' + form(csrf, "browser_update", hidden("revision", s.get("revision", "")) + hidden("candidate", update["candidate"])
@@ -4740,6 +4856,7 @@ def history_page(data, hours, csrf=None, ups=()):
             summary = ('<div class="history-current"><strong>' + esc(str(latest[index]) + unit) + '</strong><small>Latest available sample · ' + esc(utc(latest[0])) + '</small></div>') if latest else '<p class="muted">No observed samples for this metric.</p>'
             out += '<section><h2>' + title + '</h2>' + summary + history_svg(data,index,maximum,title) + '</section>'
         out += '</div>'
+    out += history_power_panel(data,query)
     diag = data.get("diagnostics")
     if diag:
         oldest = utc(diag["address_oldest"]) if diag["address_oldest"] is not None else "None"
@@ -5195,7 +5312,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     )
     out += notification_panel(csrf, s)
     out += (
-        '<div data-settings-tile="updates" id="updates"><section><h2>Updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.6</strong></div>'
+        '<div data-settings-tile="updates" id="updates"><section><h2>Updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.7</strong></div>'
         + '<details id="software-update" open><summary>Update UPS Control</summary>' + (github_update_panel(csrf, s) or browser_update_panel(csrf, s)) + '</details></section></div>'
         + '<div data-settings-tile="backups" id="backups"><section><h2>Backups</h2>'
         + '<div class="maintenance-block" id="local-backups"><h3>Private local backups</h3><p class="settings-note">Root-only backups contain private configuration. Export and reviewed policy restore require the trusted VM console. Never restore power authorization from a backup.</p>'
@@ -6251,12 +6368,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(json.dumps(ui_update_status()), json_body=True)
         if path in ("/pveups-history", "/pveups-history-view", "/pveups-history-events"):
             try:
-                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=2, strict_parsing=True)
-                if set(query) != {"ip", "hours"} or any(len(v) != 1 for v in query.values()):
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=3, strict_parsing=True)
+                power_export = path == "/pveups-history" and query.get("format") == ["power"]
+                expected_fields = {"ip","hours","format"} if power_export else {"ip","hours"}
+                if set(query) != expected_fields or any(len(v) != 1 for v in query.values()):
                     return self.send("Invalid history request", 400)
-                fields = {k: v[0] for k,v in query.items()}
+                fields = {k: query[k][0] for k in ("ip","hours")}
                 if path == "/pveups-history":
                     data = checked_history(ui_rpc("history", fields), addr(fields["ip"]))
+                    if power_export:
+                        if "power" not in data:
+                            return self.send("Measured power history unavailable", 503, plain=True)
+                        return self.send(history_power_csv(data), attachment="ups-power-history.csv", plain=True)
                     return self.send(history_csv(data), attachment="ups-history.csv", plain=True)
                 status = ui_rpc("status", {})
                 ups = status.get("ups", [])
@@ -6430,14 +6553,24 @@ def serve():
         server.serve_forever()
 
 
-def backup_files():
-    b = Path("/var/backups/pveups")
-    if b.is_symlink():
-        fail("Unsafe backup directory.")
+def backup_files(b=Path("/var/backups/pveups")):
+    # Root-only local archives contain credentials. Refuse unsafe ancestors,
+    # directories, symlinks, hardlinks and broadened archive permissions.
+    for parent in (b.parent, *b.parent.parents):
+        st = parent.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+            fail("Unsafe backup parent directory.")
     b.mkdir(mode=0o700, exist_ok=True)
-    if b.stat().st_uid != 0 or b.stat().st_mode & 0o077:
-        fail("Unsafe backup permissions.")
-    return b, sorted(b.glob("pveups-*.tar.gz"))
+    st = b.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or stat.S_IMODE(st.st_mode) != 0o700:
+        fail("Unsafe backup directory or permissions.")
+    files = sorted(b.glob("pveups-*.tar.gz"))
+    for path in files:
+        st = path.lstat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_nlink != 1
+                or stat.S_IMODE(st.st_mode) != 0o600):
+            fail("Unsafe existing backup. Review permissions and links from the VM console.")
+    return b, files
 
 
 def backup():
@@ -6456,12 +6589,14 @@ def backup():
     fd, tmp = tempfile.mkstemp(dir=b, prefix=".backup-")
     try:
         with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), 0o600)
             with tarfile.open(fileobj=f, mode="w:gz") as archive:
                 for p in (core().CFG, WCFG):
                     archive.add(p, arcname=str(p).lstrip("/"))
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, b / name)
+        # Never replace an existing archive, even in the event of a collision.
+        os.link(tmp, b / name, follow_symlinks=False)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)

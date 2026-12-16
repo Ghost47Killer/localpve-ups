@@ -59,7 +59,7 @@ def runtime_sleep(seconds):
 # END MODULE runtime_clock.py
 
 
-VERSION = "1.0.6"
+VERSION = "1.0.7"
 APP = Path("/usr/local/libexec/pveups.py")
 CFG = Path("/etc/pveups")
 STATE = Path("/var/lib/pveups")
@@ -4432,17 +4432,29 @@ def evaluate(c, history, addr, r, now):
     h = history.setdefault(
         addr, {"battery_count": 0, "threshold_count": 0, "last_battery": None, "confirmed": False}
     )
+    # A missed/invalid observation breaks consecutive threshold sampling,
+    # but must not restart the elapsed timer of a confirmed, recent outage.
+    # Use monotonic sample freshness; never infer outage across a long gap.
+    last = h["last_battery"]
+    since = h.get("battery_since")
+    recent = (since is not None and last is not None
+              and since <= last <= now <= last + 2 * c.get("poll", 5) + 10)
+    established = h.get("outage_start_confirmed", h["confirmed"])
+
+    def break_sequence():
+        h.update(threshold_count=0, battery_count=0)
+        h["outage_start_confirmed"] = bool(established and recent)
+        if not h["outage_start_confirmed"]:
+            h["battery_since"] = None
+
     if r is not None:
         try:
             validate_reading(r)
         except RuntimeError:
-            h.update(threshold_count=0, battery_count=0, battery_since=None)
+            break_sequence()
             return False, "invalid reading"
     if r is None:
-        h["threshold_count"] = 0
-        h["battery_count"] = 0
-        h["battery_since"] = None
-        last = h["last_battery"]
+        break_sequence()
         elapsed = now - last if last is not None else -1
         return (
             bool(c["loss_timeout"] and h["confirmed"] and elapsed >= c["loss_timeout"]),
@@ -4451,18 +4463,22 @@ def evaluate(c, history, addr, r, now):
     on = r["source"] == 5
     if not on:
         # Other sources (bypass, booster, reducer, off) do not establish battery outage.
-        h.update(battery_count=0, threshold_count=0, last_battery=None, confirmed=False, battery_since=None)
+        h.update(battery_count=0, threshold_count=0, last_battery=None,
+                 confirmed=False, battery_since=None, outage_start_confirmed=False)
         return False, "not on battery"
-    last = h.get("last_battery")
-    if h.get("battery_since") is None or now < h["battery_since"] or (last is not None and now - last > 2 * c.get("poll", 5) + 10):
-        h.update(battery_since=now, battery_count=0, threshold_count=0, confirmed=False)
+    if not recent:
+        h.update(battery_since=now, battery_count=0, threshold_count=0,
+                 confirmed=False, outage_start_confirmed=False)
     h["battery_count"] += 1
     h["last_battery"] = now
     if h["battery_count"] >= 2:
         h["confirmed"] = True
+        h["outage_start_confirmed"] = True
     if r["battery_status"] in (3, 4):
         return True, "UPS reports low/depleted battery while on battery"
     limit = c.get("max_battery_seconds", 0)
+    # Preserve the confirmed start, but require two fresh battery samples
+    # after a gap before the elapsed-time trigger may authorize shutdown.
     if limit and h["battery_count"] >= 2 and now - h["battery_since"] >= limit:
         return True, "maximum time on battery reached"
     critical = r["charge"] <= c["charge"] or r["runtime"] <= c["runtime"]
@@ -4526,8 +4542,15 @@ def initialize_decision_clock(state, boot_id):
             scope["history"] = {}
         else:
             for history in scope.get("history", {}).values():
-                # Require fresh readings after a service restart.
-                history.update(battery_count=0, threshold_count=0, confirmed=False)
+                # Retain only an established outage start on the same boot.
+                # Fresh consecutive readings must requalify any authorization.
+                established = bool(history.get("outage_start_confirmed", history.get("confirmed", False))
+                                   and history.get("battery_since") is not None
+                                   and history.get("last_battery") is not None)
+                history.update(battery_count=0, threshold_count=0, confirmed=False,
+                               outage_start_confirmed=established)
+                if not established:
+                    history["battery_since"] = None
     state["clock_boot_id"] = boot_id
 # END MODULE decision.py
 
@@ -4550,7 +4573,7 @@ REPLAY_INPUT_LIMIT = 16384
 REPLAY_POLICY_RANGES = {"poll": (5, 60), "charge": (1, 100), "runtime": (1, 120),
                         "confirm": (2, 10), "loss_timeout": (0, 3600),
                         "max_battery_seconds": (0, 86400), "recovery_seconds": (0, 3600)}
-REPLAY_HISTORY_FIELDS = ("battery_count", "threshold_count", "last_battery", "confirmed", "battery_since")
+REPLAY_HISTORY_FIELDS = ("battery_count", "threshold_count", "last_battery", "confirmed", "battery_since", "outage_start_confirmed")
 REPLAY_READING_FIELDS = ("source", "battery_status", "seconds", "charge", "runtime")
 
 
@@ -4609,7 +4632,7 @@ def replay_scope_projection(state, addresses):
             val = h[key]
             if key in ("battery_count", "threshold_count"):
                 item[key] = replay_number(val, 0, 2**53)
-            elif key == "confirmed":
+            elif key in ("confirmed", "outage_start_confirmed"):
                 if type(val) is not bool:
                     raise ValueError("Invalid confirmed-outage marker.")
                 item[key] = val
@@ -5874,11 +5897,250 @@ def scheduled_health(config):
         LOG.warning("Scheduled receiver health check failed")
 
 
+# BEGIN MODULE electrical_telemetry.py
+"""Optional electrical telemetry primitives; no installed polling or dispatch.
+
+RFC1628 output true power is watts, output current is tenths of RMS amps.
+Only measured complete output-line inventories produce an aggregate.
+No outlet-group or per-feed measurements are inferred.
+"""
+from fractions import Fraction
+
+PREFIX = ".1.3.6.1.2.1.33.1."
+MAX_LINES = 16
+MAX_WATTS = 10000000
+MAX_SAMPLES = 20 * 14 * 24 * 60 * 12
+OUTPUT_LINES_OID = PREFIX + "4.3.0"
+OUTPUT_FREQUENCY_OID = PREFIX + "4.2.0"
+
+
+def line_count(value):
+    if type(value) is not int or not 1 <= value <= MAX_LINES:
+        raise ValueError("Unsupported output line inventory.")
+    return value
+
+
+def output_line_oids(count):
+    count = line_count(count)
+    return [PREFIX + f"4.4.1.{field}.{index}"
+            for index in range(1, count+1) for field in (2, 3, 4, 5)]
+
+
+def bounded(value, maximum):
+    return value if type(value) is int and 0 <= value <= maximum else None
+
+
+def decode_output(count, values, frequency=None):
+    count = line_count(count)
+    if not isinstance(values, (list,tuple)) or len(values) != count*4:
+        raise ValueError("Incomplete output line inventory.")
+    lines=[]
+    for index in range(count):
+        voltage,current,watts,load=values[4*index:4*index+4]
+        lines.append(dict(line=index+1, voltage_v=bounded(voltage,1000),
+                          current_deci_a=bounded(current,100000),
+                          true_watts=bounded(watts,MAX_WATTS),
+                          load_percent=bounded(load,200)))
+    watts=[row["true_watts"] for row in lines]
+    total=sum(watts) if all(v is not None for v in watts) else None
+    if total is not None and total>MAX_WATTS:
+        total=None
+    return dict(schema=1, output_true_watts=total, output_frequency_deci_hz=bounded(frequency,1000),
+                lines=lines, outlet_groups=None, diagnostic_only=True)
+
+
+def read_output_candidate(read_scalar, read_batch):
+    """Bounded read-only callback contract; recheck line count after sampling."""
+    count=line_count(read_scalar(OUTPUT_LINES_OID))
+    values=read_batch(output_line_oids(count))
+    if line_count(read_scalar(OUTPUT_LINES_OID))!=count:
+        raise ValueError("Output line inventory changed during sampling.")
+    try:
+        frequency=read_scalar(OUTPUT_FREQUENCY_OID)
+    except (RuntimeError,OSError,ValueError):
+        frequency=None
+    return decode_output(count,values,frequency)
+
+
+def power_intervals(samples, start, end, max_gap=90):
+    """Integrate only adjacent valid samples within a bounded gap.
+
+    Input: strictly increasing (integer UTC epoch seconds, measured watts or
+    None) pairs for ONE UPS and generation. Include adjacent boundary samples
+    when available. No interpolation over missing rows or unobserved gaps.
+    Results are exact rational watt-seconds and covered seconds.
+    """
+    if (type(start) is not int or type(end) is not int or not 0<=start<end<2**53
+            or end-start>14*86400 or type(max_gap) is not int or not 1<=max_gap<=180):
+        raise ValueError("Invalid bounded energy interval.")
+    previous=None
+    count=0
+    energy=Fraction(0)
+    covered=0
+    peak=None
+    for sample in samples:
+        count+=1
+        if count>MAX_SAMPLES or not isinstance(sample,(tuple,list)) or len(sample)!=2:
+            raise ValueError("Invalid bounded sample stream.")
+        at,watts=sample
+        if type(at) is not int or not 0<=at<2**53 or (previous is not None and at<=previous[0]):
+            raise ValueError("Nonmonotonic or duplicate power timestamp.")
+        watts=bounded(watts,MAX_WATTS)
+        if watts is not None and start<=at<end:
+            peak=watts if peak is None else max(peak,watts)
+        if previous is not None:
+            before,old=previous
+            delta=at-before
+            lo,hi=max(start,before),min(end,at)
+            if lo<hi and delta<=max_gap and old is not None and watts is not None:
+                w0=Fraction(old)+Fraction((watts-old)*(lo-before),delta)
+                w1=Fraction(old)+Fraction((watts-old)*(hi-before),delta)
+                energy+=(w0+w1)*Fraction(hi-lo,2)
+                covered+=hi-lo
+        previous=at,watts
+    return dict(watt_seconds=energy,covered_seconds=covered,window_seconds=end-start,peak_sample_watts=peak)
+
+
+def summarize_power(samples,start,end,max_gap=90):
+    result=power_intervals(samples,start,end,max_gap)
+    covered=result["covered_seconds"]
+    seconds=result["window_seconds"]
+    return dict(output_kwh=float(result["watt_seconds"]/3600000) if covered else None,
+                covered_seconds=covered,window_seconds=seconds,coverage=covered/seconds,
+                peak_sample_watts=result["peak_sample_watts"],method="bounded-trapezoidal-estimate",
+                full_window=covered==seconds)
+
+
+def aggregate_aligned_output(inventory, readings):
+    """Sum simultaneous complete UPS output samples, NOT facility consumption.
+
+    Cascaded or shared loads can double-count power. Caller must establish
+    independent measurement scope; no aggregate is returned for missing units.
+    """
+    if (not isinstance(inventory,list) or not 1<=len(inventory)<=20
+            or any(not isinstance(a,str) or not a for a in inventory)
+            or len(set(inventory))!=len(inventory) or not isinstance(readings,dict)
+            or set(readings)!=set(inventory)):
+        raise ValueError("Invalid aligned measurement inventory.")
+    values=[bounded(readings[a],MAX_WATTS) for a in inventory]
+    return sum(values) if all(v is not None for v in values) else None
+
+# Pure graph helpers only. Integration must reuse the existing HistoryStore
+# and HistoryWriter; no parallel database or polling service is authorized.
+ELECTRICAL_RETENTION = 14 * 86400
+ELECTRICAL_SLOT_SECONDS = 30
+
+ELECTRICAL_GRAPH_MAX_POINTS=720
+ELECTRICAL_GRAPH_MAX_ROWS=ELECTRICAL_RETENTION//5+16
+
+
+def validate_graph_window(start,end,bucket_seconds,max_gap):
+    if (type(start) is not int or type(end) is not int or not 0<=start<end<2**53
+            or end-start>ELECTRICAL_RETENTION or type(max_gap) is not int
+            or not 1<=max_gap<=180):
+        raise ValueError("Invalid electrical graph window.")
+    duration=end-start
+    if bucket_seconds is None:
+        minimum=(duration+ELECTRICAL_GRAPH_MAX_POINTS-1)//ELECTRICAL_GRAPH_MAX_POINTS
+        bucket_seconds=max(30,((minimum+29)//30)*30)
+    if (type(bucket_seconds) is not int or not 30<=bucket_seconds<=ELECTRICAL_RETENTION
+            or (duration+bucket_seconds-1)//bucket_seconds>ELECTRICAL_GRAPH_MAX_POINTS):
+        raise ValueError("Electrical graph point budget exceeded.")
+    return bucket_seconds
+
+
+def power_graph(samples,start,end,*,bucket_seconds=None,max_gap=90,session_boundaries=False):
+    """One bounded streaming pass. Buckets expose coverage and sample extrema.
+
+    A partially covered bucket never claims a continuous line. Its mean is
+    over covered seconds only, not the full requested bucket duration.
+    """
+    width=validate_graph_window(start,end,bucket_seconds,max_gap)
+    bins=[dict(start=lo,end=min(end,lo+width),energy=Fraction(0),covered=0,
+               minimum=None,maximum=None,samples=0,missing=0)
+          for lo in range(start,end,width)]
+    previous=None
+    count=0
+    for sample in samples:
+        count+=1
+        if count>ELECTRICAL_GRAPH_MAX_ROWS or not isinstance(sample,(list,tuple)) or len(sample)!=(3 if session_boundaries else 2):
+            raise ValueError("Electrical graph sample budget exceeded.")
+        at,watts=sample[:2]
+        session=sample[2] if session_boundaries else None
+        if type(at) is not int or not 0<=at<2**53 or (previous is not None and at<=previous[0]):
+            raise ValueError("Invalid electrical graph sample order.")
+        watts=bounded(watts,MAX_WATTS)
+        if start<=at<end:
+            row=bins[(at-start)//width]
+            if watts is None:
+                row["missing"]+=1
+            else:
+                row["samples"]+=1
+                row["minimum"]=watts if row["minimum"] is None else min(row["minimum"],watts)
+                row["maximum"]=watts if row["maximum"] is None else max(row["maximum"],watts)
+        if previous is not None:
+            before,old,prior_session=previous
+            delta=at-before
+            lo,hi=max(start,before),min(end,at)
+            if lo<hi and delta<=max_gap and old is not None and watts is not None and session==prior_session:
+                while lo<hi:
+                    row=bins[(lo-start)//width]
+                    stop=min(hi,row["end"])
+                    w0=Fraction(old)+Fraction((watts-old)*(lo-before),delta)
+                    w1=Fraction(old)+Fraction((watts-old)*(stop-before),delta)
+                    row["energy"]+=(w0+w1)*Fraction(stop-lo,2)
+                    row["covered"]+=stop-lo
+                    lo=stop
+        previous=at,watts,session
+    points=[]
+    total_energy=Fraction(0)
+    total_covered=0
+    for row in bins:
+        covered=row["covered"]
+        duration=row["end"]-row["start"]
+        total_energy+=row["energy"]
+        total_covered+=covered
+        points.append(dict(start=row["start"],end=row["end"],covered_seconds=covered,
+                           average_watts=float(row["energy"]/covered) if covered else None,
+                           output_kwh=float(row["energy"]/3600000) if covered else None,
+                           minimum_sample_watts=row["minimum"],maximum_sample_watts=row["maximum"],
+                           valid_samples=row["samples"],missing_samples=row["missing"],
+                           continuous=covered==duration))
+    return dict(schema=1,start=start,end=end,bucket_seconds=width,
+                output_kwh=float(total_energy/3600000) if total_covered else None,
+                covered_seconds=total_covered,window_seconds=end-start,
+                coverage=total_covered/(end-start),points=points,
+                method="bounded-trapezoidal-estimate")
+
+
+def electrical_graph_csv(graph):
+    """Bounded export of this graph only; no raw secrets or configuration."""
+    import csv
+    import io
+    fields=("start","end","covered_seconds","average_watts","output_kwh",
+            "minimum_sample_watts","maximum_sample_watts","valid_samples","missing_samples","continuous")
+    points=graph["points"]
+    if not isinstance(points,list) or not 1<=len(points)<=ELECTRICAL_GRAPH_MAX_POINTS:
+        raise ValueError("Electrical graph export point budget exceeded.")
+    stream=io.StringIO(newline="")
+    writer=csv.writer(stream,lineterminator="\n")
+    writer.writerow(fields)
+    for row in points:
+        if not isinstance(row,dict) or set(row)!=set(fields):
+            raise ValueError("Invalid electrical graph export row.")
+        values=[row[k] for k in fields]
+        if any(v is not None and type(v) not in (int,float,bool) for v in values):
+            raise ValueError("Invalid electrical graph export value.")
+        writer.writerow(values)
+    return stream.getvalue()
+# END MODULE electrical_telemetry.py
 # BEGIN MODULE history.py
 """Bounded optional history. No network or shutdown commands."""
 import ipaddress
+import itertools
 import os
 import queue
+import re
 import sqlite3
 import threading
 import time
@@ -5912,6 +6174,62 @@ def history_sample(address, reading, stamp, validate, metrics=None):
             voltage if type(voltage) is int and 0 <= voltage <= 1000 else None)
 
 
+def history_power_fields(row, metrics, context):
+    # Separate asynchronous metric observation time from the main poll time.
+    if row[2] == "unknown" or not isinstance(metrics, dict) or context is None:
+        return (None, None, None)
+    observed, session = context
+    watts = metrics.get("output_watts")
+    if (type(watts) is not int or not 0 <= watts <= 10000000
+            or type(observed) is not int or not 0 <= row[0] - observed <= 90
+            or not isinstance(session, str) or not re.fullmatch(r"[0-9a-f]{32}", session)):
+        return (None, None, None)
+    return watts, observed, session
+
+
+def history_power_stream(rows, start, end, deadline):
+    """Deduplicate reused metric snapshots; break missing/session intervals."""
+    last, prior_value, prior_session = -1, None, None
+    for index, (at, watts, observed, session) in enumerate(rows):
+        if index >= 14*86400//5+16 or index % 256 == 0 and time.monotonic() >= deadline:
+            raise ValueError("Electrical history budget exceeded.")
+        valid = (type(watts) is int and 0 <= watts <= 10000000
+                 and type(observed) is int and start <= observed <= min(at, end)
+                 and at-observed <= 90 and isinstance(session, str)
+                 and re.fullmatch(r"[0-9a-f]{32}", session))
+        if valid and observed > last:
+            last, prior_value, prior_session = observed, watts, session
+            yield observed, watts, session
+        elif valid and (observed, watts, session) == (last, prior_value, prior_session):
+            continue  # Reusing an old metrics.json is not a new measurement.
+        elif prior_value is not None and at > last:
+            last, prior_value, prior_session = at, None, None
+            yield at, None, None
+
+
+def history_power_read(db, address, start, end):
+    if not 0 < end-start <= 14*86400:
+        return None
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='power_samples'").fetchone():
+        return None  # Read before the writer migration; legacy rows stay readable.
+    if not db.execute("""SELECT 1 FROM power_samples WHERE address=? AND at>=? AND at<=?
+                          LIMIT 1""", (address,start,end)).fetchone():
+        return None
+    raw = db.execute("""SELECT s.at,p.watts,p.observed,p.session FROM samples s
+                         LEFT JOIN power_samples p ON p.address=s.address AND p.at=s.at
+                         WHERE s.address=? AND s.at>=? AND s.at<=? ORDER BY s.at
+                         LIMIT ?""", (address,start,end,14*86400//5+17))
+    graph = power_graph(history_power_stream(raw,start,end,time.monotonic()+1.5),
+                        start,end,max_gap=180,session_boundaries=True)
+    points = [[r[k] for k in ("start","end","covered_seconds","average_watts","output_kwh",
+                              "minimum_sample_watts","maximum_sample_watts","valid_samples",
+                              "missing_samples","continuous")] for r in graph["points"]]
+    if not graph["covered_seconds"] and not any(r[7] for r in points):
+        return None
+    return dict(schema=1, covered_seconds=graph["covered_seconds"], output_kwh=graph["output_kwh"],
+                points=points)
+
+
 def history_storage_available(path):
     """Best-effort headroom check; other processes can still consume storage."""
     v = os.statvfs(path.parent)
@@ -5943,6 +6261,17 @@ class HistoryStore:
         # UPSERT below avoids REPLACE deleting an existing primary key.
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            # Keep the original seven-column table unchanged, including
+            # for rollback to the previous writer. Related electrical data
+            # shares this database, page cap, retention and transaction.
+            self.db.execute("""CREATE TABLE IF NOT EXISTS power_samples (
+                address TEXT NOT NULL, at INTEGER NOT NULL, watts INTEGER NOT NULL
+                CHECK(watts>=0 AND watts<=10000000), observed INTEGER NOT NULL,
+                session TEXT NOT NULL, PRIMARY KEY(address,at)) WITHOUT ROWID""")
+            self.db.execute("""CREATE TRIGGER IF NOT EXISTS power_samples_delete AFTER DELETE ON samples
+                BEGIN DELETE FROM power_samples WHERE address=OLD.address AND at=OLD.at; END""")
+            self.db.execute("""CREATE TRIGGER IF NOT EXISTS power_samples_update AFTER UPDATE ON samples
+                BEGIN DELETE FROM power_samples WHERE address=OLD.address AND at=OLD.at; END""")
             self.db.execute("""CREATE TABLE IF NOT EXISTS history_count (
                 id INTEGER PRIMARY KEY CHECK(id=1),
                 rows INTEGER NOT NULL CHECK(rows>=0))""")
@@ -5961,10 +6290,27 @@ class HistoryStore:
         if not history_storage_available(self.path):
             raise OSError("Optional history paused to preserve incident storage headroom.")
         with self.db:
-            self.db.executemany("""INSERT INTO samples VALUES (?,?,?,?,?,?,?)
-                ON CONFLICT(address,at) DO UPDATE SET source=excluded.source,
-                charge=excluded.charge,runtime=excluded.runtime,
-                load=excluded.load,voltage=excluded.voltage""", rows)
+            pending=iter(rows)
+            while True:
+                batch=list(itertools.islice(pending,1024))
+                if not batch:
+                    break
+                self.db.executemany("""INSERT INTO samples VALUES (?,?,?,?,?,?,?)
+                    ON CONFLICT(address,at) DO UPDATE SET source=excluded.source,
+                    charge=excluded.charge,runtime=excluded.runtime,
+                    load=excluded.load,voltage=excluded.voltage""", (row[:7] for row in batch))
+                # Last entry wins within a batch, including a missing value.
+                electrical={}
+                for row in batch:
+                    if len(row) not in (7,10):
+                        raise ValueError("Invalid history sample.")
+                    key=(row[1],row[0])
+                    if len(row)==10 and row[7] is not None:
+                        electrical[key]=(*key,*row[7:])
+                    else:
+                        electrical.pop(key,None)
+                self.db.executemany("INSERT INTO power_samples VALUES (?,?,?,?,?)",
+                                    electrical.values())
             self.db.execute("DELETE FROM samples WHERE at < ?", (int(now)-retention*86400,))
             # At 20 UPS and the minimum five-second poll, even a transition on
             # every poll fits a 14-day window (4,838,420 inclusive samples).
@@ -6030,10 +6376,18 @@ def history_read(path, address, hours, now, retention=None, dropped=None):
             estimate = round(HISTORY_MAX_ROWS*(recent_last-recent_first)/recent/86400,2)
             if retention is not None:
                 estimate = min(retention,estimate)
-        return dict(empty, rows=[list(row) for row in rows], diagnostics=dict(
+        result = dict(empty, rows=[list(row) for row in rows], diagnostics=dict(
             total_rows=total,max_rows=HISTORY_MAX_ROWS,oldest=oldest,newest=newest,
             address_oldest=first,address_newest=last,estimated_days=estimate,
             configured_days=retention,dropped_session=dropped))
+        # Optional electrical work is isolated from ordinary retained history.
+        try:
+            power = history_power_read(db,address,start,end)
+            if power is not None:
+                result["power"] = power
+        except (sqlite3.Error, ValueError):
+            pass
+        return result
     finally:
         db.close()
 
@@ -6087,14 +6441,14 @@ class HistoryWriter:
         self.thread = threading.Thread(target=self.run, daemon=True, name="pveups-history")
         self.thread.start()
 
-    def submit(self, readings, stamp, metrics=None):
+    def submit(self, readings, stamp, metrics=None, power_context=None):
         rows, pending = [], {}
         metrics = metrics or {}
         for address, reading in readings:
             row = history_sample(address, reading, stamp, self.validate, metrics.get(address))
             previous = self.last.get(address)
             if not previous or row[0]-previous[0] >= HISTORY_INTERVAL or row[2] != previous[1] or row[0] < previous[0]:
-                rows.append(row)
+                rows.append(row + history_power_fields(row,metrics.get(address),power_context))
                 pending[address] = (row[0], row[2])
         if not rows:
             return
@@ -6157,7 +6511,7 @@ def monitor_loop(c, armed):
     LOG.info("PVEUPS %s started. Automatic protection enabled: %s", VERSION, armed)
     import threading
 
-    threading.Thread(target=local_metrics_loop, args=(c,), daemon=True).start()
+    threading.Thread(target=local_metrics_loop, args=(c,epoch), daemon=True).start()
     health_executor = cf.ThreadPoolExecutor(max_workers=1)
     health_future = None
     health_due = 0
@@ -6229,14 +6583,17 @@ def monitor_loop(c, armed):
             except Exception:
                 LOG.warning("Local power notification unavailable")
             if history_writer is not None:
+                power_context = None
                 try:
                     metric_data = json.loads((STATE / "metrics.json").read_text())
                     metrics = metric_data.get("metrics", {}) if (metric_data.get("generation") == c.get("generation")
                         and 0 <= now - metric_data["at"] <= 90) else {}
+                    if metrics and metric_data.get("session") == epoch:
+                        power_context = (int(metric_data["at"]),epoch)
                 except (OSError, ValueError, KeyError, TypeError, AttributeError):
                     metrics = {}
                 try:
-                    history_writer.submit(readings, now, metrics)
+                    history_writer.submit(readings, now, metrics, power_context)
                     if runtime_monotonic() >= history_status_due:
                         save_state(dict(generation=c.get("generation"),at=now,dropped_session=history_writer.dropped), "history-status.json")
                         history_status_due = runtime_monotonic()+60
@@ -6603,12 +6960,12 @@ def local_read_metrics(u):
     return metrics
 
 
-def local_metrics_loop(c):
+def local_metrics_loop(c, session=None):
     while True:
         try:
             metrics = dict(parallel(c["ups"], lambda u: (u["ip"], local_read_metrics(u))))
             save_state(
-                {"generation": c.get("generation"), "at": runtime_wall(), "metrics": metrics},
+                {"generation": c.get("generation"), "at": runtime_wall(), "metrics": metrics, "session": session},
                 "metrics.json",
             )
         except Exception:

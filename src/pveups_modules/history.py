@@ -1,7 +1,9 @@
 """Bounded optional history. No network or shutdown commands."""
 import ipaddress
+import itertools
 import os
 import queue
+import re
 import sqlite3
 import threading
 import time
@@ -35,6 +37,62 @@ def history_sample(address, reading, stamp, validate, metrics=None):
             voltage if type(voltage) is int and 0 <= voltage <= 1000 else None)
 
 
+def history_power_fields(row, metrics, context):
+    # Separate asynchronous metric observation time from the main poll time.
+    if row[2] == "unknown" or not isinstance(metrics, dict) or context is None:
+        return (None, None, None)
+    observed, session = context
+    watts = metrics.get("output_watts")
+    if (type(watts) is not int or not 0 <= watts <= 10000000
+            or type(observed) is not int or not 0 <= row[0] - observed <= 90
+            or not isinstance(session, str) or not re.fullmatch(r"[0-9a-f]{32}", session)):
+        return (None, None, None)
+    return watts, observed, session
+
+
+def history_power_stream(rows, start, end, deadline):
+    """Deduplicate reused metric snapshots; break missing/session intervals."""
+    last, prior_value, prior_session = -1, None, None
+    for index, (at, watts, observed, session) in enumerate(rows):
+        if index >= 14*86400//5+16 or index % 256 == 0 and time.monotonic() >= deadline:
+            raise ValueError("Electrical history budget exceeded.")
+        valid = (type(watts) is int and 0 <= watts <= 10000000
+                 and type(observed) is int and start <= observed <= min(at, end)
+                 and at-observed <= 90 and isinstance(session, str)
+                 and re.fullmatch(r"[0-9a-f]{32}", session))
+        if valid and observed > last:
+            last, prior_value, prior_session = observed, watts, session
+            yield observed, watts, session
+        elif valid and (observed, watts, session) == (last, prior_value, prior_session):
+            continue  # Reusing an old metrics.json is not a new measurement.
+        elif prior_value is not None and at > last:
+            last, prior_value, prior_session = at, None, None
+            yield at, None, None
+
+
+def history_power_read(db, address, start, end):
+    if not 0 < end-start <= 14*86400:
+        return None
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='power_samples'").fetchone():
+        return None  # Read before the writer migration; legacy rows stay readable.
+    if not db.execute("""SELECT 1 FROM power_samples WHERE address=? AND at>=? AND at<=?
+                          LIMIT 1""", (address,start,end)).fetchone():
+        return None
+    raw = db.execute("""SELECT s.at,p.watts,p.observed,p.session FROM samples s
+                         LEFT JOIN power_samples p ON p.address=s.address AND p.at=s.at
+                         WHERE s.address=? AND s.at>=? AND s.at<=? ORDER BY s.at
+                         LIMIT ?""", (address,start,end,14*86400//5+17))
+    graph = power_graph(history_power_stream(raw,start,end,time.monotonic()+1.5),
+                        start,end,max_gap=180,session_boundaries=True)
+    points = [[r[k] for k in ("start","end","covered_seconds","average_watts","output_kwh",
+                              "minimum_sample_watts","maximum_sample_watts","valid_samples",
+                              "missing_samples","continuous")] for r in graph["points"]]
+    if not graph["covered_seconds"] and not any(r[7] for r in points):
+        return None
+    return dict(schema=1, covered_seconds=graph["covered_seconds"], output_kwh=graph["output_kwh"],
+                points=points)
+
+
 def history_storage_available(path):
     """Best-effort headroom check; other processes can still consume storage."""
     v = os.statvfs(path.parent)
@@ -66,6 +124,17 @@ class HistoryStore:
         # UPSERT below avoids REPLACE deleting an existing primary key.
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            # Keep the original seven-column table unchanged, including
+            # for rollback to the previous writer. Related electrical data
+            # shares this database, page cap, retention and transaction.
+            self.db.execute("""CREATE TABLE IF NOT EXISTS power_samples (
+                address TEXT NOT NULL, at INTEGER NOT NULL, watts INTEGER NOT NULL
+                CHECK(watts>=0 AND watts<=10000000), observed INTEGER NOT NULL,
+                session TEXT NOT NULL, PRIMARY KEY(address,at)) WITHOUT ROWID""")
+            self.db.execute("""CREATE TRIGGER IF NOT EXISTS power_samples_delete AFTER DELETE ON samples
+                BEGIN DELETE FROM power_samples WHERE address=OLD.address AND at=OLD.at; END""")
+            self.db.execute("""CREATE TRIGGER IF NOT EXISTS power_samples_update AFTER UPDATE ON samples
+                BEGIN DELETE FROM power_samples WHERE address=OLD.address AND at=OLD.at; END""")
             self.db.execute("""CREATE TABLE IF NOT EXISTS history_count (
                 id INTEGER PRIMARY KEY CHECK(id=1),
                 rows INTEGER NOT NULL CHECK(rows>=0))""")
@@ -84,10 +153,27 @@ class HistoryStore:
         if not history_storage_available(self.path):
             raise OSError("Optional history paused to preserve incident storage headroom.")
         with self.db:
-            self.db.executemany("""INSERT INTO samples VALUES (?,?,?,?,?,?,?)
-                ON CONFLICT(address,at) DO UPDATE SET source=excluded.source,
-                charge=excluded.charge,runtime=excluded.runtime,
-                load=excluded.load,voltage=excluded.voltage""", rows)
+            pending=iter(rows)
+            while True:
+                batch=list(itertools.islice(pending,1024))
+                if not batch:
+                    break
+                self.db.executemany("""INSERT INTO samples VALUES (?,?,?,?,?,?,?)
+                    ON CONFLICT(address,at) DO UPDATE SET source=excluded.source,
+                    charge=excluded.charge,runtime=excluded.runtime,
+                    load=excluded.load,voltage=excluded.voltage""", (row[:7] for row in batch))
+                # Last entry wins within a batch, including a missing value.
+                electrical={}
+                for row in batch:
+                    if len(row) not in (7,10):
+                        raise ValueError("Invalid history sample.")
+                    key=(row[1],row[0])
+                    if len(row)==10 and row[7] is not None:
+                        electrical[key]=(*key,*row[7:])
+                    else:
+                        electrical.pop(key,None)
+                self.db.executemany("INSERT INTO power_samples VALUES (?,?,?,?,?)",
+                                    electrical.values())
             self.db.execute("DELETE FROM samples WHERE at < ?", (int(now)-retention*86400,))
             # At 20 UPS and the minimum five-second poll, even a transition on
             # every poll fits a 14-day window (4,838,420 inclusive samples).
@@ -153,10 +239,18 @@ def history_read(path, address, hours, now, retention=None, dropped=None):
             estimate = round(HISTORY_MAX_ROWS*(recent_last-recent_first)/recent/86400,2)
             if retention is not None:
                 estimate = min(retention,estimate)
-        return dict(empty, rows=[list(row) for row in rows], diagnostics=dict(
+        result = dict(empty, rows=[list(row) for row in rows], diagnostics=dict(
             total_rows=total,max_rows=HISTORY_MAX_ROWS,oldest=oldest,newest=newest,
             address_oldest=first,address_newest=last,estimated_days=estimate,
             configured_days=retention,dropped_session=dropped))
+        # Optional electrical work is isolated from ordinary retained history.
+        try:
+            power = history_power_read(db,address,start,end)
+            if power is not None:
+                result["power"] = power
+        except (sqlite3.Error, ValueError):
+            pass
+        return result
     finally:
         db.close()
 
@@ -210,14 +304,14 @@ class HistoryWriter:
         self.thread = threading.Thread(target=self.run, daemon=True, name="pveups-history")
         self.thread.start()
 
-    def submit(self, readings, stamp, metrics=None):
+    def submit(self, readings, stamp, metrics=None, power_context=None):
         rows, pending = [], {}
         metrics = metrics or {}
         for address, reading in readings:
             row = history_sample(address, reading, stamp, self.validate, metrics.get(address))
             previous = self.last.get(address)
             if not previous or row[0]-previous[0] >= HISTORY_INTERVAL or row[2] != previous[1] or row[0] < previous[0]:
-                rows.append(row)
+                rows.append(row + history_power_fields(row,metrics.get(address),power_context))
                 pending[address] = (row[0], row[2])
         if not rows:
             return

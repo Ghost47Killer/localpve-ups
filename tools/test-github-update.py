@@ -22,6 +22,9 @@ class GitHubTests(unittest.TestCase):
         self.ci = dict(id=111, head_sha=new, event="push", head_branch="main", status="completed",
                        conclusion="success", repository=dict(full_name=w["GH_REPO"]),
                        path=".github/workflows/lab-regression.yml", name="PVEUPS regression checks")
+        self.security = dict(self.ci, id=222, name="PVEUPS security checks",
+                             path=".github/workflows/security.yml")
+        self.security_runs = [self.security]
         self.compare = dict(status="ahead", merge_base_commit=dict(sha=old))
         self.files = {name:name.encode() for name in w["GH_FILES"]}
         self.manifest = "".join(hashlib.sha256(data).hexdigest()+"  "+path+"\n"
@@ -33,6 +36,8 @@ class GitHubTests(unittest.TestCase):
             return json.dumps(self.pin).encode()
         if key == "actions/runs/111":
             return json.dumps(self.ci).encode()
+        if key == "security-runs/"+new:
+            return json.dumps({"workflow_runs": self.security_runs}).encode()
         if key == "compare/"+old+"..."+new:
             return json.dumps(self.compare).encode()
         self.assertTrue(key.startswith(new+"/"))
@@ -63,6 +68,43 @@ class GitHubTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             w["gh_json"](b'{"version":1,"version":2}')
 
+    def future_release(self):
+        self.pin["version"] = "1.0.7"
+        self.pin["migrations"].append("1.0.7")
+
+    def test_future_update_requires_exact_successful_security_receipt(self):
+        self.future_release()
+        ready, _ = self.verify()
+        self.assertEqual(ready["security_run"], 222)
+        self.assertEqual(self.verify(ready)[1], self.files)
+        for edits in (dict(head_sha=old), dict(event="pull_request"),
+                      dict(head_branch="other"), dict(path=".github/workflows/other.yml"),
+                      dict(name="other"), dict(repository={"full_name":"other"}),
+                      dict(status="in_progress"), dict(conclusion="failure"),
+                      dict(conclusion="cancelled"), dict(id=True)):
+            with patch.dict(self.security, edits), self.assertRaises(ValueError):
+                self.verify()
+        self.security_runs = []
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_newer_failed_security_run_blocks_stale_success(self):
+        self.future_release()
+        self.security_runs.append(dict(self.security, id=223, conclusion="failure"))
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_security_receipt_change_requires_new_approval(self):
+        self.future_release()
+        ready, _ = self.verify()
+        self.security_runs.append(dict(self.security, id=223))
+        with self.assertRaisesRegex(ValueError, "security receipt changed"):
+            self.verify(ready)
+
+    def test_legacy_release_does_not_require_new_workflow(self):
+        self.security_runs = []
+        self.assertNotIn("security_run", self.verify()[0])
+
     def test_pin_changed_at_end(self):
         fetch = self.fetch
         def changed(key, limit):
@@ -75,7 +117,7 @@ class GitHubTests(unittest.TestCase):
             self.verify(self.ready)
 
     def test_fixed_endpoints(self):
-        for value in ("https://example.org", new+"/other", "actions/runs/1?url=x", "../pveups.py"):
+        for value in ("https://example.org", new+"/other", "actions/runs/1?url=x", "../pveups.py", "security-runs/"+new+"?x=1", "security-runs/../other"):
             with self.assertRaises(ValueError):
                 w["gh_download"](None, {}, value, 10)
 

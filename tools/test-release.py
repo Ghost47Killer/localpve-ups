@@ -1103,8 +1103,8 @@ class Release(unittest.TestCase):
         ]
         for name in files:
             (self.tmp / name).write_text("original")
-        for lineage in ("local-patched", "fresh", "earlier-v1", "previous-v1", "v1.0.2", "v1.0.3", "v1.0.4", "v1.0.5", "github", "same-version"):
-            previous = {"earlier-v1": "1.0.0", "previous-v1": "1.0.1", "v1.0.2": "1.0.2", "v1.0.3": "1.0.3", "v1.0.4": "1.0.4", "v1.0.5": "1.0.5", "github": "1.0.5", "same-version": c.VERSION}.get(lineage, m.PREVIOUS)
+        for lineage in ("local-patched", "fresh", "earlier-v1", "previous-v1", "v1.0.2", "v1.0.3", "v1.0.4", "v1.0.5", "v1.0.6", "github", "same-version"):
+            previous = {"earlier-v1": "1.0.0", "previous-v1": "1.0.1", "v1.0.2": "1.0.2", "v1.0.3": "1.0.3", "v1.0.4": "1.0.4", "v1.0.5": "1.0.5", "v1.0.6": "1.0.6", "github": "1.0.6", "same-version": c.VERSION}.get(lineage, m.PREVIOUS)
             (self.tmp / ".managed").write_text(previous)
             (self.tmp / "config.json").write_text(json.dumps(old))
             (self.tmp / "known_hosts").write_text("")
@@ -1619,10 +1619,15 @@ class Release(unittest.TestCase):
         cfg = dict(self.d, max_battery_seconds=10)
         high = dict(battery, charge=90, runtime=60)
         history = {}
-        for tick, reading in [(0, high), (5, high), (6, None), (10, high), (15, high)]:
+        for tick, reading in [(0, high), (5, high), (6, None), (10, high)]:
             self.assertFalse(c.evaluate(cfg, history, "a", reading, tick)[0])
+        # The original confirmed start survives the bounded interruption.
+        # The first fresh sample is insufficient; the second requalifies.
+        self.assertEqual(history["a"]["battery_since"], 0)
+        self.assertTrue(c.evaluate(cfg, history, "a", high, 15)[0])
         self.assertTrue(c.evaluate(cfg, history, "a", high, 20)[0])
         self.assertFalse(c.evaluate(cfg, history, "a", high, 100)[0])
+        self.assertEqual(history["a"]["battery_since"], 100)
 
     def test_readiness_retries_then_only_one_power_request(self):
         self.stub(c, "guarded_power", return_value=(0, "PVEUPS_ACCEPTED_V1"))

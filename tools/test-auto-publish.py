@@ -16,6 +16,10 @@ class PublicationTests(unittest.TestCase):
         out = p.next_pin(old, "1.0.6", "a"*40, 123)
         self.assertEqual(out["migrations"][-3:], ["1.0.4", "1.0.5", "1.0.6"])
         self.assertEqual(old["migrations"][-2:], ["1.0.4", "1.0.5"])
+        next_release = p.next_pin(out, "1.0.7", "b"*40, 124)
+        self.assertEqual(next_release["migrations"][-3:], ["1.0.5", "1.0.6", "1.0.7"])
+        self.assertEqual(out["migrations"][-1], "1.0.6")
+        self.assertTrue(p.security_required("1.0.7"))
         for v in ["1.0.4", "1.0.5", "1.0.7", "1.1.0", "1.0.06"]:
             with self.subTest(v=v), self.assertRaises(RuntimeError):
                 p.next_pin(old, v, "a"*40, 123)
@@ -100,6 +104,16 @@ class PublicationTests(unittest.TestCase):
                    steps=[dict(name="Set up job", conclusion="success")])
         with patch.object(p, "api", side_effect=[dict(workflow_runs=[row]), dict(jobs=[job])]):
             self.assertIsNone(p.receipt(sha, "push", p.REG, "regression", "main"))
+
+    def test_security_required_for_future_publication(self):
+        from unittest.mock import patch
+        with patch.object(p, "receipt", return_value=None) as receipt:
+            self.assertTrue(p.security_receipt("a"*40, "1.0.6", "push", "main"))
+            receipt.assert_not_called()
+            self.assertIsNone(p.security_receipt("a"*40, "1.0.7", "push", "main"))
+            receipt.assert_called_once_with("a"*40, "push", p.SEC, "security", "main")
+            receipt.return_value = 123
+            self.assertEqual(p.security_receipt("b"*40, "1.0.7", "pull_request"), 123)
 
     def test_receipt_exactness(self):
         row = dict(head_sha="a"*40, event="push", status="completed", conclusion="success",

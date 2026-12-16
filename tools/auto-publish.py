@@ -10,6 +10,7 @@ import tempfile
 REPO = "Ghost47Killer/localpve-ups"
 REG = "lab-regression.yml"
 UI = "ui-theme.yml"
+SEC = "security.yml"
 SHA = re.compile(r"[0-9a-f]{40}")
 VERSION = re.compile(r"1\.0\.(0|[1-9][0-9]*)")
 ASSETS = ("SHA256SUMS", "pveups-install.sh", "pveups-update.sh")
@@ -85,12 +86,29 @@ def receipt(sha, event, workflow, job, branch=None, full=True):
         return None
     if full and (not j["steps"] or any(s["conclusion"] != "success" for s in j["steps"])):
         return None
-    required = ({"Validate theme and fixed renderer"} if workflow == UI else {
-        "Verify owner-signed release primitives", "Verify release updater launcher",
-        "Exercise production dashboard and authorization forms over loopback HTTPS"})
+    required = ({
+        UI: {"Validate theme and fixed renderer"},
+        SEC: {"Verify exact source inventory", "Verify encrypted backup export and authenticated roundtrip",
+              "Targeted static and security regressions"},
+        REG: {"Verify owner-signed release primitives", "Verify release updater launcher",
+              "Exercise production dashboard and authorization forms over loopback HTTPS"},
+    }).get(workflow)
+    if required is None:
+        return None
     if not required.issubset({step["name"] for step in j["steps"]}):
         return None
     return r["id"]
+
+
+def security_required(target):
+    require(VERSION.fullmatch(target), "Unsupported release version")
+    return int(target.split(".")[-1]) >= 7
+
+
+def security_receipt(sha, target, event, branch=None):
+    if not security_required(target):
+        return True
+    return receipt(sha, event, SEC, "security", branch)
 
 
 def manifest(sha):
@@ -217,6 +235,7 @@ def reconcile():
                     "Live application receipt mismatch")
             ui = receipt(candidate, "push", UI, "theme", "main")
             require(ui, "Live UI receipt mismatch")
+            require(security_receipt(candidate, target, "push", "main"), "Live security receipt mismatch")
             ensure_assets(candidate, target, old["run_id"], ui, read_only=True)
             print("Verified publication regression, application receipts and downloads", main)
         print("Production already current; no publication.")
@@ -235,7 +254,7 @@ def reconcile():
     require(version(candidate) == target, "Candidate mismatch")
     reg = receipt(candidate, "push", REG, "regression", "main")
     ui = receipt(candidate, "push", UI, "theme", "main")
-    if not reg or not ui:
+    if not reg or not ui or not security_receipt(candidate, target, "push", "main"):
         print("Exact-main gates not successful; retaining prior production.")
         return
     prs = api("commits/" + candidate + "/pulls?per_page=100")
@@ -245,6 +264,8 @@ def reconcile():
     pr = merged[0]
     require(receipt(pr["head"]["sha"], "pull_request", REG, "regression"),
             "Application PR regression not verified")
+    require(security_receipt(pr["head"]["sha"], target, "pull_request"),
+            "Application PR security not verified")
     pin = next_pin(old, target, candidate, reg)
     manifest(candidate)
     for path, pattern in [("src/pveups-web.py", "Installed: v" + target + "<"),
@@ -280,6 +301,8 @@ def reconcile():
             print("Publication PR checks pending or failed; not merging.")
             return
         require(api("git/ref/heads/main")["object"]["sha"] == main, "Main advanced before merge")
+        require(security_receipt(candidate, target, "push", "main"), "Security receipt changed")
+        require(security_receipt(pr["head"]["sha"], target, "pull_request"), "PR security receipt changed")
         verify_tag("v" + target, candidate)
         result = api(f"pulls/{p['number']}/merge", "PUT", {"sha": head, "merge_method": "merge"})
         require(result["merged"], "Publication merge refused")

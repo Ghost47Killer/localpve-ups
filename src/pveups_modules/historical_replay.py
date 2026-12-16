@@ -16,7 +16,7 @@ REPLAY_INPUT_LIMIT = 16384
 REPLAY_POLICY_RANGES = {"poll": (5, 60), "charge": (1, 100), "runtime": (1, 120),
                         "confirm": (2, 10), "loss_timeout": (0, 3600),
                         "max_battery_seconds": (0, 86400), "recovery_seconds": (0, 3600)}
-REPLAY_HISTORY_FIELDS = ("battery_count", "threshold_count", "last_battery", "confirmed", "battery_since")
+REPLAY_HISTORY_FIELDS = ("battery_count", "threshold_count", "last_battery", "confirmed", "battery_since", "outage_start_confirmed")
 REPLAY_READING_FIELDS = ("source", "battery_status", "seconds", "charge", "runtime")
 
 
@@ -75,7 +75,7 @@ def replay_scope_projection(state, addresses):
             val = h[key]
             if key in ("battery_count", "threshold_count"):
                 item[key] = replay_number(val, 0, 2**53)
-            elif key == "confirmed":
+            elif key in ("confirmed", "outage_start_confirmed"):
                 if type(val) is not bool:
                     raise ValueError("Invalid confirmed-outage marker.")
                 item[key] = val

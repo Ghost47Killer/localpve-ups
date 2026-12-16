@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.7 — candidate (publication pending)
+
+- Consolidates PRs #21, #41 and #43: measured electrical history, coverage-aware output energy and peak values, authenticated electrical CSV, shutdown evidence and outage requalification.
+- Adds private backup controls, optional console-only age-encrypted export, effective security inspection and exact application security receipts for standard automatic publication and updated browser verification.
+- Supports v1.0.6 migration and v1.0.7 repair; existing SSH launchers require a verified replacement, while the standard dashboard uses the published compatible payload.
+- Production remains pinned to v1.0.6 until exact PR/main checks and automatic publication succeed. Independent review, installed and physical acceptance remain separate.
+
 ## 1.0.6 — candidate (publication pending)
 
 - Consolidates PRs #37 and #39: responsive Proxmox management, History navigation, separated settings categories, protection readiness review, measured watts/voltage and a routine telemetry log filter.

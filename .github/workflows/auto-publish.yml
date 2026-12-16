@@ -1,7 +1,7 @@
 name: PVEUPS automatic production publication
 on:
   workflow_run:
-    workflows: ["PVEUPS regression checks", "PVEUPS UI theme checks"]
+    workflows: ["PVEUPS regression checks", "PVEUPS UI theme checks", "PVEUPS security checks"]
     types: [completed]
     branches: [main]
   schedule:

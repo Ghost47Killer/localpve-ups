@@ -32,9 +32,9 @@ if [[ $mode == install ]]; then
     fi
 fi
 cat > "$work/pins" <<'PINS'
-61290649bd610ae1b65ad0cd81b0bdba1a026a2c912854210f3653564e8b4cd9  pveups-update.sh
-cef31514d20dae745aa351f0b1445882556679ac4fa2aa36b37351e53a0a5f80  src/pveups-web.py
-b4d449ff935960285fa4520df97fc1a29d64729e5db8a9d074db2d4d791b8744  src/pveups.py
+3cdb30f7469f913422672af0a993316557b29436db758d968103f5c1d417e9c9  pveups-update.sh
+e8dc2b9b010a6024fe23583fea67be9f6069c3b6253db52dbf39e8e38bbbd794  src/pveups-web.py
+2e924bf45cc00e95397602164546bcc09a0a8e129d76694b8c6954aa12c6c0a4  src/pveups.py
 PINS
 if [[ -n ${PVEUPS_COMMIT:-} ]]; then
     [[ $PVEUPS_COMMIT =~ ^[a-f0-9]{40}$ ]]
@@ -94,7 +94,7 @@ if [[ $mode == --build-only ]]; then
     exit 0
 fi
 check_update_home "$HOME" "$src/pveups-update.sh"
-echo 'Installing PVEUPS v1.0.6'
+echo 'Installing PVEUPS v1.0.7'
 sudo -v
 if ! sudo test -x /usr/sbin/sshd || ! command -v ip; then
     sudo apt-get update
