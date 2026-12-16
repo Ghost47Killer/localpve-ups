@@ -85,6 +85,18 @@ Remaining result verification: inspect host/guest shutdown logs if graceful gues
 
 The screenshots were visually inspected in the conversation; original binary attachments are not yet archived in this repository because the available repository interface cannot transfer the local attachments directly. The text above transcribes the relevant evidence without claiming binary archival.
 
+## Live automatic battery-triggered shutdown — operator-reported acceptance
+
+**Date:** December 16, 2026.  
+**Configured battery charge threshold:** 98%.  
+**Verdict:** PASS, operator-reported for this test scenario.
+
+The operator enabled automatic shutdown protection, allowed the UPS to operate on battery and discharge toward the configured 98% charge threshold, and reported that all protected equipment shut down successfully without observed problems. This is a separate test from the earlier manual cluster shutdown and is positive end-to-end evidence for the automatic protection path.
+
+The earlier policy screenshot shows a 98% threshold, 10-minute runtime threshold and three consecutive critical readings; it predates the successful test and does not prove the precise settings or trigger sample at execution. The operator explicitly confirmed the 98% setting. Exact trigger telemetry, node-by-node delivery receipts, host/guest shutdown logs, final controller state and installed build identity for this automatic run have not yet been supplied. Do not reuse the earlier manual-test screenshots as automatic-test evidence. Physical bare-metal acceptance, other fault/recovery scenarios and formal release gates remain separate.
+
+The 98% threshold was used to expedite testing, not as a recommended normal operating threshold. Restore the intended operational policy and explicitly review/re-arm automatic protection before relying on it.
+
 ## Implementation references
 
 - [Stage grouping and effective stage](../src/pveups_modules/stages.py)
