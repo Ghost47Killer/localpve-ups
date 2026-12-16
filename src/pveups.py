@@ -6137,6 +6137,7 @@ def electrical_graph_csv(graph):
 # BEGIN MODULE history.py
 """Bounded optional history. No network or shutdown commands."""
 import ipaddress
+import itertools
 import os
 import queue
 import re
@@ -6209,14 +6210,14 @@ def history_power_stream(rows, start, end, deadline):
 def history_power_read(db, address, start, end):
     if not 0 < end-start <= 14*86400:
         return None
-    columns = {r[1] for r in db.execute("PRAGMA table_info(samples)")}
-    if not {"watts", "watts_at", "watts_session"} <= columns:
-        return None  # Backward-compatible read before the writer migration.
-    if not db.execute("""SELECT 1 FROM samples WHERE address=? AND at>=? AND at<=?
-                          AND watts IS NOT NULL LIMIT 1""", (address,start,end)).fetchone():
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='power_samples'").fetchone():
+        return None  # Read before the writer migration; legacy rows stay readable.
+    if not db.execute("""SELECT 1 FROM power_samples WHERE address=? AND at>=? AND at<=?
+                          LIMIT 1""", (address,start,end)).fetchone():
         return None
-    raw = db.execute("""SELECT at,watts,watts_at,watts_session FROM samples
-                         WHERE address=? AND at>=? AND at<=? ORDER BY at
+    raw = db.execute("""SELECT s.at,p.watts,p.observed,p.session FROM samples s
+                         LEFT JOIN power_samples p ON p.address=s.address AND p.at=s.at
+                         WHERE s.address=? AND s.at>=? AND s.at<=? ORDER BY s.at
                          LIMIT ?""", (address,start,end,14*86400//5+17))
     graph = power_graph(history_power_stream(raw,start,end,time.monotonic()+1.5),
                         start,end,max_gap=180,session_boundaries=True)
@@ -6260,10 +6261,17 @@ class HistoryStore:
         # UPSERT below avoids REPLACE deleting an existing primary key.
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            columns = {r[1] for r in self.db.execute("PRAGMA table_info(samples)")}
-            for name, kind in (("watts","INTEGER"),("watts_at","INTEGER"),("watts_session","TEXT")):
-                if name not in columns:
-                    self.db.execute("ALTER TABLE samples ADD COLUMN " + name + " " + kind)
+            # Keep the original seven-column table unchanged, including
+            # for rollback to the previous writer. Related electrical data
+            # shares this database, page cap, retention and transaction.
+            self.db.execute("""CREATE TABLE IF NOT EXISTS power_samples (
+                address TEXT NOT NULL, at INTEGER NOT NULL, watts INTEGER NOT NULL
+                CHECK(watts>=0 AND watts<=10000000), observed INTEGER NOT NULL,
+                session TEXT NOT NULL, PRIMARY KEY(address,at)) WITHOUT ROWID""")
+            self.db.execute("""CREATE TRIGGER IF NOT EXISTS power_samples_delete AFTER DELETE ON samples
+                BEGIN DELETE FROM power_samples WHERE address=OLD.address AND at=OLD.at; END""")
+            self.db.execute("""CREATE TRIGGER IF NOT EXISTS power_samples_update AFTER UPDATE ON samples
+                BEGIN DELETE FROM power_samples WHERE address=OLD.address AND at=OLD.at; END""")
             self.db.execute("""CREATE TABLE IF NOT EXISTS history_count (
                 id INTEGER PRIMARY KEY CHECK(id=1),
                 rows INTEGER NOT NULL CHECK(rows>=0))""")
@@ -6282,14 +6290,27 @@ class HistoryStore:
         if not history_storage_available(self.path):
             raise OSError("Optional history paused to preserve incident storage headroom.")
         with self.db:
-            self.db.executemany("""INSERT INTO samples
-                (at,address,source,charge,runtime,load,voltage,watts,watts_at,watts_session)
-                VALUES (?,?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(address,at) DO UPDATE SET source=excluded.source,
-                charge=excluded.charge,runtime=excluded.runtime,
-                load=excluded.load,voltage=excluded.voltage,watts=excluded.watts,
-                watts_at=excluded.watts_at,watts_session=excluded.watts_session""",
-                (tuple(row)+(None,None,None) if len(row)==7 else row for row in rows))
+            pending=iter(rows)
+            while True:
+                batch=list(itertools.islice(pending,1024))
+                if not batch:
+                    break
+                self.db.executemany("""INSERT INTO samples VALUES (?,?,?,?,?,?,?)
+                    ON CONFLICT(address,at) DO UPDATE SET source=excluded.source,
+                    charge=excluded.charge,runtime=excluded.runtime,
+                    load=excluded.load,voltage=excluded.voltage""", (row[:7] for row in batch))
+                # Last entry wins within a batch, including a missing value.
+                electrical={}
+                for row in batch:
+                    if len(row) not in (7,10):
+                        raise ValueError("Invalid history sample.")
+                    key=(row[1],row[0])
+                    if len(row)==10 and row[7] is not None:
+                        electrical[key]=(*key,*row[7:])
+                    else:
+                        electrical.pop(key,None)
+                self.db.executemany("INSERT INTO power_samples VALUES (?,?,?,?,?)",
+                                    electrical.values())
             self.db.execute("DELETE FROM samples WHERE at < ?", (int(now)-retention*86400,))
             # At 20 UPS and the minimum five-second poll, even a transition on
             # every poll fits a 14-day window (4,838,420 inclusive samples).
@@ -6568,7 +6589,7 @@ def monitor_loop(c, armed):
                     metrics = metric_data.get("metrics", {}) if (metric_data.get("generation") == c.get("generation")
                         and 0 <= now - metric_data["at"] <= 90) else {}
                     if metrics and metric_data.get("session") == epoch:
-                        power_context = (metric_data["at"],epoch)
+                        power_context = (int(metric_data["at"]),epoch)
                 except (OSError, ValueError, KeyError, TypeError, AttributeError):
                     metrics = {}
                 try:

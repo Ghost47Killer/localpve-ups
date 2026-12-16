@@ -41,8 +41,29 @@ class IntegratedPower(unittest.TestCase):
         self.assertEqual([r[0] for r in data["rows"]],[100,160,220])
         self.assertEqual(data["power"]["covered_seconds"],60)
         self.assertAlmostEqual(data["power"]["output_kwh"],12000/3600000)
-        self.assertEqual(store.db.execute("SELECT watts FROM samples WHERE at=100").fetchone(),(None,))
+        self.assertIsNone(store.db.execute("SELECT watts FROM power_samples WHERE at=100").fetchone())
         self.assertEqual(w.checked_history(data,ADDR)["power"],data["power"])
+
+    def test_legacy_writer_and_retention_remain_compatible(self):
+        store=h.HistoryStore(self.path)
+        store.append([row(100,100,99,A),row(160,200,159,A)],160,14)
+        self.assertEqual(store.db.execute("SELECT count(*) FROM power_samples").fetchone()[0],2)
+        store.close()
+        # Simulate the exact seven-column previous-version UPSERT on rollback.
+        with sqlite3.connect(self.path) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("""INSERT INTO samples VALUES (?,?,?,?,?,?,?)
+                ON CONFLICT(address,at) DO UPDATE SET source=excluded.source,
+                charge=excluded.charge,runtime=excluded.runtime,
+                load=excluded.load,voltage=excluded.voltage""",row(100)[:7])
+            db.execute("DELETE FROM samples WHERE at=160")
+            self.assertEqual(db.execute("SELECT count(*) FROM power_samples").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM samples").fetchone()[0],1)
+        store=h.HistoryStore(self.path)
+        self.addCleanup(store.close)
+        store.append([row(220,100,219,A),row(280,200,279,A),row(280)],280,14,max_rows=1)
+        self.assertEqual(store.db.execute("SELECT count(*) FROM power_samples").fetchone()[0],0)
+        self.assertEqual(store.db.execute("SELECT count(*) FROM samples").fetchone()[0],1)
 
     def test_reused_snapshot_missing_and_session_boundary(self):
         store=h.HistoryStore(self.path)
