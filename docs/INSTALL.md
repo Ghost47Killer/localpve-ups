@@ -1,4 +1,4 @@
-# Installing UPS Control v1.0.3 (development candidate)
+# Installing UPS Control v1.0.3 (release candidate)
 
 ## Fresh installation — copy and paste
 
@@ -74,7 +74,7 @@ Open the printed HTTPS URL on port 8443 and compare the certificate SHA-256 fing
 
 ### Check the installed candidate
 
-The fresh installer installs v1.0.3 directly and selects the verified development update channel for the installing administrator. It does not install 0.5.4 first or silently retain an incompatible home-directory launcher. Protection starts off. The production channel remains unchanged.
+The fresh installer installs v1.0.3 directly and configures the single Production updater without a channel preference file. It does not install 0.5.4 first or silently retain an incompatible home-directory launcher. Protection starts off. The production channel remains unchanged.
 
 From the normal controller administrator account, with console access and protection off:
 
