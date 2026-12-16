@@ -53,7 +53,29 @@ first_migration(){
         echo "$((current+1))"
     fi
 }
+# A single published production release; legacy flags are compatibility no-ops.
+# Never consult a saved per-user channel or select a different code source.
+parse_options(){
+    check_only=0
+    ui_only=0
+    for option in "$@"; do
+        case "$option" in
+            --production|--development) ;; # Compatibility with existing invocations.
+            --check) check_only=1 ;;
+            --ui) ui_only=1 ;;
+            --repair) ;;
+            *) die 'Usage: pveups-update.sh [--check|--repair|--ui]' ;;
+        esac
+    done
+}
 if [[ "${1:-}" == --self-test ]]; then
+    parse_options --development --check
+    [[ $check_only == 1 && $ui_only == 0 ]]
+    parse_options --production --ui
+    [[ $check_only == 0 && $ui_only == 1 ]]
+    parse_options
+    [[ $check_only == 0 && $ui_only == 0 ]]
+    if (parse_options --unknown) 2>/dev/null; then die 'Unknown option accepted'; fi
     validate_channel <(printf '{"version":"1.0.0","commit":"%040d","run_id":1,"migrations":["0.5.4","1.0.0"]}' 0) >/dev/null
     if validate_channel <(printf '{"version":"1.0.0","commit":"%040d","run_id":1,"migrations":["1.0.0","0.5.4"]}' 0) 2>/dev/null; then die 'Downgrade accepted'; fi
     [[ "$(index_of 0.3.2)" == 0 && "$(index_of 0.5.4)" == 19 ]]
@@ -84,34 +106,7 @@ if [[ "${1:-}" == --self-test ]]; then
     echo 'PASS: migration order, same-version refresh, unknown-release refusal, old/new manifest paths and ambiguity rejection.'
     exit 0
 fi
-channel=production
-preference="$HOME/.pveups-update-channel"
-if [[ -f "$preference" && ! -L "$preference" ]]; then
-    channel=$(cat "$preference")
-fi
-check_only=0
-explicit=0
-ui_only=0
-for option in "$@"; do
-    case "$option" in
-        --development) channel=development; explicit=1 ;;
-        --production) channel=production; explicit=1 ;;
-        --check) check_only=1 ;;
-        --ui) ui_only=1 ;;
-        --repair) ;;
-        *) die 'Usage: pveups-update.sh [--development|--production] [--check|--repair|--ui]' ;;
-    esac
-done
-[[ $channel == production || $channel == development ]] || die 'Invalid saved channel.'
-if (( ui_only )) && [[ $channel != development ]]; then die 'UI-only updates require --development.'; fi
-save_preference(){
-    if (( explicit && ! check_only )); then
-        local tmp
-        tmp=$(mktemp "$HOME/.pveups-channel.XXXXXXXX")
-        printf '%s\n' "$channel" > "$tmp"
-        mv -fT -- "$tmp" "$preference"
-    fi
-}
+parse_options "$@"
 [[ $EUID != 0 && ! -e /usr/bin/pveversion && ! -d /etc/pve ]] && ! systemd-detect-virt --container --quiet &&
     grep -qx 'VERSION_ID="13"' /etc/os-release && grep -qx 'ID=debian' /etc/os-release ||
     die 'Use a normal administrator on the dedicated Debian 13 VM or PC, never Proxmox or a container.'
@@ -267,33 +262,8 @@ PYUIINSTALL
     exit 0
 fi
 
-echo "===== CHECKING VERIFIED RELEASE ($channel) ====="
-if [[ $channel == development ]]; then
-    # Pin the current main head; never fall back to a stale passing run.
-    "${CURL[@]}" "https://api.github.com/repos/$REPO/git/ref/heads/main" -o "$WORK/head.json"
-    head=$(python3 -I - "$WORK/head.json" <<'PYHEAD'
-import json,re,sys
-d=json.load(open(sys.argv[1]))
-s=d.get('object',{}).get('sha','')
-if d.get('ref')!='refs/heads/main' or not re.fullmatch(r'[a-f0-9]{40}',s): sys.exit('Invalid main head.')
-print(s)
-PYHEAD
-)
-    "${CURL[@]}" "https://api.github.com/repos/$REPO/actions/workflows/lab-regression.yml/runs?branch=main&event=push&head_sha=$head&per_page=20" -o "$WORK/runs.json"
-    python3 -I - "$WORK/runs.json" "$head" "${versions[@]}" > "$WORK/channel.json" <<'PYDEV'
-import json,sys
-d=json.load(open(sys.argv[1]))
-head=sys.argv[2]
-runs=[r for r in d.get('workflow_runs',[]) if r.get('head_sha')==head and r.get('head_branch')=='main' and r.get('event')=='push']
-if not runs: sys.exit('No regression run for current main; no changes applied.')
-r=max(runs,key=lambda x:x['id'])
-if r.get('status')!='completed' or r.get('conclusion')!='success': sys.exit('Current main regression is not successful; no changes applied.')
-# The complete migration supports previous v1 releases and same-version repair.
-print(json.dumps(dict(version='1.0.3',commit=head,run_id=r['id'],migrations=sys.argv[3:]+['1.0.0','1.0.1','1.0.2','1.0.3'])))
-PYDEV
-else
-    "${CURL[@]}" "https://raw.githubusercontent.com/$REPO/main/release-channel.json" -o "$WORK/channel.json"
-fi
+echo '===== CHECKING VERIFIED RELEASE (Production) ====='
+"${CURL[@]}" "https://raw.githubusercontent.com/$REPO/main/release-channel.json" -o "$WORK/channel.json"
 validate_channel "$WORK/channel.json" >"$WORK/release"
 mapfile -t release < "$WORK/release"
 # The published list must preserve all known migration anchors. Later approved
@@ -320,7 +290,6 @@ if (( current > target )); then die 'Refusing downgrade.'; fi
 if (( current == target && target <= 19 )); then
     close_egress
     echo 'No eligible historical upgrade required. No downgrade performed.'
-    save_preference
     exit 0
 fi
 supports_target "$target" || die 'This launcher does not support the target migration yet.'
@@ -459,7 +428,6 @@ PYMARK
     echo "[PASS] Managed application files match verified GitHub revision $commit."
     if (( first<=target )); then echo 'Automatic shutdown protection is OFF following migration; verify receivers and re-enable explicitly.'; fi
 fi
-save_preference
 echo '===== UPDATE COMPLETE ====='
 sudo cat "$MARK"
 for service in pveups.service pveups-web.service pveups-web-broker.socket pveups-firewall.service; do

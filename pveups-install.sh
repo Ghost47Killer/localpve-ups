@@ -32,7 +32,7 @@ if [[ $mode == install ]]; then
     fi
 fi
 cat > "$work/pins" <<'PINS'
-d775e9acd752f1ea4e3da5f3a9da1b7d245169cb55ed4b23e1b107b820221bcd  pveups-update.sh
+18300e18f8c7c46c6e85ca891fd6e2a191525ef49665a233d4fd741830542eef  pveups-update.sh
 13dcbd43c92ceb72fc46d470470b6efb8d653e7087841ff95ca6e32a3dc1f4f7  src/pveups-web.py
 4c561111091e48a9bdfdaab560e3d6bc34f5c6fa38730a76ea09fc10bcafc9b8  src/pveups.py
 PINS
@@ -51,7 +51,7 @@ for file in pveups.py pveups-web.py; do
 done
 bash -n "$src/pveups-update.sh"
 bash "$src/pveups-update.sh" --self-test
-# Installing this candidate explicitly opts into verified development updates.
+# Install the single production updater. Legacy preference files are ignored.
 # Do not silently retain an incompatible launcher or follow a home symlink.
 check_update_home(){
     local dest=$1 launcher=$2
@@ -66,28 +66,25 @@ check_update_home(){
     fi
 }
 configure_update_home(){
-    local dest=$1 launcher=$2 next
+    local dest=$1 launcher=$2
     check_update_home "$dest" "$launcher" || return 1
     if [[ ! -e "$dest/pveups-update.sh" ]]; then
         install -m 700 "$launcher" "$dest/pveups-update.sh"
     else
         chmod 700 "$dest/pveups-update.sh"
     fi
-    next=$(mktemp "$dest/.pveups-channel.XXXXXXXX")
-    printf '%s\n' development > "$next"
-    mv -fT -- "$next" "$dest/.pveups-update-channel"
 }
 if [[ $mode == --self-test ]]; then
     mkdir "$work/test-home"
     configure_update_home "$work/test-home" "$src/pveups-update.sh"
     cmp -s "$src/pveups-update.sh" "$work/test-home/pveups-update.sh"
-    [[ $(cat "$work/test-home/.pveups-update-channel") == development ]]
+    [[ ! -e "$work/test-home/.pveups-update-channel" ]]
     configure_update_home "$work/test-home" "$src/pveups-update.sh"
     printf 'stale launcher\n' > "$work/test-home/pveups-update.sh"
     if check_update_home "$work/test-home" "$src/pveups-update.sh"; then
         echo 'FAIL: incompatible launcher accepted.' >&2; exit 1
     fi
-    echo 'PASS: fresh candidate updater installation, default development channel and stale launcher refusal.'
+    echo 'PASS: single production updater installation, no channel preference and stale launcher refusal.'
     exit 0
 fi
 if [[ $mode == --build-only ]]; then
@@ -105,5 +102,5 @@ if ! sudo test -x /usr/sbin/sshd || ! command -v ip; then
 fi
 sudo -- /usr/bin/python3 -I "$src/src/pveups.py" install "${SSH_CONNECTION:-}" "${PVEUPS_COMMIT:-}"
 configure_update_home "$HOME" "$src/pveups-update.sh"
-echo 'Installation complete. Verified development channel selected.'
+echo 'Installation complete. Production updater installed.'
 echo 'Future updates use bash ~/pveups-update.sh'

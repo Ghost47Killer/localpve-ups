@@ -1,6 +1,6 @@
 # UPS Control roadmap
 
-**v1.0.3 is the development version on main.** The [approved production channel](../release-channel.json) remains **v0.5.4**. Merging implementation work does not authorize deployment or promotion.
+**v1.0.3 is the release candidate on main.** The [approved production channel](../release-channel.json) remains **v0.5.4**. Merging implementation work does not authorize deployment or promotion.
 
 ## Milestones
 

@@ -1,4 +1,4 @@
-# UPS Control v1.0.3 (development candidate)
+# UPS Control v1.0.3 (release candidate)
 
 PVEUPS monitors network UPS devices from a dedicated Debian 13 controller and requests graceful shutdown of standalone or clustered Proxmox hosts over restricted, pinned SSH. The website is called UPS Control.
 
@@ -7,7 +7,7 @@ PVEUPS monitors network UPS devices from a dedicated Debian 13 controller and re
 ## Getting started
 
 1. [Install on a dedicated controller](docs/INSTALL.md) using a normal sudo administrator. Do not install the controller on Proxmox itself.
-2. [Update an existing controller](docs/LOCAL-APPLIANCE.md) using the verified development channel for the latest passing main revision.
+2. [Update an existing controller](docs/LOCAL-APPLIANCE.md) using the single Production updater and its approved main revision.
 3. Add and test UPS devices; enter cluster IDs/names; add and enroll nodes, pin their host keys and attach UPS devices.
 4. Review the [operator guide](docs/UPS-ONLY.md) and [cluster shutdown guide](docs/CLUSTER-SHUTDOWN.md), verify all targets, and enable protection only after reviewing the saved configuration.
 5. Complete [physical acceptance](docs/VALIDATION.md) before production use.
@@ -36,7 +36,7 @@ PVEUPS monitors network UPS devices from a dedicated Debian 13 controller and re
 - [Physical acceptance checklist](docs/VALIDATION.md) · [Changelog](CHANGELOG.md)
 - [Current developer/Codex handoff](ai/ACTIVE-HANDOFF.md) · [GitHub Actions](https://github.com/Ghost47Killer/localpve-ups/actions)
 
-The fresh-install and launcher-bootstrap guides select the exact current passing main revision. Existing v1.0.0–1.0.2 launchers hardcode older targets: replace them once using the verified launcher bootstrap before updating to v1.0.3. Main carries development work. Development updates require a successful exact-main push regression. Never bypass this gate; keep real addresses, credentials, keys, enrollment scripts and backups private.
+The fresh-install and launcher-bootstrap guides select the exact current passing main revision. Existing v1.0.0–1.0.2 launchers hardcode older targets: replace them once using the verified launcher bootstrap before updating to v1.0.3. The single Production updater reads the approved release pin from main and verifies the exact pinned main push regression. A passing candidate is not automatically published. Never bypass this gate; keep real addresses, credentials, keys, enrollment scripts and backups private.
 
 ## Repository layout
 
