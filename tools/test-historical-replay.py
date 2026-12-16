@@ -291,5 +291,48 @@ class Tests(unittest.TestCase):
         self.assertEqual(state["battery_cutoff_checkpoint"]["mono"],100)
 
 
+    def test_admission_replay_records_contention_and_stage_hold(self):
+        from unittest.mock import patch
+        M,L = "192.0.2.21","192.0.2.22"
+        config=dict(self.p,nodes=[dict(ip=N,stage=1),dict(ip=M,stage=1),dict(ip=L,stage=2)])
+        trace={}
+        # Fake lease handles, never real locks or receiver operations.
+        handle=object()
+        with patch.dict(c["acquire_automatic_batch"].__globals__,{
+                "acquire_targets":lambda unit: None if unit[0]["ip"]==M else [handle],
+                "coordinator_import_leased":lambda *a: None,"coordinator_blocked":lambda n:False}):
+            admitted,locks=c["acquire_automatic_batch"](config,config["nodes"],(),replay_capture=trace)
+        self.assertEqual([n["ip"] for n in admitted],[N])
+        self.assertEqual(locks,[handle])
+        obs={"planned":{n["ip"]:{} for n in config["nodes"]}}
+        c["attach_admission_replay"](obs,trace)
+        result=c["replay_admission_observation"](obs)
+        self.assertEqual(result["status"],"matched")
+        self.assertEqual(result["deferred"],[M,L])
+        bad=copy.deepcopy(obs)
+        bad["admission_replay"]["expected"]=[M]
+        self.assertEqual(c["replay_admission_observation"](bad)["status"],"mismatch")
+        bad=copy.deepcopy(obs)
+        bad["admission_replay"]["events"].append(dict(stage=2,members=[L],outcome="admitted"))
+        with self.assertRaises(ValueError): c["replay_admission_observation"](bad)
+
+    def test_delivery_evidence_never_claims_physical_shutdown(self):
+        M="192.0.2.21"
+        record=dict(delivery={N:dict(state="dispatching",attempt=1,enrollment_id="private-key"),
+                              M:dict(state="dispatching",attempt=2)})
+        self.assertEqual(c["replay_delivery_evidence"](c["delivery_replay_evidence"](record))["status"],"pending")
+        c["record_delivery_results"](record,[(N,"SENT — ACCEPTED — physical poweroff unverified"),
+                    (M,"NOT SENT — capability or SSH unavailable"),(M,"private transport text")])
+        evidence=c["delivery_replay_evidence"](record)
+        self.assertNotIn("private",json.dumps(evidence))
+        result=c["replay_delivery_evidence"](evidence)
+        self.assertEqual(result["status"],"matched")
+        self.assertEqual(result["results"][N]["state"],"accepted")
+        self.assertFalse(result["results"][N]["physical_poweroff_verified"])
+        self.assertEqual(result["results"][M]["state"],"uncertain")
+        evidence["rows"][M]["recorded_state"]="accepted"
+        self.assertEqual(c["replay_delivery_evidence"](evidence)["status"],"mismatch")
+
+
 if __name__=="__main__":
     unittest.main()

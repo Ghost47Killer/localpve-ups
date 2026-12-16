@@ -197,9 +197,10 @@ def replay_observation(observation):
     stage = replay_stage_observation(observation)
     battery = replay_battery_observation(observation)
     clock = replay_clock_observation(observation)
+    admission = replay_admission_observation(observation)
     block = observation.get("decision_replay")
     if block is None:
-        return dict(scope="node-trigger-only", status="unavailable", results={}, missing=[], planner=planner, stage=stage, battery=battery, clock=clock)
+        return dict(scope="node-trigger-only", status="unavailable", results={}, missing=[], planner=planner, stage=stage, battery=battery, clock=clock, admission=admission)
     if (not isinstance(block, dict) or set(block) != {"schema", "scope", "records", "missing"}
             or type(block["schema"]) is not int or block["schema"] != REPLAY_SCHEMA
             or block["scope"] != "node-trigger-only" or not isinstance(block["records"], dict)
@@ -214,7 +215,7 @@ def replay_observation(observation):
     results = {replay_address(a): replay_node_trigger(item) for a, item in block["records"].items()}
     status = ("mismatch" if any(not item["match"] for item in results.values()) else
               "partial" if missing else "matched")
-    return dict(scope="node-trigger-only", status=status, results=results, missing=missing, planner=planner, stage=stage, battery=battery, clock=clock)
+    return dict(scope="node-trigger-only", status=status, results=results, missing=missing, planner=planner, stage=stage, battery=battery, clock=clock, admission=admission)
 
 # Planner selection replay records exact inputs at the pure selection gates.
 # Runtime budget and readiness eligibility are observed inputs, not claims
@@ -742,3 +743,202 @@ def replay_clock_observation(observation):
                 reliable=actual["battery_cutoff_checkpoint"]["reliable"],
                 cutoffs={a: {k: rec.get(k) for k in STAGE_RECORD_FIELDS}
                          for a, rec in actual["battery_cutoffs"].items()})
+
+# Recorded gate outcomes, never a replay of locks or network operations.
+ADMISSION_UNIT_OUTCOMES = ("busy-or-worker", "lease-unavailable", "coordinator-held", "admitted")
+ADMISSION_STOP_OUTCOMES = ("earlier-busy", "controller-last")
+
+
+def admission_trace_start(capture, config, targets, busy_stages, remote_planned):
+    if capture is None:
+        return
+    try:
+        capture.update(schema=1, targets=[replay_address(n["ip"]) for n in targets],
+                       busy_stages=sorted(busy_stages), remote_planned=bool(remote_planned),
+                       stages=[dict(stage=stage, units=[[replay_address(n["ip"]) for n in unit]
+                                    for unit in automatic_units(config, members)])
+                               for stage, members in stage_batches(config, targets)], events=[])
+    except Exception:
+        capture.clear()
+        capture["invalid"] = True
+
+
+def admission_trace_event(capture, stage, unit, outcome):
+    if capture is None or capture.get("invalid"):
+        return
+    try:
+        capture["events"].append(dict(stage=stage, members=[replay_address(n["ip"]) for n in unit],
+                                      outcome=outcome))
+        if len(capture["events"]) > 33:
+            raise ValueError("Admission trace exceeds bound.")
+    except Exception:
+        capture.clear()
+        capture["invalid"] = True
+
+
+def admission_trace_finish(capture, admitted):
+    if capture is None or capture.get("invalid"):
+        return
+    try:
+        capture["expected"] = [replay_address(n["ip"]) for n in admitted]
+        if len(replay_bytes(capture)) > 8192:
+            raise ValueError("Admission trace exceeds bound.")
+    except Exception:
+        capture.clear()
+        capture["invalid"] = True
+
+
+def attach_admission_replay(observation, capture):
+    if not isinstance(observation, dict) or not capture or capture.get("invalid"):
+        return
+    observation["admission_replay"] = capture
+    if len(json.dumps(observation, allow_nan=False)) > REPLAY_OBSERVATION_LIMIT:
+        observation.pop("admission_replay", None)
+
+
+def replay_admission_observation(observation):
+    scope = "admission-with-recorded-external-gates"
+    block = observation.get("admission_replay")
+    if block is None:
+        return dict(scope=scope, status="unavailable")
+    if (not isinstance(block, dict) or set(block) != {"schema", "targets", "busy_stages",
+            "remote_planned", "stages", "events", "expected"}
+            or type(block["schema"]) is not int or block["schema"] != 1
+            or type(block["remote_planned"]) is not bool or len(replay_bytes(block)) > 8192):
+        raise ValueError("Invalid admission replay envelope.")
+    def addresses(values):
+        if not isinstance(values, list) or len(values) > 32:
+            raise ValueError("Invalid admission address list.")
+        values = [replay_address(a) for a in values]
+        if len(set(values)) != len(values):
+            raise ValueError("Duplicate admission address.")
+        return values
+    targets = addresses(block["targets"])
+    expected = addresses(block["expected"])
+    if not targets or set(targets) != set(observation.get("planned", {})) or not set(expected) <= set(targets):
+        raise ValueError("Admission targets differ from observation.")
+    busy = block["busy_stages"]
+    if (not isinstance(busy, list) or len(busy) > 9
+            or any(type(s) is not int or not 1 <= s <= 9 for s in busy)
+            or sorted(set(busy)) != busy):
+        raise ValueError("Invalid busy stage inventory.")
+    stages, events = block["stages"], block["events"]
+    if not isinstance(stages, list) or not 1 <= len(stages) <= 9 or not isinstance(events, list) or len(events) > 33:
+        raise ValueError("Invalid admission trace dimensions.")
+    seen, prior_stage = [], 0
+    for spec in stages:
+        if not isinstance(spec, dict) or set(spec) != {"stage", "units"}:
+            raise ValueError("Invalid admission stage.")
+        stage = replay_number(spec["stage"], 1, 9)
+        if stage <= prior_stage or not isinstance(spec["units"], list) or not 1 <= len(spec["units"]) <= 32:
+            raise ValueError("Invalid admission stage order.")
+        prior_stage = stage
+        for unit in spec["units"]:
+            unit = addresses(unit)
+            if not unit:
+                raise ValueError("Empty admission unit.")
+            seen.extend(unit)
+    if len(seen) != len(targets) or set(seen) != set(targets):
+        raise ValueError("Admission unit inventory differs.")
+    if block["remote_planned"] != any(s["stage"] != 9 for s in stages):
+        raise ValueError("Invalid controller-last gate.")
+    selected, index = set(), 0
+    def event(stage, members, allowed):
+        nonlocal index
+        if index >= len(events):
+            raise ValueError("Incomplete admission trace.")
+        row = events[index]
+        index += 1
+        if (not isinstance(row, dict) or set(row) != {"stage", "members", "outcome"}
+                or row["stage"] != stage or row["members"] != members or row["outcome"] not in allowed):
+            raise ValueError("Admission gate order or outcome differs.")
+        return row["outcome"]
+    for spec in stages:
+        stage = spec["stage"]
+        if any(s < stage for s in busy):
+            event(stage, [], ("earlier-busy",))
+            break
+        if stage == 9 and (block["remote_planned"] or selected):
+            event(stage, [], ("controller-last",))
+            break
+        deferred = False
+        for unit in spec["units"]:
+            outcome = event(stage, unit, ADMISSION_UNIT_OUTCOMES)
+            if outcome == "admitted":
+                selected.update(unit)
+            else:
+                deferred = True
+        if deferred:
+            break
+    if index != len(events):
+        raise ValueError("Unexpected admission events after stage hold.")
+    actual = [a for a in targets if a in selected]
+    return dict(scope=scope, status="matched" if actual == expected else "mismatch",
+                admitted=actual, deferred=[a for a in targets if a not in selected], events=events)
+
+
+# Replay delivery classification from bounded closed categories. No raw SSH
+# text, receiver enrollment identity or physical shutdown claim is exported.
+DELIVERY_REPLAY_STATES = ("accepted", "readiness_failed", "not_sent", "expired",
+                          "preflight_failed", "guest_barrier_failed", "uncertain", "dispatching")
+
+
+def delivery_replay_evidence(record):
+    try:
+        delivery = record.get("delivery", {})
+        if not isinstance(delivery, dict) or not 1 <= len(delivery) <= 32:
+            return None
+        results = record.get("results")
+        answers = {}
+        if isinstance(results, (list, tuple)):
+            for item in results:
+                if isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[0], str) and item[0] in delivery:
+                    count, category = answers.get(item[0], (0, "uncertain"))
+                    answers[item[0]] = (min(2, count+1), delivery_status(item[1]) if count == 0 else "uncertain")
+        rows = {}
+        for address, target in delivery.items():
+            state = target["state"]
+            if state not in DELIVERY_REPLAY_STATES:
+                raise ValueError("Unknown delivery state.")
+            count, category = answers.get(address, (0, "uncertain"))
+            rows[replay_address(address)] = dict(answer_count=count, category=category,
+                recorded_state=state, attempt=replay_number(target["attempt"], 1, 2))
+        return dict(schema=1, rows=rows)
+    except Exception:
+        return None
+
+
+def replay_delivery_evidence(evidence, delivery=None, admission=None):
+    scope = "recorded-delivery-classification"
+    if evidence is None:
+        return dict(scope=scope, status="unavailable")
+    if (not isinstance(evidence, dict) or set(evidence) != {"schema", "rows"}
+            or type(evidence["schema"]) is not int or evidence["schema"] != 1
+            or not isinstance(evidence["rows"], dict) or not 1 <= len(evidence["rows"]) <= 32):
+        raise ValueError("Invalid delivery replay envelope.")
+    results = {}
+    for address, row in evidence["rows"].items():
+        replay_address(address)
+        if (not isinstance(row, dict) or set(row) != {"answer_count", "category", "recorded_state", "attempt"}
+                or row["category"] not in DELIVERY_REPLAY_STATES[:-1] or row["recorded_state"] not in DELIVERY_REPLAY_STATES):
+            raise ValueError("Invalid delivery replay row.")
+        count = replay_number(row["answer_count"], 0, 2)
+        attempt = replay_number(row["attempt"], 1, 2)
+        if count != 1 and row["category"] != "uncertain":
+            raise ValueError("Nonunique answer cannot supply delivery evidence.")
+        recorded = row["recorded_state"]
+        actual = row["category"] if count == 1 else "uncertain"
+        match = recorded == actual if recorded != "dispatching" else None
+        if delivery is not None:
+            item = delivery.get(address, {})
+            if item.get("state") != recorded or item.get("attempt") != attempt:
+                match = False
+        results[address] = dict(state=actual, recorded=recorded, attempt=attempt,
+                                match=match, physical_poweroff_verified=False)
+    if delivery is not None and set(delivery) != set(results):
+        raise ValueError("Delivery targets differ from record.")
+    if admission and admission.get("status") == "matched" and set(admission["admitted"]) != set(results):
+        raise ValueError("Delivery targets differ from admitted targets.")
+    status = ("mismatch" if any(r["match"] is False for r in results.values()) else
+              "pending" if any(r["match"] is None for r in results.values()) else "matched")
+    return dict(scope=scope, status=status, results=results)

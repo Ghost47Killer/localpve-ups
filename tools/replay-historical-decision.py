@@ -21,18 +21,22 @@ def main():
             data[k]=v
         return data
     data=json.loads(raw,object_pairs_hook=unique)
-    if isinstance(data,dict) and "observation" in data:
-        data=data["observation"]
+    detail = data if isinstance(data,dict) and "observation" in data else None
+    if detail is not None:
+        data=detail["observation"]
     if data is None:
         print(json.dumps(dict(status="unavailable",scope="node-trigger-only",results={},missing=[])))
         return
     core=runpy.run_path(str(Path(__file__).resolve().parents[1]/"src/pveups.py"))
     try:
         result=core["replay_observation"](data)
+        if detail is not None:
+            result["delivery"] = core["replay_delivery_evidence"](detail.get("delivery_replay"),
+                detail.get("delivery"), result.get("admission"))
     except (ValueError,TypeError,KeyError,RuntimeError) as exc:
         parser.exit(2,"Replay refused: "+str(exc)+"\n")
     print(json.dumps(result,indent=2,allow_nan=False))
-    if result["status"]=="mismatch" or any(result.get(k, {}).get("status")=="mismatch" for k in ("planner", "stage", "battery", "clock")):
+    if result["status"]=="mismatch" or any(result.get(k, {}).get("status")=="mismatch" for k in ("planner", "stage", "battery", "clock", "admission", "delivery")):
         raise SystemExit(1)
 
 

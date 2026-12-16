@@ -33,7 +33,7 @@ def automatic_units(config, members):
     return units
 
 
-def acquire_automatic_batch(config, targets, busy, worker=None):
+def acquire_automatic_batch(config, targets, busy, worker=None, replay_capture=None):
     """Lease every independent unit separately; preserve ordered stages.
 
     A busy peer cannot poison a same-stage independent unit. A deferred
@@ -47,30 +47,37 @@ def acquire_automatic_batch(config, targets, busy, worker=None):
     busy_stages = {effective_stage(config, n) for n in config["nodes"]
                    if n["ip"] in busy}
     remote_planned = any(not n.get("local") for n in targets)
+    admission_trace_start(replay_capture, config, targets, busy_stages, remote_planned)
     try:
         for stage, members in stage_batches(config, targets):
             if any(s < stage for s in busy_stages):
+                admission_trace_event(replay_capture, stage, [], "earlier-busy")
                 break
             if stage == 9 and (remote_planned or admitted):
+                admission_trace_event(replay_capture, stage, [], "controller-last")
                 break
             deferred = False
             for unit in automatic_units(config, members):
                 if (any(n["ip"] in busy for n in unit)
                         or (worker is not None and not worker.can_start(unit))):
+                    admission_trace_event(replay_capture, stage, unit, "busy-or-worker")
                     deferred = True
                     continue
                 acquired = acquire_targets(unit)
                 if acquired is None:
+                    admission_trace_event(replay_capture, stage, unit, "lease-unavailable")
                     deferred = True
                     continue
                 try:
                     coordinator_import_leased(config, unit)
                     if any(coordinator_blocked(n) for n in unit):
+                        admission_trace_event(replay_capture, stage, unit, "coordinator-held")
                         deferred = True
                         continue
                     locks.extend(acquired)
                     acquired = None
                     admitted.extend(unit)
+                    admission_trace_event(replay_capture, stage, unit, "admitted")
                 finally:
                     if acquired is not None:
                         release_targets(acquired)
@@ -79,7 +86,9 @@ def acquire_automatic_batch(config, targets, busy, worker=None):
                 # contended earlier stage. No intent written for deferred units.
                 break
         selected = {n["ip"] for n in admitted}
-        return [n for n in targets if n["ip"] in selected], locks
+        result = [n for n in targets if n["ip"] in selected]
+        admission_trace_finish(replay_capture, result)
+        return result, locks
     except BaseException:
         release_targets(locks)
         raise

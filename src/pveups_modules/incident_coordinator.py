@@ -77,7 +77,8 @@ def launch_automatic(state, record, targets, mark, dispatch, worker=None, *, con
         LOG.error("Incident storage headroom exhausted; automatic shutdown deferred before intent. Administrative action required.")
         return
     planned = len(targets)
-    targets, locks = acquire_automatic_batch(config, targets, busy, worker)
+    admission_capture = {} if isinstance(record.get("observation"), dict) else None
+    targets, locks = acquire_automatic_batch(config, targets, busy, worker, replay_capture=admission_capture)
     if len(targets) != planned:
         LOG.warning("Automatic shutdown: %s admitted, %s deferred by lease or stage",
                     len(targets), planned-len(targets))
@@ -89,6 +90,10 @@ def launch_automatic(state, record, targets, mark, dispatch, worker=None, *, con
         import secrets
         record["attempts"] = {n["ip"]:record.get("attempts",{}).get(n["ip"],1) for n in targets}
         record["incident_id"] = secrets.token_hex(16)
+        try:
+            attach_admission_replay(record.get("observation"), admission_capture)
+        except Exception:
+            LOG.warning("Admission replay evidence unavailable")
         locks.append(operation_owner_acquire(record["incident_id"]))
         pending_begin("automatic", record["incident_id"])
         record["owner_instance"] = state.get("coordinator_epoch") or secrets.token_hex(16)
@@ -216,6 +221,7 @@ def recent_incident_detail(state, identity):
             return dict(incident_id=identity, at=record.get("at"),
                         reasons=record.get("reasons", []),
                         observation=record.get("observation"),
+                        delivery_replay=delivery_replay_evidence(record),
                         delivery={a: {k: item.get(k) for k in ("state", "attempt")}
                                   for a, item in record.get("delivery", {}).items()})
     fail("Incident is no longer in the recent history.")
