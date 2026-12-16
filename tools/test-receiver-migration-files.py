@@ -64,6 +64,8 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.a._get("key"), old["key"])
         self.assertEqual(self.verifications, [2, 2])
         ledger = self.a.ledger / "requests.json"
+        self.assertEqual(ledger.read_bytes(), b"{}")
+        self.assertEqual(ledger.stat().st_mode & 0o777, 0o600)
         ledger.write_bytes(b'{"prior":"uncertain"}')
         ledger.chmod(0o600)
         self.rollback()
@@ -73,6 +75,17 @@ class Tests(unittest.TestCase):
         self.assertIsNone(self.a._get("helper", missing=True))
         self.assertEqual(ledger.read_bytes(), b'{"prior":"uncertain"}')
         self.assertTrue(self.a.snapshot.exists())
+
+    def test_missing_ledger_before_enable_preserves_revoked_access(self):
+        original = self.a.verify_v2
+        def lose_ledger():
+            original()
+            (self.a.ledger / "requests.json").unlink()
+        self.a.verify_v2 = lose_ledger
+        with self.assertRaises((OSError, f["FileMigrationRefused"])):
+            self.migrate()
+        self.assertIsNone(self.a._get("key", missing=True))
+        self.assertFalse((self.a.ledger / "requests.json").exists())
 
     def test_drain_and_verification_fail_closed(self):
         self.drain_ok = False

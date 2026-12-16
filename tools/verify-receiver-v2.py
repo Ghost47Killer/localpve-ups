@@ -182,7 +182,10 @@ def inspect_host(source, target, host_pin, key_pin, *, revoked, version=2):
     records, retired = {}, set()
     if version == 2 or os.path.lexists(ledger):
         check_directory(ledger, 0o700)
-        records, retired = protocol["read_ledger_state"](ledger / "requests.json", 0)
+        # V1 rollback may retain an incomplete, never-enabled staging
+        # directory. V2 access/diagnostics must require the actual ledger.
+        records, retired = protocol["read_ledger_state"](ledger / "requests.json", 0,
+                                                        allow_missing=version == 1)
         if os.path.lexists(ledger / "requests.lock"):
             exact_file(ledger / "requests.lock", 0o600, read)
     checked(local_runner, [SSHD, "-t"])

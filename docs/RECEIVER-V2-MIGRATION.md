@@ -81,7 +81,7 @@ Protection remains off. Do not attempt migration on real equipment before indepe
 
 ## Receiver request ledger capacity and offline archive (candidate)
 
-The compatible v2 helper retains the original 2048 active-record limit and adds 65,536 permanent retired request identities. No automatic deletion. Old helpers refuse the extended ledger schema; do not install an old helper over a compacted ledger. Existing v1 hosts are unaffected. The exact reviewed compatible helper is required before using archival. On the disposable receiver console, with protection disarmed and remote operations independently reconciled, run:
+Fresh verified v1-to-v2 migration creates and syncs an explicit empty private requests.json before exposing the helper or restoring the key. V2 refuses power requests and verification if the ledger is missing; the request handler never initializes a replacement. An existing v2 installation without a ledger requires trusted-console reconciliation and independently reviewed recovery, not an empty file or automated reset. A v1 rollback may inspect an incomplete staging directory without enabling v2. The compatible v2 helper retains the original 2048 active-record limit and adds 65,536 permanent retired request identities. No automatic deletion. Old helpers refuse the extended ledger schema; do not install an old helper over a compacted ledger. Existing v1 hosts are unaffected. The exact reviewed compatible helper is required before using archival. On the disposable receiver console, with protection disarmed and remote operations independently reconciled, run:
 
     python3 -I tools/archive-receiver-ledger.py status
     python3 -I tools/archive-receiver-ledger.py export --confirm-disarmed
