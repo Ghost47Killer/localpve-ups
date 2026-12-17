@@ -84,6 +84,8 @@ def settings():
     s = json.loads((WCFG / "settings.json").read_text())
     s["bind"] = str(ipaddress.IPv4Address(s["bind"]))
     s["clients"] = normalize_clients(s["clients"])
+    if "ssh_clients" in s:
+        s["ssh_clients"] = normalize_clients(s["ssh_clients"])
     if type(s.get("ssh_enabled", False)) is not bool:
         raise ValueError("Invalid SSH setting.")
     s.setdefault("ssh_enabled", False)
@@ -2637,7 +2639,7 @@ def perform(action, f, *, before_arm=None):
         out.update(
             monitor=active("pveups.service"),
             firewall=firewall_ok(),
-            settings={k: st[k] for k in ("bind", "clients", "interface", "ssh_enabled")},
+            settings={k: st[k] for k in ("bind", "clients", "interface", "ssh_enabled", "ssh_clients") if k in st},
         )
         try:
             out["incident"] = monitor_command("incident-status-internal", timeout=10)
@@ -3210,7 +3212,88 @@ WantedBy=multi-user.target
 """
 
 
-def select_management():
+def ssh_session(connection):
+    # The launcher passes SSH_CONNECTION as data before sudo filters the environment.
+    try:
+        client, source, server, port = connection.split()
+        if not all(re.fullmatch(r"[0-9]{1,5}", p) and 1 <= int(p) <= 65535 for p in (source, port)):
+            return None
+        peer = ipaddress.ip_address(client)
+        local = ipaddress.ip_address(server)
+        if peer.version != local.version or peer.is_unspecified or peer.is_multicast:
+            return None
+        return peer, str(local), int(port)
+    except ValueError:
+        return None
+
+
+def includes_client(networks, client):
+    return any(client in ipaddress.IPv4Network(net) for net in networks.split(","))
+
+
+def confirm_install(prompt):
+    while True:
+        reply = input(prompt + " [y/N]: ").strip().lower()
+        if reply in ("y", "n", ""):
+            return reply == "y"
+        print("Enter y or n.")
+
+
+def free_network_slot(allowed):
+    networks = allowed.split(",")
+    print("Limit reached. Enter an existing network exactly to replace it.")
+    while True:
+        value = input("Network to replace: ").strip()
+        if value in networks:
+            networks.remove(value)
+            return ",".join(networks)
+        print("Choose one of:", allowed)
+
+
+def web_networks(peer):
+    allowed = ""
+    print("HTTPS only. Enter up to 16 restricted IPv4 addresses or networks.")
+    if peer:
+        print(f"SSH peer: {peer} (possibly a jump host).")
+    while True:
+        suggest = peer if peer and allowed and not includes_client(allowed, peer) else None
+        prompt = "Enter allowed IP address or CIDR" + (f" [{suggest}]" if suggest else "")
+        value = input(prompt + ": ").strip()
+        if not value and suggest:
+            value = str(suggest)
+        try:
+            if "," in value:
+                raise ValueError("Enter one network at a time.")
+            entry = normalize_clients(value)
+            if allowed and any(ipaddress.IPv4Network(entry).subnet_of(ipaddress.IPv4Network(net))
+                               for net in allowed.split(",")):
+                raise ValueError("Already covered by the allowed networks.")
+            allowed = normalize_clients(f"{allowed},{entry}" if allowed else entry)
+        except ValueError as exc:
+            print("Invalid browser network:", exc)
+            continue
+        print("Allowed networks:", allowed)
+        more = confirm_install("Add another IP address or CIDR?")
+        if more and len(allowed.split(",")) < 16:
+            continue
+        if more:
+            allowed = free_network_slot(allowed)
+            continue
+        if not peer or includes_client(allowed, peer):
+            return allowed
+        print("\nWARNING — WEB ACCESS CONFIGURATION")
+        print("Your SSH client is outside the allowed networks.")
+        print(f"SSH client IP: {peer}\nAllowed networks:")
+        for net in allowed.split(","):
+            print(" -", net)
+        print("You may not be able to access the UPS Control website from this computer.")
+        if confirm_install("Continue anyway?"):
+            return allowed
+        if len(allowed.split(",")) == 16:
+            allowed = free_network_slot(allowed)
+
+
+def select_management(connection="", interactive=False):
     choices = []
     for nic in json.loads(cmd(["ip", "-j", "-4", "addr", "show", "up"])):
         for a in nic.get("addr_info", []):
@@ -3237,16 +3320,26 @@ def select_management():
     network = str(ipaddress.IPv4Network(f"{a}/{prefix}", strict=False))
     if network == "0.0.0.0/0":
         network = a + "/32"
+    session = ssh_session(connection)
+    label = "SSH client IPv4 or CIDR (comma-separated)" if interactive else "Authorized browser IPv4 or CIDR"
     while True:
-        v = input(f"Authorized browser IPv4 or CIDR [{network}]: ").strip() or network
+        v = input(f"{label} [{network}]: ").strip() or network
         try:
             allowed = normalize_clients(v)
             break
         except ValueError as exc:
             print("Invalid browser network: " + str(exc))
-    print("HTTPS 8443 and SSH 22 will be allowed from: " + allowed)
+    if session:
+        peer, server, port = session
+        if server != a or port != 22 or not includes_client(allowed, peer):
+            fail("Current SSH session would be excluded. Retry from the VM console.")
+    result = {"interface": nic, "bind": a, "clients": allowed, "ssh_enabled": True}
+    if interactive:
+        result["ssh_clients"] = allowed
+        result["clients"] = web_networks(session[0] if session else None)
+    print("HTTPS 8443:", result["clients"], "SSH 22:", allowed)
     print("SSH can be disabled later in Settings > Network.")
-    return {"interface": nic, "bind": a, "clients": allowed, "ssh_enabled": True}
+    return result
 
 
 def install(source):
@@ -3269,18 +3362,7 @@ def install(source):
         fail("Existing unmanaged web account.")
     except KeyError:
         pass
-    s = select_management()
-    if len(sys.argv) > 2 and sys.argv[2]:
-        client, _, server, port = sys.argv[2].split()
-        if (
-            server != s["bind"]
-            or port != "22"
-            or not any(
-                ipaddress.IPv4Address(client) in ipaddress.IPv4Network(n)
-                for n in s["clients"].split(",")
-            )
-        ):
-            fail("Current SSH session would be excluded. Retry from the VM console.")
+    s = select_management(sys.argv[2] if len(sys.argv) > 2 else "", sys.stdin.isatty())
     cmd(["systemctl", "enable", "--now", "ssh.service"])
     print("\n===== PREPARING HTTPS MANAGEMENT =====")
     cmd(
@@ -4437,7 +4519,7 @@ def wrap(body, title="UPS Control", csrf=None):
         + CSS
         + (installed_ui_theme_css() if csrf else "")
         + '</style><script src="/appearance.js"></script></head><body' + (' class="workspace"' if csrf else '') + '><header>'
-        + ('<strong class="brand"><img src="/favicon.svg" alt=""><span>UPS Control <small>v1.0.9 · Workspace</small></span></strong><button type="button" class="secondary sidebar-toggle" id="sidebar-toggle" aria-label="Collapse sidebar" aria-expanded="true">☰</button>' if csrf else '<strong>◈ UPS Control <small>v1.0.9</small></strong>')
+        + ('<strong class="brand"><img src="/favicon.svg" alt=""><span>UPS Control <small>v1.0.10 · Workspace</small></span></strong><button type="button" class="secondary sidebar-toggle" id="sidebar-toggle" aria-label="Collapse sidebar" aria-expanded="true">☰</button>' if csrf else '<strong>◈ UPS Control <small>v1.0.10</small></strong>')
         + nav
         + right
         + "</header><main>"
@@ -5043,7 +5125,7 @@ def browser_update_panel(csrf, s):
     update = s.get("browser_update", {})
     state = update.get("state")
     out = ('<section class="update-card"><div class="update-card-head"><div><h3>Application update (signed)</h3>'
-           '<small class="muted">Installed: v1.0.9</small></div>')
+           '<small class="muted">Installed: v1.0.10</small></div>')
     if state == "ready":
         out += '</div><p>Version ' + esc(update["version"]) + ' ready to install.</p>'
         out += '<details class="update-auth"><summary>Update application</summary><p>Install the verified release? Monitoring may restart. Enabled protection pauses until all safety checks pass. Disabled protection stays off.</p>' + form(csrf, "browser_update", hidden("revision", s.get("revision", "")) + hidden("candidate", update["candidate"])
@@ -5655,6 +5737,8 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         "edit-ssh",
         "SSH management",
         '<p class="muted">SSH access is restricted to the configured management interface and client networks. Linux SSH authentication is unchanged. Disabling SSH may disconnect active sessions.</p>'
+        + ("<p>SSH sources (console managed): " + esc(st["ssh_clients"]) + "</p>"
+           if "ssh_clients" in st else "<p>SSH shares the browser allowlist.</p>")
         + form(
             csrf,
             "save_ssh",
@@ -5695,7 +5779,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     )
     out += notification_panel(csrf, s)
     out += (
-        '<div data-settings-tile="updates" id="updates"><section><h2>Updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.9</strong></div>'
+        '<div data-settings-tile="updates" id="updates"><section><h2>Updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.10</strong></div>'
         + '<details id="software-update" open><summary>Update UPS Control</summary>' + (github_update_panel(csrf, s) or browser_update_panel(csrf, s)) + '</details></section></div>'
         + '<div data-settings-tile="backups" id="backups"><section><h2>Backups</h2>'
         + '<div class="maintenance-block" id="local-backups"><h3>Private local backups</h3><p class="settings-note">Root-only backups contain private configuration. Export and reviewed policy restore require the trusted VM console. Never restore power authorization from a backup.</p>'

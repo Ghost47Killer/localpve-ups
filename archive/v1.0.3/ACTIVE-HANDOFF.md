@@ -18,7 +18,7 @@ The [roadmap](../docs/PROJECT-ROADMAP.md) owns milestone status and remaining sc
 - Preserve the independent controller, disarmed migration, enrollment and maintenance locks, durable evidence, restricted receiver and no automatic replay after ambiguous delivery. An ACK never proves physical poweroff.
 - Maintain extracted Python sources in `src/pveups_modules/` and use `tools/build-modules.py` for assembled core and web sources. Keep installer pins, generated payloads and SHA256SUMS synchronized when changing executable sources.
 - Follow [security boundaries](../docs/SECURITY.md), [incident reconciliation](../docs/INCIDENT-RECONCILIATION.md) and [optional service recovery](../docs/OPTIONAL-SERVICES.md). Never publish credentials, private backups, signing keys or enrollment material.
-- Use [the remediation register](../docs/CODEX-REMEDIATION-V1.0.3.md) for prior findings and [the acceptance checklist](../docs/NEXT-AUDIT-CHECKPOINT.md) for future evidence. Earlier results apply only to their recorded revisions. Installed and physical work requires separate authorization.
+- Use [the remediation register](../audits/CODEX-REMEDIATION-V1.0.3.md) for prior findings and [the acceptance checklist](../docs/NEXT-AUDIT-CHECKPOINT.md) for future evidence. Earlier results apply only to their recorded revisions. Installed and physical work requires separate authorization.
 
 See the [changelog](../CHANGELOG.md) for version history and [development log](DEVELOPMENT-LOG.md) for historical context.
 

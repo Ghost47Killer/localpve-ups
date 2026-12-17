@@ -1,6 +1,6 @@
 # v1.0.3 remediation register
 
-This register distinguishes changes on main from independent acceptance. The [roadmap](PROJECT-ROADMAP.md) tracks milestone scope. Record future verification against a fixed revision using the [MS-06 checklist](NEXT-AUDIT-CHECKPOINT.md).
+This register distinguishes changes on main from independent acceptance. The [roadmap](../../docs/PROJECT-ROADMAP.md) tracks milestone scope. Record future verification against a fixed revision using the [MS-06 checklist](../../docs/NEXT-AUDIT-CHECKPOINT.md).
 
 ## Historical evidence
 

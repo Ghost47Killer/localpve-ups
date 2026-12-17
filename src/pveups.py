@@ -59,7 +59,7 @@ def runtime_sleep(seconds):
 # END MODULE runtime_clock.py
 
 
-VERSION = "1.0.9"
+VERSION = "1.0.10"
 APP = Path("/usr/local/libexec/pveups.py")
 CFG = Path("/etc/pveups")
 STATE = Path("/var/lib/pveups")
@@ -6806,11 +6806,14 @@ def firewall_text(c, web=None, notification_egress=()):
         out.extend(notify_out)
     if web:
         bind = ip(web["bind"])
-        nets = [ipaddress.IPv4Network(x.strip(), strict=False) for x in web["clients"].split(",")]
-        if not 1 <= len(nets) <= 16 or any(x.prefixlen == 0 for x in ipaddress.collapse_addresses(nets)):
-            fail("Invalid web network policy.")
-        nets = list(ipaddress.collapse_addresses(nets))
-        clients = str(nets[0]) if len(nets) == 1 else "{ " + ", ".join(map(str, nets)) + " }"
+        def sources(value):
+            nets = [ipaddress.IPv4Network(x.strip(), strict=False) for x in value.split(",")]
+            if not 1 <= len(nets) <= 16 or any(x.prefixlen == 0 for x in ipaddress.collapse_addresses(nets)):
+                fail("Invalid web network policy.")
+            nets = list(ipaddress.collapse_addresses(nets))
+            return str(nets[0]) if len(nets) == 1 else "{ " + ", ".join(map(str, nets)) + " }"
+
+        clients = sources(web["clients"])
         interface = web["interface"]
         if clients == "0.0.0.0/0" or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", interface):
             fail("Invalid web network policy.")
@@ -6823,6 +6826,8 @@ def firewall_text(c, web=None, notification_egress=()):
             f'oifname "{interface}" ip saddr {bind} ip daddr {clients} tcp sport 8443 ct state established accept'
         )
         if web.get("ssh_enabled", False) is True:
+            # Older installations deliberately share one management allowlist.
+            clients = sources(web.get("ssh_clients", web["clients"]))
             inp.append(
                 f'iifname "{interface}" ip saddr {clients} ip daddr {bind} tcp dport 22 ct state new,established accept'
             )

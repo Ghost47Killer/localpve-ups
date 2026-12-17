@@ -154,6 +154,56 @@ class Release(unittest.TestCase):
         with self.assertRaises(ValueError):
             w.normalize_clients("0.0.0.0/1,128.0.0.0/1")
 
+    def test_web_network_dialog(self):
+        def dialog(client, answers):
+            session = w.ssh_session(client)
+            with patch("builtins.input", side_effect=answers) as ask, contextlib.redirect_stdout(io.StringIO()) as out:
+                result = w.web_networks(session[0] if session else None)
+            return result, " ".join(call.args[0] for call in ask.call_args_list), out.getvalue()
+
+        for invalid in ("", "bad", "bad 123 192.0.2.1 22", "192.0.2.2 0 192.0.2.1 22"):
+            self.assertIsNone(w.ssh_session(invalid))
+            result, prompts, output = dialog(invalid, ["192.0.2.4", ""])
+            self.assertEqual(result, "192.0.2.4/32")
+            self.assertNotIn("WARNING", output)
+            self.assertNotIn("[192.", prompts)
+        for peer in ("192.0.2.7", "192.0.2.99"):
+            conn = peer + " 12345 192.0.2.1 22"
+            result, prompts, output = dialog(conn, ["198.51.100.0/24", "?", "Y", "", "n"])
+            self.assertEqual(result, peer + "/32,198.51.100.0/24")
+            self.assertIn("[" + peer + "]", prompts)
+            self.assertNotIn("WARNING", output)
+        result, prompts, output = dialog(conn, ["192.0.2.0/24", "y", "192.0.2.7", "203.0.113.1", "N"])
+        self.assertIn("Already covered", output)
+        self.assertNotIn("[192.", prompts)
+        self.assertNotIn("WARNING", output)
+        result, prompts, output = dialog(conn, ["bad", "2001:db8::1", "192.0.2.1/33", "0.0.0.0/0",
+                                                "198.51.100.1", "y", "198.51.100.1/32", "203.0.113.5", "", "?", "Y"])
+        self.assertEqual(result, "198.51.100.1/32,203.0.113.5/32")
+        self.assertIn("WARNING", output)
+        self.assertIn("SSH client IP: " + peer, output)
+        for answer in ("", "n"):
+            result, prompts, output = dialog(conn, ["198.51.100.1", "", answer, "", ""])
+            self.assertEqual(result, peer + "/32,198.51.100.1/32")
+            self.assertEqual(output.count("WARNING"), 1)
+
+    def test_install_ssh_boundary(self):
+        launcher = Path("pveups-install.sh").read_text()
+        self.assertIn('sudo -- /usr/bin/python3 -I "$src/src/pveups.py" install "${SSH_CONNECTION:-}"', launcher)
+        w.cmd.return_value = json.dumps([dict(ifname="ens18", addr_info=[
+            dict(local=settings["bind"], prefixlen=24, scope="global")])])
+        conn = "192.0.2.5 1234 192.0.2.1 22"
+        with patch.dict(os.environ, {}, clear=True), contextlib.redirect_stdout(io.StringIO()):
+            with patch("builtins.input", side_effect=["", "", "198.51.100.0/24", "", "y"]):
+                selected = w.select_management(conn, interactive=True)
+            with patch("builtins.input", side_effect=["", ""]):
+                self.assertEqual(w.select_management(conn, interactive=False), settings)
+            with patch("builtins.input", side_effect=["", "198.51.100.1"]), self.assertRaises(ValueError):
+                w.select_management(conn, interactive=True)
+        rules = c.firewall_text(dict(ups=[], nodes=[]), selected)
+        self.assertIn("ip saddr 192.0.2.0/24 ip daddr 192.0.2.1 tcp dport 22 ", rules)
+        self.assertIn("ip saddr 198.51.100.0/24 ip daddr 192.0.2.1 tcp dport 8443 ", rules)
+
     def test_ssh_toggle(self):
         state = settings.copy()
         w.settings.return_value = state
