@@ -2,12 +2,12 @@
 
 PVEUPS monitors network UPS devices from a dedicated Debian 13 controller and requests graceful shutdown of standalone or clustered Proxmox hosts over restricted, pinned SSH. The website is called UPS Control.
 
-**UPS Control can power off real hosts.** Automatic protection starts off and is disarmed after migration or shutdown-related configuration changes. Monitoring starts after saving the first UPS unless explicitly stopped. Complete [site validation](docs/VALIDATION.md) before enabling protection. See the [live production pin](release-channel.json).
+**UPS Control can power off real hosts.** Automatic protection starts off. An authorized update can restore previously enabled protection only after fresh safety checks. Shutdown-related edits require disarming first. Monitoring starts after saving the first UPS unless explicitly stopped. Complete [site validation](docs/VALIDATION.md) before enabling protection. See the [live production pin](release-channel.json).
 
 ## Getting started
 
 1. [Install on a dedicated controller](docs/INSTALL.md) using a normal sudo administrator. Do not install the controller on Proxmox itself.
-2. [Update from GitHub](docs/LOCAL-APPLIANCE.md) using **Update UPS Control → Check GitHub** or SSH. Existing v1.0.7 and earlier installations need the verified one-time PowerShell launcher replacement if the browser updater is blocked. Once fixed, compatible future 1.0.x releases can be installed from the approved production channel.
+2. [Update from GitHub](docs/LOCAL-APPLIANCE.md) using **Update UPS Control** or SSH. Existing v1.0.7 and earlier installations need the verified one-time PowerShell launcher replacement if the browser updater is blocked. Once fixed, compatible future 1.0.x releases can be installed from the approved production channel.
 3. Add and test UPS devices; enter cluster IDs/names; add and enroll nodes, pin their host keys and attach UPS devices.
 4. Review the [operator guide](docs/UPS-ONLY.md) and [cluster shutdown guide](docs/CLUSTER-SHUTDOWN.md), verify all targets, and enable protection only after reviewing the saved configuration.
 5. Complete [physical acceptance](docs/VALIDATION.md) before production use.
@@ -18,9 +18,9 @@ NUT is monitoring-only. Configuring any NUT endpoint blocks automatic protection
 
 - Free-text cluster IDs/names, existing groups preserved, independent or coordinated shutdown; standalone nodes supported. Assign groups and attached UPS devices directly in the node table and save together. One active controller; multi-controller synchronization is deferred.
 - Up to 20 UPS devices and 32 Proxmox nodes, named attachments, ANY/ALL feed policies, global/custom thresholds and monitor-only mode. New configurations default to 14 days of telemetry history; existing explicit settings are preserved.
-- Manual individual or group shutdown from Protection or Testing; two confirmations, no password re-entry.
+- Manual individual or group shutdown from Proxmox management; two confirmations, no password re-entry.
 - Friendly IPv4/CIDR allowlist editing without password re-entry; two confirmations to remove access; current browser must remain allowed.
-- Automatic protection starts off. Enable with explicit confirmation and readiness checks, no password. Explicit disable requires the current password. Shutdown-related saves reset protection; monitoring reloads the new configuration.
+- Automatic protection starts off. Enable with one click in an authenticated session after readiness checks. Explicit disable requires the current password. Disarm before editing inventory or shutdown policy.
 - Dashboard node inventory, categorized Events, read-only connection testing, offline host cleanup and guarded re-enrollment.
 
 ## Documentation

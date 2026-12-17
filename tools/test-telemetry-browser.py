@@ -27,6 +27,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
             ns['CORE']=SimpleNamespace(**runpy.run_path('src/pveups.py'))
         mode={'age':2,'failure':False,'running':True,'missing':False}
         calls=[]
+        anchors=[]
         def rpc(action,fields=None):
             calls.append(action)
             if action=='status': return status
@@ -58,8 +59,9 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                 assert fields in (dict(ip='192.0.2.20',revision='revision',review='yes',confirm='yes'),dict(ip='cluster:fixture',revision='revision',review='yes',confirm='yes'))
                 return 'SYNTHETIC — ACCEPTED'
             if production and action=='history':
-                assert fields['ip']==address and fields['hours'] in ('24','6'),fields
-                return dict(address=address,start=0,end=360,bucket_seconds=60,rows=[
+                assert fields['ip'] in {u['ip'] for u in status['ups']} and fields['hours'] in ('24','6'),fields
+                anchors.append(fields.get('end'))
+                return dict(address=fields['ip'],start=0,end=360,bucket_seconds=60,rows=[
                     [1,'utility',100,55,11,119],[60,'battery',80,40,11,0],
                     [120,'unknown',None,None,None,None],[180,'battery',40,20,11,0]],
                     output_voltage=[[1,119],[60,118],[120,None],[180,117]])
@@ -73,7 +75,11 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                 return dict(incident=json.dumps(dict(current=None,history=[dict(incident_id='a'*32,at=1700000000,reasons=['192.0.2.20 via 192.0.2.10 low battery'],delivery={'192.0.2.20':dict(state='accepted',attempt=1,result='SENT — ACCEPTED')})])),nodes=status['nodes'])
             if production and action=='logs':
                 assert fields['category'] in ('monitor','shutdown','web','firewall','all')
-                return 'INFO Fixture '+fields['category']+' log\nWARNING Fixture repeated\nWARNING Fixture repeated'
+                prefix='2026-12-16T10:00:00+0000 controller python3[21]: 2026-12-16 10:00:00,123 '
+                return '\n'.join(prefix+line for line in [
+                    'INFO Fixture '+fields['category']+' log','WARNING Fixture repeated','WARNING Fixture repeated',
+                    "INFO UPS 192.0.2.10 {'battery_status': 2, 'runtime': 60, 'source': 3}",
+                    'Unclassified error text','INFO Fixture '+fields['category']+' log'])
             if production and action=='save_ups':
                 assert fields['probe']=='yes' and fields['port']=='161'
                 return 'Read-only probe complete'
@@ -156,6 +162,20 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(page.locator('#incident-cards')).to_contain_text('Physical poweroff unverified')
                         expect(page.locator('#incident-cards')).to_contain_text('Request accepted')
                         expect(page.locator('#event-raw')).not_to_be_visible()
+                        expect(page.locator('#event-count-unknown')).to_have_text('1')
+                        expect(page.locator('#event-count-info')).to_have_text('2')
+                        page.locator('#event-routine').check()
+                        expect(page.locator('#event-count-info')).to_have_text('3')
+                        page.locator('#event-routine').uncheck()
+                        page.locator('#event-search').fill('monitor log')
+                        expect(page.locator('#event-log article')).to_have_count(2)
+                        expect(page.locator('#event-log')).not_to_contain_text('Time not recorded')
+                        page.locator('#event-search').fill('')
+                        page.evaluate("Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>window.testCopy=text}})")
+                        page.get_by_text('Technical logs',exact=True).click()
+                        page.locator('[data-event-copy=event-raw]').click()
+                        expect(page.locator('[data-event-copy=event-raw]')).to_have_text('Copied')
+                        assert 'Fixture repeated' in page.evaluate('window.testCopy')
                         page.locator('[data-event-level=warning]').click()
                         expect(page.locator('#event-log')).not_to_contain_text('Fixture monitor log')
                         page.locator('[data-event-level=all]').click()
@@ -240,7 +260,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(page.locator('#ui-dialog')).to_contain_text('Standard updates trust GitHub')
                         expect(page.locator('#ui-dialog #software-update > summary')).not_to_be_visible()
                         expect(page.locator('#ui-dialog .update-card')).to_have_count(1)
-                        expect(page.locator('#ui-dialog')).to_contain_text('Latest version')
+                        expect(page.locator('#ui-dialog')).to_contain_text('Latest Version')
                         assert 'github_update' in calls
                         # This automatic read-only request must consume only
                         # the dedicated lookup budget, not the power/auth budget.
@@ -529,6 +549,40 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                     expect(card).to_contain_text('Monitoring stopped',timeout=12000)
                     mode['running']=True
                     expect(card).to_contain_text('100%',timeout=12000)
+                    if production:
+                        status['ups']=[dict(ip='192.0.2.'+str(10+i),name=name,version='3',location=loc)
+                                       for i,(name,loc) in enumerate(zip('DCBA',['East','West','East','West']))]
+                        status['clusters']={k:dict(mode='independent') for k in ('Alpha','Beta')}
+                        status['nodes']=[dict(ip='192.0.2.'+str(20+i),name='PVE '+str(i),pinned=True,
+                                              local=False,receiver='live',cluster=k,ups_ips=[u['ip'] for u in status['ups'][2*i:2*i+2]])
+                                         for i,k in enumerate(status['clusters'])]
+                        anchors.clear()
+                        page.set_viewport_size({'width':1366,'height':768})
+                        page.reload()
+                        page.locator('nav a[data-nav=history]').click()
+                        summary=page.locator('#history-compare-status')
+                        expect(summary).to_contain_text('4 / 4 devices loaded')
+                        assert anchors[:4]==[None,'360','360','360'],anchors
+                        cards=page.locator('#history .history-compare-card:visible')
+                        expect(cards).to_have_count(4)
+                        expect(cards.locator('[data-mini-metric]')).to_have_count(24)
+                        for i in range(4):
+                            expect(cards.nth(i).locator('[data-compare-stats=charge]')).to_have_text('Last 40% · Min 40% · Avg 73.3% · Max 100%')
+                        for order,names in [('location','BDAC'),('cluster','CDAB'),('name','ABCD')]:
+                            page.locator('#history-compare-sort').select_option(order)
+                            expect(cards.locator('h3')).to_have_text(list(names))
+                        page.locator('#history-compare-location').select_option('East')
+                        expect(cards.locator('h3')).to_have_text(['B','D'])
+                        page.locator('#history-compare-cluster').select_option('Alpha')
+                        expect(cards.locator('h3')).to_have_text(['D'])
+                        page.locator('#history-compare-location').select_option('')
+                        page.locator('#history-compare-cluster').select_option('')
+                        expect(summary).to_contain_text('4 / 4 devices loaded')
+                        for width in (1280,1440,1920):
+                            page.set_viewport_size({'width':width,'height':900})
+                            page.locator('#theme-toggle').click()
+                            assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+                        page.locator('nav a[data-nav=dashboard]').click()
                     server.sessions.clear()
                     expect(page.locator('form[action="/login"]')).to_be_visible(timeout=12000)
                     assert not errors,errors

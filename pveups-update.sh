@@ -61,15 +61,17 @@ first_migration(){
 # A single published production release; legacy flags are compatibility no-ops.
 # Never consult a saved per-user channel or select a different code source.
 parse_options(){
+    maintain=0
     check_only=0
     ui_only=0
     for option in "$@"; do
         case "$option" in
             --production) ;; # Compatibility with existing invocations.
+            --maintain-protection) maintain=1 ;;
             --check) check_only=1 ;;
             --ui) ui_only=1 ;;
             --repair) ;;
-            *) die 'Usage: pveups-update.sh [--check|--repair|--ui]' ;;
+            *) die 'Usage: pveups-update.sh [--check|--repair|--ui|--maintain-protection]' ;;
         esac
     done
 }
@@ -156,6 +158,11 @@ for tool in curl python3 sha256sum nft sudo flock timeout getent; do
 done
 sudo -v
 installed=$(sudo cat "$MARK")
+if (( maintain )); then
+    (( ! check_only && ! ui_only )) || die 'Temporary disarm applies only to an application installation.'
+    config_digest=$(sudo sha256sum /etc/pveups/config.json)
+    config_digest=${config_digest%% *}
+fi
 
 [[ "$installed" =~ ^(0\.[0-9]+\.[0-9]+-local-lab-web|[1-9][0-9]*\.[0-9]+\.[0-9]+)$ ]] || die "Unsupported installed version: $installed"
 sudo systemctl is-active --quiet pveups-firewall.service || die 'Managed firewall inactive.'
@@ -446,12 +453,28 @@ elif (( check_only )); then
     echo 'Check only. Historical migrations available; no files changed.'
     exit 0
 fi
+install_launcher(){
+    if ! cmp -s "$WORK/pveups-update.sh" "$HOME/pveups-update.sh" || [[ -L "$HOME/pveups-update.sh" ]]; then
+        next=$(mktemp "$HOME/.pveups-update.XXXXXXXX")
+        install -m 700 "$WORK/pveups-update.sh" "$next"
+        mv -fT -- "$next" "$HOME/pveups-update.sh"
+    fi
+    cmp -s "$WORK/pveups-update.sh" "$HOME/pveups-update.sh" || die 'Updater verification failed.'
+}
+maintained=0
 echo '===== APPLYING VERIFIED MIGRATIONS ====='
 for (( i=first; i<=target; i++ )); do
     if (( i > 19 )); then
         previous=$(sudo cat "$MARK")
         [[ ${previous%-local-lab-web} == "${versions[$((i-1))]}" || ( $previous == "${release[0]}" && $previous == "$installed" ) ]] || die 'Concurrent version change.'
-        sudo -- /usr/bin/python3 -I "$WORK/updates/pveups-upgrade.py" "$previous" "${release[0]}"
+        options=()
+        if (( maintain )); then
+            [[ $previous != "${release[0]}" ]] || die 'Temporary disarm requires a version upgrade.'
+            install_launcher
+            options=(--maintain-protection "$commit" "$config_digest")
+            maintained=1
+        fi
+        sudo -- /usr/bin/python3 -I "$WORK/updates/pveups-upgrade.py" "$previous" "${release[0]}" "${options[@]}"
         [[ $(sudo cat "$MARK") == "${release[0]}" ]] || die 'Upgrade version mismatch.'
         break
     fi
@@ -463,13 +486,9 @@ for (( i=first; i<=target; i++ )); do
 done
 if (( target >= 20 )); then
     compare_managed || die 'Post-update managed file verification failed.'
-    if ! cmp -s "$WORK/pveups-update.sh" "$HOME/pveups-update.sh" || [[ -L "$HOME/pveups-update.sh" ]]; then
-        next=$(mktemp "$HOME/.pveups-update.XXXXXXXX")
-        install -m 700 "$WORK/pveups-update.sh" "$next"
-        mv -fT -- "$next" "$HOME/pveups-update.sh"
-    fi
-    cmp -s "$WORK/pveups-update.sh" "$HOME/pveups-update.sh" || die 'Updater verification failed.'
-    sudo python3 -I - "$commit" <<'PYMARK'
+    if (( ! maintained )); then
+        install_launcher
+        sudo python3 -I - "$commit" <<'PYMARK'
 import os,re,sys,tempfile
 s=sys.argv[1]
 if not re.fullmatch(r'[a-f0-9]{40}',s): sys.exit('Invalid revision.')
@@ -481,8 +500,9 @@ try:
 finally:
     if os.path.exists(p): os.unlink(p)
 PYMARK
+    fi
     echo "[PASS] Managed application files match verified GitHub revision $commit."
-    if (( first<=target )); then echo 'Automatic shutdown protection is OFF following migration; verify receivers and re-enable explicitly.'; fi
+    if (( first<=target && ! maintained )); then echo 'Automatic shutdown protection is OFF following migration; verify receivers and re-enable explicitly.'; fi
 fi
 echo '===== UPDATE COMPLETE ====='
 sudo cat "$MARK"

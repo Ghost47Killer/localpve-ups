@@ -190,6 +190,24 @@ class GitHubTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 w["request_github_update"](d,f)
 
+    def test_armed_install_binds_password_and_revision_without_early_disarm(self):
+        d=dict(revision="r",protection=True,authorization="a"*32,ups=[{"ip":"a"}],generation=1,poll=5)
+        fields=dict(revision="r",operation="install",confirm="yes",current="valid",commit=new)
+        state=dict(self.ready,state="ready",at=time.time())
+        with patch.dict(w,gh_guard=lambda:old,gh_unit=Mock(),gh_receipt=lambda:state,
+                        active=lambda name:True,core=lambda:SimpleNamespace(utility_reading=lambda r:r=="ok"),
+                        monitor_command=lambda *a,**k:json.dumps(dict(generation=1,at=time.time(),readings={"a":"ok"})),
+                        read_manual_job=lambda:None,write_config=Mock(),gh_record=Mock(),cmd=Mock(),
+                        check_password=lambda password,r:password=="valid",auth_record=Mock(),
+                        credential_identity=lambda rec:"fixture"):
+            with self.assertRaises(ValueError):
+                w["request_github_update"](d,dict(fields,current="bad"))
+            w["request_github_update"](d,fields)
+            self.assertTrue(w["gh_record"].call_args.kwargs["armed"])
+            self.assertTrue(d["protection"])
+            self.assertEqual(d["authorization"],"a"*32)
+            self.assertNotEqual(d["revision"],"r")
+
     def test_check_while_armed_does_not_mutate_configuration(self):
         d=dict(revision="r",protection=True,authorization="authorized",ups=[])
         original=dict(d)

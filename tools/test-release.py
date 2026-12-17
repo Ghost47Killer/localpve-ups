@@ -1086,6 +1086,90 @@ class Release(unittest.TestCase):
         self.assertEqual(self.d["nodes"][0]["receiver"],"live")
         self.assertEqual(self.d["nodes"][0]["hostkey"],before["nodes"][0]["hostkey"])
 
+    def test_scheduled_persistence_requires_fresh_independent_probe(self):
+        self.d.update(generation="epoch", health_interval=900)
+        self.d["nodes"][0].update(receiver="unverified", enrollment_id="b"*32, ups_ips=[ups["ip"]])
+        health=dict(at=w.time.time(), revision=self.d["revision"], nodes={node["ip"]:"live"})
+        data=dict(generation="epoch", at=w.time.time(), readings={ups["ip"]:utility}, health=health)
+        results={node["ip"]:"live"}
+        def probe(command, **kwargs):
+            return json.dumps(data if command=="web-telemetry" else results)
+        w.monitor_command.side_effect=probe
+        self.stub(c,"group",return_value=123)
+        put=self.stub(c,"put")
+        for changes in (dict(at=0),dict(at=w.time.time()+500),dict(revision="old"),dict(nodes={})):
+            data["health"]=dict(health,**changes)
+            self.assertFalse(w.perform("recover_receivers",{}))
+        data["health"]=health
+        for bad in ("unverified","legacy",True):
+            results[node["ip"]]=bad
+            self.assertFalse(w.persist_recovered(w.draft()))
+        results[node["ip"]]="live"
+        with self.assertRaises(ValueError):
+            w.perform("recover_receivers",{"receiver":"live"})
+        before=w.draft()
+        for change in (dict(nodes=[]),dict(revision="other"),dict(protection=True),
+                       dict(nodes=[dict(before["nodes"][0],hostkey="replacement")])):
+            with patch.object(w,"draft",return_value=dict(before,**change)):
+                self.assertFalse(w.persist_recovered(before))
+        with patch.object(c,"receiver_maintenance_active",side_effect=[False,True]):
+            self.assertFalse(w.persist_recovered(before))
+        put.assert_not_called()
+        self.assertTrue(w.persist_recovered(before))
+        path,raw,mode,gid=put.call_args.args
+        self.assertEqual((path,mode,gid),(self.tmp/"config.json",0o640,123))
+        saved=json.loads(raw)
+        self.assertNotEqual(saved["revision"],before["revision"])
+        self.assertEqual(saved,dict(before,revision=saved["revision"],nodes=[dict(before["nodes"][0],receiver="live")]))
+        w.cmd.assert_not_called()
+
+    def test_adaptive_period_mixed_power_and_loss(self):
+        rows=[(str(i),utility) for i in range(20)]
+        self.assertEqual(c.polling_period(30,rows,False),(30,False))
+        rows[15]=("15",battery)
+        period,fast=c.polling_period(5,rows,False)
+        self.assertTrue(fast)
+        self.assertLess(period,5)
+        self.assertLess(20*(14*86400/period+1),c.HISTORY_MAX_ROWS)
+        rows[15]=("15",None)
+        self.assertEqual(c.polling_period(30,rows,fast),(period,True))
+        rows[15]=("15",utility)
+        self.assertEqual(c.polling_period(30,rows,True),(30,False))
+
+    def test_update_incident_barriers(self):
+        self.assertTrue(c.update_incidents_clear(self.d))
+        for value in (dict(sent={"at":1}),dict(battery_cutoffs={"a":{}}),
+                      dict(node_scopes={"a":{"sent":True}}),dict(cluster_scopes={"group":{"sent":True}}),
+                      dict(history={"a":{"last_battery":0}})):
+            with patch.object(c,"read_state",return_value=dict(dict(sent=None),**value)):
+                self.assertFalse(c.update_incidents_clear(self.d))
+        with patch.object(c,"coordinator_blocked",return_value=True):
+            self.assertFalse(c.update_incidents_clear(self.d))
+        with patch.object(c,"pending_ids",return_value=["queued"]):
+            self.assertFalse(c.update_incidents_clear(self.d))
+
+    def test_rearm_final_gate_and_fresh_authorization(self):
+        self.d.update(generation="epoch")
+        expected=w.draft()
+        self.stub(w,"read_manual_job",return_value=None)
+        self.stub(c,"incident_capacity_available",return_value=True)
+        for result in ("incident","power","invalid","ready"):
+            def probe(command, **kwargs):
+                return {"web-test-all-nodes":json.dumps({node["ip"]:"live"}),"verify-all":'["live"]',
+                        "web-test-all-ups":"PASS","web-update-safety":result,
+                        "web-telemetry":json.dumps(dict(generation="epoch",at=w.time.time(),
+                                                        readings={ups["ip"]:utility}))}[command]
+            w.monitor_command.side_effect=probe
+            outcome=m.finish_protection(c,w,expected,{})
+            if result=="ready":
+                self.assertIn("restored",outcome)
+                self.assertTrue(self.d["protection"])
+                self.assertTrue(self.d["authorization"])
+            else:
+                self.assertIn("blocked",outcome)
+                self.assertEqual(self.d,expected)
+        self.assertIn("blocked",m.finish_protection(c,w,expected,{}))
+
     def test_scheduled_receiver_retries_only_pinned_unverified(self):
         with patch.object(c,"verify_node",side_effect=["unverified","live"]) as verify, patch.object(c,"runtime_sleep") as sleep:
             self.assertEqual(c.verify_scheduled_receiver(node),"live")
@@ -1203,6 +1287,43 @@ class Release(unittest.TestCase):
             self.assertEqual(
                 json.loads((self.tmp / "config.json").read_text())["ups"][0]["authpass"], ups["authpass"]
             )
+
+        # Reuse the complete managed inventory to exercise armed installation
+        # and rollback. Transport, keys, services and firewall are inert.
+        (self.tmp/"shutdown-controller-host.lock").touch()
+        self.stub(c,"keypath",return_value=self.tmp/"private")
+        (self.tmp/"private").write_text("fixture")
+        self.stub(m.pwd,"getpwnam",return_value=Mock(pw_uid=os.getuid()))
+        self.stub(w,"read_manual_job",return_value=None)
+        self.stub(m,"update_safety")
+        self.stub(m,"finish_protection",return_value="restored")
+        key_stat=(self.tmp/"private").stat()
+        self.stub(c,"group",return_value=key_stat.st_gid)
+        (self.tmp/"private").chmod(0o400)
+        for failure in (True,False):
+            old=dict(self.d,protection=True,authorization="a"*32,generation="before")
+            (self.tmp/"config.json").write_text(json.dumps(old))
+            (self.tmp/".managed").write_text(predecessors[-1])
+            (self.tmp/"known_hosts").write_text(node["ip"]+" pin\n")
+            w.monitor_command.return_value=json.dumps(dict(generation="before",at=w.time.time(),readings={ups["ip"]:utility}))
+            w.monitor_command.side_effect=None
+            w.cmd.return_value="" if failure else "192.0.2.1:8443"
+            with self.assertRaises(m.MaintenanceBlocked):
+                m.upgrade(predecessors[-1],c.VERSION)
+            if failure:
+                with self.assertRaisesRegex(RuntimeError,"health checks"):
+                    m.upgrade(predecessors[-1],c.VERSION,console_commit="c"*40,config_digest=m.digest(json.dumps(old)))
+            else:
+                resume=m.upgrade(predecessors[-1],c.VERSION,console_commit="c"*40,config_digest=m.digest(json.dumps(old)))
+            for path in (self.tmp/"config.json",self.tmp/"backup/config.json"):
+                saved=json.loads(path.read_text())
+                self.assertFalse(saved["protection"])
+                self.assertNotIn("authorization",saved)
+            m.finish_protection.assert_not_called()
+        self.assertEqual(resume(),"restored")
+        m.finish_protection.assert_called_once()
+        with self.assertRaises(m.MaintenanceBlocked):
+            resume()
 
     def test_allowlist_edit_uses_session_without_password(self):
         state = settings.copy()

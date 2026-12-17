@@ -53,6 +53,12 @@ class CandidateTests(unittest.TestCase):
         config = dict(revision="fresh", protection=False)
         request = dict(candidate=b.candidate_token(self.meta), revision="fresh", at=100)
         self.assertEqual(b.current_request(self.meta, config, request, 101), request)
+        armed = dict(config, protection=True, authorization="a"*32)
+        grant = dict(request, armed=True)
+        self.assertEqual(b.current_request(self.meta, armed, grant, 101), grant)
+        for changed in (config, dict(armed, revision="changed"), dict(armed, authorization=None)):
+            with self.assertRaises(b.Blocked):
+                b.current_request(self.meta, changed, grant, 101)
         for change in (dict(candidate="other"), dict(revision="stale"), dict(at=102), dict(at=-1000)):
             with self.subTest(change=change), self.assertRaises(b.Blocked):
                 b.current_request(self.meta, config, dict(request, **change), 101)

@@ -148,10 +148,11 @@ def candidate_token(meta):
 
 
 def current_request(meta, config, request, now):
-    if (not isinstance(request, dict) or set(request) != {"candidate", "revision", "at"}
+    if (not isinstance(request, dict) or set(request) not in ({"candidate", "revision", "at"}, {"candidate", "revision", "at", "armed"})
             or request["candidate"] != candidate_token(meta)
             or not config.get("revision") or request["revision"] != config["revision"]
-            or config.get("protection") is True or config.get("authorization")
+            or request.get("armed", False) is not config.get("protection")
+            or bool(config.get("authorization")) != config.get("protection")
             or type(request["at"]) not in (int, float) or not 0 <= now - request["at"] <= 120):
         raise Blocked("Browser authorization expired, changed or unavailable.")
     return request
@@ -190,6 +191,8 @@ def status():
         current = installed()
         verifier = load_module(VERIFIER, "trusted_release_verifier")
         meta = read_json(STATE / "candidate.json")
+        if prior == "completed" and current["commit"] == meta["commit"]:
+            return dict(state="applied", outcome=read_json(STATE / "operation.json").get("outcome", "Review protection status."))
         verify_candidate(meta, current, verifier)
         return dict(state="ready", version=meta["version"], commit=meta["commit"],
                     sequence=meta["sequence"], candidate=candidate_token(meta))
@@ -263,7 +266,7 @@ def authorize(candidate, revision):
     meta = read_json(STATE / "candidate.json")
     verify_candidate(meta, current, verifier)
     config = read_json(CFG / "config.json")
-    request = dict(candidate=candidate, revision=revision, at=time.time())
+    request = dict(candidate=candidate, revision=revision, at=time.time(), armed=config.get("protection"))
     current_request(meta, config, request, time.time())
     atomic_json(STATE / "request.json", request)
 
@@ -355,10 +358,19 @@ def apply():
         finally:
             os.close(fd)
         try:
-            migration.upgrade(current["version"], meta["version"], signed_release=meta)
+            finish = migration.upgrade(current["version"], meta["version"],
+                                       signed_release=dict(meta, maintain_protection=request.get("armed", False)))
             if installed()["commit"] != meta["commit"] or installed()["sequence"] != meta["sequence"]:
                 raise Blocked("Installed signed release marker did not match.")
-            atomic_json(last, dict(state="completed", version=meta["version"], commit=meta["commit"], at=time.time()))
+            receipt = dict(state="completed", version=meta["version"], commit=meta["commit"], at=time.time())
+            atomic_json(last, receipt)
+            if finish:
+                outcome = finish()
+                print(outcome)
+                try:
+                    atomic_json(last, dict(receipt, outcome=outcome))
+                except OSError:
+                    print("Inspect the service journal for protection status.")
         except BaseException:
             if operation_state() not in ("completed", "rolled_back"):
                 atomic_json(last, dict(operation, state="failed"))

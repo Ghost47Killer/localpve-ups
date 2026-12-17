@@ -207,8 +207,8 @@ class HistoryStore:
                 self.db.executemany("INSERT INTO voltage_samples VALUES (?,?,?,?,?)",
                                     voltage.values())
             self.db.execute("DELETE FROM samples WHERE at < ?", (int(now)-retention*86400,))
-            # At 20 UPS and the minimum five-second poll, even a transition on
-            # every poll fits a 14-day window (4,838,420 inclusive samples).
+            # At 20 UPS and the 4.25-second battery poll, even a transition on
+            # every poll fits a 14-day window (under 5.7 million samples).
             # The database and row bounds remain independent safety limits.
             count = self.db.execute("SELECT rows FROM history_count WHERE id=1").fetchone()
             if count is None or type(count[0]) is not int or count[0] < 0:

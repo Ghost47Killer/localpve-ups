@@ -1,6 +1,7 @@
 """Install a complete verified payload over a compatible managed appliance."""
 
 import contextlib
+import copy
 import fcntl
 import hashlib
 import re
@@ -43,7 +44,7 @@ def module(name):
 
 def migrate(data, enabled):
     # Legacy installers never recorded administrator intent separately.
-    d = dict(data)
+    d = copy.deepcopy(data)
     d.pop("monitor_mode", None)
     d.pop("external_host", None)
     d.pop("authorization", None)
@@ -435,7 +436,63 @@ def supported_migration(previous, target):
                 (previous == PREVIOUS or source and int(source[1]) <= int(wanted[1])))
 
 
-def upgrade(previous, target, *, signed_release=None, github=None):
+def update_safety(c, w, config, *, candidate=False):
+    signed_idle(w, config)
+    if not w.firewall_ok() or not c.incident_capacity_available(config["nodes"]):
+        raise MaintenanceBlocked("Restore firewall and incident storage capacity.")
+    if candidate:
+        # The installed version may predate this diagnostic. Run the verified
+        # candidate as the isolated monitor, never read its mutable files as root.
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "check.py"
+            path.write_bytes((BASE / "pveups.py").read_bytes())
+            path.chmod(0o644)
+            Path(folder).chmod(0o711)
+            result = sp.run(["runuser", "-u", c.MON, "--", "/usr/bin/python3", "-I",
+                             str(path), "web-update-safety"], timeout=45, text=True,
+                            capture_output=True, check=True).stdout.strip()
+    else:
+        result = w.monitor_command("web-update-safety", timeout=45)
+    if result != "ready":
+        raise MaintenanceBlocked("Unresolved shutdown incident or operation." if result == "incident"
+                                 else "Healthy utility power required on every UPS.")
+
+
+def finish_protection(c, w, expected, installed):
+    """One-shot continuation under maintenance locks. Never persisted or replayed."""
+    def final_check():
+        if any(path.read_text() != content for path, content in installed.items()):
+            raise MaintenanceBlocked("Installed files or configuration changed.")
+        if w.draft() != expected or c.receiver_maintenance_active() or os.path.lexists(c.CFG / ".removal"):
+            raise MaintenanceBlocked("Configuration changed or maintenance resumed.")
+        if not all(w.active(name) for name in SERVICES):
+            raise MaintenanceBlocked("Controller services unavailable.")
+        maintenance_preflight(c, w, expected, w.active("pveups.service"))
+        update_safety(c, w, expected)
+
+    try:
+        if w.draft() != expected:
+            raise MaintenanceBlocked("Configuration changed.")
+        statuses = json.loads(w.monitor_command("web-test-all-nodes", timeout=85))
+        if (not expected["nodes"] or any(not n.get("hostkey") for n in expected["nodes"])
+                or statuses != {n["ip"]: "live" for n in expected["nodes"]}):
+            raise MaintenanceBlocked("Verify all pinned receivers in Proxmox management.")
+        w.perform("enable_protection", dict(confirm="yes", revision=expected["revision"]),
+                  before_arm=final_check)
+        return "Protection restored after verification."
+    except MaintenanceBlocked as exc:
+        return "Automatic rearm blocked. " + str(exc)
+    except w.DiagnosticError:
+        return "Automatic rearm blocked. Check restricted receiver access and UPS diagnostics."
+    except ValueError as exc:
+        if type(exc) is ValueError and str(exc).startswith(("Receiver verification", "Coordinated cluster", "Incident storage", "Configuration changed", "Monitor startup", "Restore the managed")):
+            return "Automatic rearm blocked. " + str(exc)
+        return "Automatic rearm blocked. Review controller and policy validation."
+    except Exception:
+        return "Automatic rearm blocked. Review controller, policy, receiver and UPS readiness."
+
+
+def upgrade(previous, target, *, signed_release=None, github=None, console_commit=None, config_digest=None):
     c = module("pveups")
     w = module("pveups-web")
     w.CORE = c
@@ -479,8 +536,25 @@ def upgrade(previous, target, *, signed_release=None, github=None):
         raise RuntimeError("Version changed during download.")
     enabled = sp.run(["systemctl", "is-enabled", "--quiet", "pveups.service"]).returncode == 0
     running = w.active("pveups.service")
-    original = json.loads(config.read_text())
-    maintenance_preflight(c, w, original, running)
+    raw_config = config.read_text()
+    if console_commit is not None and digest(raw_config) != config_digest:
+        raise MaintenanceBlocked("Configuration changed during console update. Restart from a fresh check.")
+    original = json.loads(raw_config)
+    armed = original.get("protection") is True
+    authorized = (github is not None and len(github) == 3 and github[2] is True
+                  or signed_release is not None and signed_release.get("maintain_protection") is True
+                  or console_commit is not None)
+    if console_commit is not None and (github is not None or signed_release is not None
+                                       or not re.fullmatch("[0-9a-f]{40}", console_commit)):
+        raise MaintenanceBlocked("Invalid console update.")
+    admission = copy.deepcopy(original)
+    if armed:
+        if (not authorized or not original.get("authorization") or not original.get("revision")
+                or not original.get("monitor_enabled") or previous == target):
+            raise MaintenanceBlocked("Authorize temporary disarm for a verified version upgrade.")
+        c.validate(original)
+        w.disarm(admission)
+    maintenance_preflight(c, w, admission, running)
     d = migrate(original, enabled or running)
     for name in d.get("clusters", {}):
         spec = c.cluster_settings(d, name)
@@ -522,9 +596,9 @@ def upgrade(previous, target, *, signed_release=None, github=None):
         config: json.dumps(d, indent=2) + "\n",
         mark: target + "\n",
     }
-    if github is not None:
+    if github is not None or console_commit is not None:
         checked(c.CFG / ".revision")
-        changes[c.CFG / ".revision"] = github[0] + "\n"
+        changes[c.CFG / ".revision"] = (console_commit or github[0]) + "\n"
     if signed_release is not None:
         # Only the trusted, independently signature-verifying maintenance
         # bootstrap calls this keyword-only path; the console CLI never does.
@@ -564,7 +638,7 @@ def upgrade(previous, target, *, signed_release=None, github=None):
         w.cmd(["systemctl", "start", *services])
 
     def activate():
-        if github is not None and any(path.read_text() != content for path, content in changes.items()):
+        if (github is not None or console_commit is not None) and any(path.read_text() != content for path, content in changes.items()):
             raise RuntimeError("Downloaded update differs from installed files.")
         start(rules)
         w.reconcile(d)
@@ -588,7 +662,31 @@ def upgrade(previous, target, *, signed_release=None, github=None):
     try:
         # Recheck immediately before the first service stop; downloads and backup
         # preparation must not authorize installation on stale utility evidence.
-        maintenance_preflight(c, w, original, running)
+        if github is not None:
+            github[1]()
+            signed_idle(w, original)
+        if armed:
+            update_safety(c, w, original, candidate=True)
+        maintenance_preflight(c, w, admission, running)
+        if json.loads(config.read_text()) != original:
+            raise MaintenanceBlocked("Configuration changed before maintenance.")
+        if armed:
+            # Rollback and interrupted signed recovery may only restore OFF.
+            admission["revision"] = secrets.token_hex(16)
+            # The isolated probe already opened this lease as the monitor.
+            # Do not interrupt an operation that won the race after preflight.
+            with (c.STATE / "shutdown-controller-host.lock").open("rb") as lease:
+                try:
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise MaintenanceBlocked("A shutdown operation started during admission.") from None
+                if json.loads(config.read_text()) != original or c.receiver_maintenance_active():
+                    raise MaintenanceBlocked("Configuration or maintenance changed during admission.")
+                c.put(config, json.dumps(admission, indent=2) + "\n", 0o640, c.group())
+                original = admission
+                w.cmd(["systemctl", "stop", "pveups.service"])
+            w.reconcile(original)
+            update_safety(c, w, original, candidate=True)
     except MaintenanceBlocked:
         raise
     if signed_release is not None:
@@ -616,9 +714,6 @@ def upgrade(previous, target, *, signed_release=None, github=None):
         record = marker(c, record, "committed")
         finish_recovery(c, w, record, backup, plan, "committed")
     else:
-        if github is not None:
-            github[1]()
-            signed_idle(w, original)
         try:
             w.cmd(["systemctl", "stop", "pveups.service", *services])
             invalidate_pending_indexes(c)
@@ -627,6 +722,16 @@ def upgrade(previous, target, *, signed_release=None, github=None):
             if not w.active("pveups-web.service") or running and not w.active("pveups.service"):
                 recover()
             raise
+    if armed:
+        # The caller first checks its release receipt and installed bytes.
+        consumed = False
+        def resume():
+            nonlocal consumed
+            if consumed:
+                raise MaintenanceBlocked("Protection restoration already consumed.")
+            consumed = True
+            return finish_protection(c, w, d, changes)
+        return resume
     # Refresh evidence only after the application transaction and signed
     # recovery inventory are finalized. Never rearm on connectivity failure.
     if d["nodes"]:
@@ -664,6 +769,10 @@ if __name__ == "__main__":
                 c.administrator()
                 signed_idle(w)
                 print("Signed update recovery:", recover_signed(c, w))
+            elif len(sys.argv) == 6 and sys.argv[3] == "--maintain-protection":
+                finish = upgrade(*sys.argv[1:3], console_commit=sys.argv[4], config_digest=sys.argv[5])
+                if finish:
+                    print(finish())
             elif len(sys.argv) == 3:
                 upgrade(*sys.argv[1:])
             else:

@@ -6353,8 +6353,8 @@ class HistoryStore:
                 self.db.executemany("INSERT INTO voltage_samples VALUES (?,?,?,?,?)",
                                     voltage.values())
             self.db.execute("DELETE FROM samples WHERE at < ?", (int(now)-retention*86400,))
-            # At 20 UPS and the minimum five-second poll, even a transition on
-            # every poll fits a 14-day window (4,838,420 inclusive samples).
+            # At 20 UPS and the 4.25-second battery poll, even a transition on
+            # every poll fits a 14-day window (under 5.7 million samples).
             # The database and row bounds remain independent safety limits.
             count = self.db.execute("SELECT rows FROM history_count WHERE id=1").fetchone()
             if count is None or type(count[0]) is not int or count[0] < 0:
@@ -6555,6 +6555,29 @@ class HistoryWriter:
 # END MODULE history.py
 
 
+def polling_period(normal, readings, accelerated):
+    # A lost feed cannot establish utility recovery. Keep the configured
+    # policy clock and deadline inputs unchanged, including on mixed feeds.
+    if any(r and r.get("source") == 5 for _, r in readings):
+        accelerated = True
+    elif readings and all(utility_reading(r) for _, r in readings):
+        accelerated = False
+    return (min(4.25, normal) if accelerated else normal), accelerated
+
+
+def update_incidents_clear(config):
+    state = read_state()
+    if state["sent"] is not None or state.get("battery_cutoffs"):
+        return False
+    for scope in [state, *state.get("node_scopes", {}).values(), *state.get("cluster_scopes", {}).values()]:
+        if scope.get("sent") or any(h.get("confirmed") or h.get("last_battery") is not None
+                                    for h in scope.get("history", {}).values()):
+            return False
+    return (not coordinator_busy_scopes(config)
+            and not any(coordinator_blocked(n) for n in config["nodes"])
+            and not any(pending_ids(mode) for mode in ("manual", "automatic")))
+
+
 def monitor_loop(c, armed):
     import secrets
     epoch = secrets.token_hex(16)
@@ -6572,6 +6595,7 @@ def monitor_loop(c, armed):
     health_executor = cf.ThreadPoolExecutor(max_workers=1)
     health_future = None
     health_due = 0
+    accelerated = False
     health_revision = None
     reserve_future = None
     reserve_due = 0
@@ -6605,8 +6629,9 @@ def monitor_loop(c, armed):
             sample_completed = runtime_monotonic()
             now = runtime_wall()
             release_incident_reserve(c["nodes"])
+            period, accelerated = polling_period(c["poll"], readings, accelerated)
             save_state(
-                {"generation": c.get("generation"), "at": now, "readings": dict(readings),
+                {"generation": c.get("generation"), "at": now, "readings": dict(readings), "poll_seconds": period,
                  "sample_started": sample_started, "sample_completed": sample_completed, "boot_id": coordinator_boot()}, "telemetry.json"
             )
             for address, r in readings:
@@ -6686,7 +6711,7 @@ def monitor_loop(c, armed):
                     health_due = runtime_monotonic() + interval
             except (OSError, ValueError, KeyError, TypeError):
                 LOG.warning("Scheduled health configuration unavailable")
-            runtime_sleep(max(0, c["poll"] - (runtime_monotonic() - start)))
+            runtime_sleep(max(0, period - (runtime_monotonic() - start)))
     finally:
         if history_writer is not None and not history_writer.close():
             LOG.warning("Optional history writer did not drain before monitor exit.")
@@ -7643,6 +7668,17 @@ def main():
         say(json.dumps(parallel(protection_targets(d), verify_node)))
     elif cmd == "web-test-ups":
         web_test_ups(args[0])
+    elif cmd == "web-update-safety":
+        if args or os.getuid() != pwd.getpwnam(MON).pw_uid:
+            fail("Run update diagnostics as the isolated monitor account.")
+        config = load()
+        samples = parallel(config["ups"], read_ups)
+        if not all(utility_reading(r) and r["battery_status"] == 2 for r in samples):
+            say("power")
+        elif not update_incidents_clear(config):
+            say("incident")
+        else:
+            say("ready")
     elif cmd == "web-test-all-ups":
         local_test_all_ups()
     elif cmd == "discover-ups-drivers":

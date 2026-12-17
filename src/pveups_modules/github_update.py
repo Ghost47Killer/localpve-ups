@@ -82,6 +82,8 @@ def gh_status():
         state = data["state"]
         if state == "ready" and 0 <= time.time() - data["at"] < 600:
             return dict(state=state, commit=data["commit"], version=data["version"])
+        if state == "applied" and data.get("outcome"):
+            return dict(state=state, outcome=data["outcome"])
         if state in GH_PENDING | {"applied", "failed", "current"}:
             return dict(state=state)
         return dict(state="idle")
@@ -207,8 +209,9 @@ def gh_verify(fetch, installed, old, expected=None):
 
 
 def gh_admit(d):
-    if d.get("protection") is not False or d.get("authorization") or d.get("manual_override"):
-        fail("Disarm protection and clear manual overrides before maintenance.")
+    armed = d.get("protection") is True and bool(d.get("authorization")) and bool(d.get("ups"))
+    if (not armed and (d.get("protection") is not False or d.get("authorization"))) or d.get("manual_override"):
+        fail("Check protection authorization and clear manual overrides before maintenance.")
     job = read_manual_job()
     if job and job["state"] not in ("completed", "expired"):
         fail("Resolve manual requests before maintenance.")
@@ -250,14 +253,14 @@ def request_github_update(d, f):
     if apply:
         d["revision"] = secrets.token_hex(16)
         write_config(d)
-    gh_record("queued", expected=expected, revision=d["revision"], old=old,
+    gh_record("queued", armed=apply and d.get("protection") is True, expected=expected, revision=d["revision"], old=old,
               auth=hashlib.sha256(json.dumps(credential_identity(auth_record())).encode()).hexdigest())
     try:
         cmd(["/usr/bin/systemctl", "start", "--no-block", GH_UNIT])
     except Exception:
         gh_record("failed")
         raise
-    return ("Update requested. Reconnect after maintenance. Protection stays off." if apply else
+    return ("Update requested. Reconnect after maintenance. Previously enabled protection requires successful safety checks to resume." if apply else
             "Checking GitHub. Refresh Settings in a few seconds for the result.")
 
 
@@ -279,10 +282,12 @@ def gh_apply(files, release, approval):
         spec = importlib.util.spec_from_file_location("verified_upgrade", root / GH_FILES[2])
         upgrade = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(upgrade)
-        upgrade.upgrade(core().VERSION, release["version"], github=(release["commit"], approval))
+        finish = upgrade.upgrade(core().VERSION, release["version"],
+                                 github=(release["commit"], approval, draft().get("protection") is True))
         for name in GH_FILES[:2]:
             if ui_update_read(LIB / Path(name).name, 4*1024*1024) != files[name]:
                 fail("Installed application differs from the verified release.")
+        return finish
 
 
 def run_github_update():
@@ -305,6 +310,8 @@ def run_github_update():
                         or gh_guard() != queued["old"] or not 0 <= time.time()-queued["at"] < 300):
                     fail("Update authorization changed or expired.")
                 if queued["expected"] is not None:
+                    if (d.get("protection") is True) != queued.get("armed", False):
+                        fail("Protection authorization changed.")
                     gh_admit(d)
 
             if not 0 <= time.time()-queued["at"] < 90:
@@ -328,8 +335,15 @@ def run_github_update():
                 gh_record("ready", **release)
             else:
                 gh_record("installing")
-                gh_apply(files, release, approval)
+                finish = gh_apply(files, release, approval)
                 gh_record("applied")
+                if finish:
+                    outcome = finish()
+                    print(outcome)
+                    try:
+                        gh_record("applied", outcome=outcome)
+                    except OSError:
+                        print("Unable to persist final protection status.")
         except Exception:
             gh_record("failed")
             raise
@@ -350,18 +364,17 @@ def github_update_panel(csrf, s):
         if ready:
             out += '<p class="good">Update available: v' + esc(data["version"]) + '</p>'
         else:
-            out += '<p>' + {"current":"Latest version",
+            out += '<p>' + {"current":"Latest Version",
                             "failed":"Update failed. Inspect the service journal before retrying.",
                             "applied":"Installation completed. Review receiver readiness."}.get(state, "Check the approved release on GitHub.") + '</p>'
         out += '<p class="muted">Standard updates trust GitHub and repository maintainers. No independent owner signature.</p>'
         if ready:
-            if s.get("protection"):
-                out += '<p>Installation requires authorized maintenance; checking does not interrupt protection.</p>'
-            else:
-                inputs = hidden("revision", s["revision"]) + hidden("operation", "install")
-                inputs += hidden("commit", data["commit"]) + hidden("confirm", "yes")
-                out += '<p>Installation restarts monitoring and leaves protection off.</p>'
-                out += form(csrf, "github_update", inputs + field("current", "Administrator password", "", "password"), "Update", "primary")
+            inputs = hidden("revision", s["revision"]) + hidden("operation", "install")
+            inputs += hidden("commit", data["commit"]) + hidden("confirm", "yes")
+            out += '<p>Installation interrupts monitoring. Enabled protection will pause and resume only after all safety checks pass. Disabled protection stays off.</p>'
+            out += form(csrf, "github_update", inputs + field("current", "Administrator password", "", "password"), "Update", "primary")
+        if state == "applied" and data.get("outcome"):
+            out += '<p role="status">' + esc(data["outcome"]) + '</p>'
         out += form(csrf, "github_update", hidden("revision", s["revision"]) + hidden("operation", "check"), "Check GitHub", "secondary").replace('<form ', '<form data-gh-check ', 1)
     out += '<p class="muted" data-gh-message role="status"></p>'
     return out + '</section>'

@@ -539,6 +539,48 @@ def authorize_protection_enable(d, f):
         fail("Restore the managed firewall first.")
 
 
+def persist_recovered(d):
+    """Broker lock held. Telemetry can trigger a probe but cannot set status."""
+    c = core()
+    if (not d.get("revision") or d.get("protection") is not False or d.get("authorization")
+            or not d.get("generation") or not d.get("health_interval", 3600) or not d.get("monitor_enabled", True)
+            or c.receiver_maintenance_active() or os.path.lexists(c.CFG / ".removal")):
+        return False
+    candidates = [n for n in d["nodes"] if n.get("hostkey") and n.get("receiver") != "live"]
+    if not candidates or not active("pveups.service"):
+        return False
+    def eligible():
+        t = json.loads(monitor_command("web-telemetry", timeout=10))
+        if (not d["ups"] or t.get("generation") != d.get("generation")
+                or not 0 <= time.time()-t["at"] < max(25, d["poll"]*3+10)
+                or not all(c.utility_reading(t["readings"].get(u["ip"])) for u in d["ups"])):
+            return set()
+        observed = observed_receiver_checks(dict(sanitized(d), telemetry=t))
+        return {n["ip"] for n in candidates if observed.get(n["ip"]) == "live"}
+    wanted = eligible()
+    if not wanted:
+        return False
+    started = time.monotonic()
+    verified = json.loads(monitor_command("web-test-all-nodes", timeout=85))
+    if (not isinstance(verified, dict) or set(verified) != {n["ip"] for n in d["nodes"]}
+            or any(status not in ("unverified","live","legacy") for status in verified.values())):
+        return False
+    recovered = {ip for ip in wanted if verified[ip] == "live"} & eligible()
+    current = draft()
+    if not recovered or current != d or time.monotonic()-started > 95 or not active("pveups.service"):
+        return False
+    for node in current["nodes"]:
+        if node["ip"] in recovered:
+            node["receiver"] = "live"
+    current["revision"] = secrets.token_hex(16)
+    validate_draft(current)
+    if c.receiver_maintenance_active() or os.path.lexists(c.CFG / ".removal") or draft() != d:
+        return False
+    # Do not rewrite known_hosts or restart monitoring for verification alone.
+    c.put(c.CFG / "config.json", json.dumps(current, indent=2) + "\n", 0o640, c.group())
+    return True
+
+
 def refresh_receiver_statuses(d):
     """Reverify existing enrollments. Caller holds the management lock."""
     if not d["nodes"]:
@@ -1702,6 +1744,8 @@ def gh_status():
         state = data["state"]
         if state == "ready" and 0 <= time.time() - data["at"] < 600:
             return dict(state=state, commit=data["commit"], version=data["version"])
+        if state == "applied" and data.get("outcome"):
+            return dict(state=state, outcome=data["outcome"])
         if state in GH_PENDING | {"applied", "failed", "current"}:
             return dict(state=state)
         return dict(state="idle")
@@ -1827,8 +1871,9 @@ def gh_verify(fetch, installed, old, expected=None):
 
 
 def gh_admit(d):
-    if d.get("protection") is not False or d.get("authorization") or d.get("manual_override"):
-        fail("Disarm protection and clear manual overrides before maintenance.")
+    armed = d.get("protection") is True and bool(d.get("authorization")) and bool(d.get("ups"))
+    if (not armed and (d.get("protection") is not False or d.get("authorization"))) or d.get("manual_override"):
+        fail("Check protection authorization and clear manual overrides before maintenance.")
     job = read_manual_job()
     if job and job["state"] not in ("completed", "expired"):
         fail("Resolve manual requests before maintenance.")
@@ -1870,14 +1915,14 @@ def request_github_update(d, f):
     if apply:
         d["revision"] = secrets.token_hex(16)
         write_config(d)
-    gh_record("queued", expected=expected, revision=d["revision"], old=old,
+    gh_record("queued", armed=apply and d.get("protection") is True, expected=expected, revision=d["revision"], old=old,
               auth=hashlib.sha256(json.dumps(credential_identity(auth_record())).encode()).hexdigest())
     try:
         cmd(["/usr/bin/systemctl", "start", "--no-block", GH_UNIT])
     except Exception:
         gh_record("failed")
         raise
-    return ("Update requested. Reconnect after maintenance. Protection stays off." if apply else
+    return ("Update requested. Reconnect after maintenance. Previously enabled protection requires successful safety checks to resume." if apply else
             "Checking GitHub. Refresh Settings in a few seconds for the result.")
 
 
@@ -1899,10 +1944,12 @@ def gh_apply(files, release, approval):
         spec = importlib.util.spec_from_file_location("verified_upgrade", root / GH_FILES[2])
         upgrade = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(upgrade)
-        upgrade.upgrade(core().VERSION, release["version"], github=(release["commit"], approval))
+        finish = upgrade.upgrade(core().VERSION, release["version"],
+                                 github=(release["commit"], approval, draft().get("protection") is True))
         for name in GH_FILES[:2]:
             if ui_update_read(LIB / Path(name).name, 4*1024*1024) != files[name]:
                 fail("Installed application differs from the verified release.")
+        return finish
 
 
 def run_github_update():
@@ -1925,6 +1972,8 @@ def run_github_update():
                         or gh_guard() != queued["old"] or not 0 <= time.time()-queued["at"] < 300):
                     fail("Update authorization changed or expired.")
                 if queued["expected"] is not None:
+                    if (d.get("protection") is True) != queued.get("armed", False):
+                        fail("Protection authorization changed.")
                     gh_admit(d)
 
             if not 0 <= time.time()-queued["at"] < 90:
@@ -1948,8 +1997,15 @@ def run_github_update():
                 gh_record("ready", **release)
             else:
                 gh_record("installing")
-                gh_apply(files, release, approval)
+                finish = gh_apply(files, release, approval)
                 gh_record("applied")
+                if finish:
+                    outcome = finish()
+                    print(outcome)
+                    try:
+                        gh_record("applied", outcome=outcome)
+                    except OSError:
+                        print("Unable to persist final protection status.")
         except Exception:
             gh_record("failed")
             raise
@@ -1970,18 +2026,17 @@ def github_update_panel(csrf, s):
         if ready:
             out += '<p class="good">Update available: v' + esc(data["version"]) + '</p>'
         else:
-            out += '<p>' + {"current":"Latest version",
+            out += '<p>' + {"current":"Latest Version",
                             "failed":"Update failed. Inspect the service journal before retrying.",
                             "applied":"Installation completed. Review receiver readiness."}.get(state, "Check the approved release on GitHub.") + '</p>'
         out += '<p class="muted">Standard updates trust GitHub and repository maintainers. No independent owner signature.</p>'
         if ready:
-            if s.get("protection"):
-                out += '<p>Installation requires authorized maintenance; checking does not interrupt protection.</p>'
-            else:
-                inputs = hidden("revision", s["revision"]) + hidden("operation", "install")
-                inputs += hidden("commit", data["commit"]) + hidden("confirm", "yes")
-                out += '<p>Installation restarts monitoring and leaves protection off.</p>'
-                out += form(csrf, "github_update", inputs + field("current", "Administrator password", "", "password"), "Update", "primary")
+            inputs = hidden("revision", s["revision"]) + hidden("operation", "install")
+            inputs += hidden("commit", data["commit"]) + hidden("confirm", "yes")
+            out += '<p>Installation interrupts monitoring. Enabled protection will pause and resume only after all safety checks pass. Disabled protection stays off.</p>'
+            out += form(csrf, "github_update", inputs + field("current", "Administrator password", "", "password"), "Update", "primary")
+        if state == "applied" and data.get("outcome"):
+            out += '<p role="status">' + esc(data["outcome"]) + '</p>'
         out += form(csrf, "github_update", hidden("revision", s["revision"]) + hidden("operation", "check"), "Check GitHub", "secondary").replace('<form ', '<form data-gh-check ', 1)
     out += '<p class="muted" data-gh-message role="status"></p>'
     return out + '</section>'
@@ -2002,6 +2057,8 @@ def browser_update_info():
                 return dict(state="unavailable")
         data = json.loads(cmd(["/usr/bin/python3", "-I", str(paths[0]), "status"], timeout=20))
         state = data.get("state")
+        if state == "applied":
+            return dict(state=state, outcome=str(data.get("outcome", ""))[:300])
         if state != "ready":
             return dict(state=state if state in ("queued", "inspect_console") else "unavailable")
         commit, sequence, version = data["commit"], data["sequence"], data["version"]
@@ -2020,8 +2077,8 @@ def request_browser_update(d, f):
         fail("Confirm the current update from the latest Settings page.")
     if not check_password(f.get("current", ""), auth_record()):
         fail("Current administrator password required for maintenance.")
-    if d.get("protection") or d.get("authorization"):
-        fail("Disable automatic protection before installing updates.")
+    if bool(d.get("authorization")) != d.get("protection"):
+        fail("Check protection authorization before installing updates.")
     if not firewall_ok():
         fail("Restore the managed firewall before maintenance.")
     candidate = browser_update_info()
@@ -2044,7 +2101,7 @@ def request_browser_update(d, f):
     cmd(["/usr/bin/python3", "-I", str(LIB / "pveups-browser-update.py"), "authorize",
          candidate["candidate"], d["revision"]], timeout=30)
     cmd(["systemctl", "start", "--no-block", BROWSER_UPDATE_SERVICE])
-    return "Verified update requested. Management will reconnect after maintenance. Inspect the console if unavailable; protection stays off."
+    return "Verified update requested. Management will reconnect after maintenance. Inspect the console if unavailable. Check protection status after maintenance."
 
 
 def notification_info(d):
@@ -2542,7 +2599,7 @@ def run_manual_worker():
 # END MODULE manual_jobs.py
 
 
-def perform(action, f):
+def perform(action, f, *, before_arm=None):
     # Only this closed dispatch is callable by the separate web account.
     if action != "password" and setup_required(auth_record()):
         fail("Change the initial password before using management functions.")
@@ -2555,6 +2612,10 @@ def perform(action, f):
                        "save_node", "pin", "remove_node", "policy"}
             or action == "save_ups" and f.get("probe") != "yes"):
         fail("Disable automatic protection with the administrator password before editing inventory or policy.")
+    if action == "recover_receivers":
+        if f:
+            fail("Unexpected recovery parameters.")
+        return persist_recovered(d)
     if action == "github_update_status":
         if f:
             fail("Unexpected update status fields.")
@@ -2640,6 +2701,8 @@ def perform(action, f):
         except (OSError, sp.SubprocessError):
             fail("Delivery unconfirmed. Check the physical console and history before another request.")
     if action == "enable_protection":
+        if d.get("protection") or d.get("authorization"):
+            fail("Protection already authorized. Refresh status.")
         authorize_protection_enable(d, f)
         validate_draft(d)
         # A stored unverified receiver may have recovered since upgrade.
@@ -2662,15 +2725,25 @@ def perform(action, f):
         monitor_command("web-test-all-ups", timeout=45)
         if draft() != d:
             fail("Configuration changed during protection verification. Refresh and review.")
-        verified = {n["ip"] for n in targets}
+        if before_arm is not None:
+            before_arm()
+            if draft() != d:
+                fail("Configuration changed during final safety checks.")
+        verified = {n["ip"] for n in (d["nodes"] if before_arm is not None else targets)}
         for n in d["nodes"]:
             if n["ip"] in verified:
                 n["receiver"] = "live"
         d.update(protection=True, authorization=secrets.token_hex(16))
         save_config(d, arming=True)
-        if not active("pveups.service"):
-            save_config(d)
-            fail("Monitor startup failed. Check the service journal.")
+        try:
+            if not active("pveups.service"):
+                fail("Monitor startup failed. Check the service journal.")
+        except Exception:
+            disarm(d)
+            d["revision"] = secrets.token_hex(16)
+            write_config(d)
+            reconcile(d)
+            raise
         return "Automatic graceful shutdown enabled."
     if action == "disable_protection":
         if not d.get("revision") or f.get("revision") != d["revision"]:
@@ -2828,6 +2901,8 @@ def perform(action, f):
         return "Node saved. Existing enrollment retained. Automatic protection is off; review and enable it again."
     if action == "enroll":
         n = find(d["nodes"], addr(f["ip"]))
+        if (d.get("protection") or d.get("authorization")) and not c.keypath(n["ip"]).exists():
+            fail("Disable automatic protection with the administrator password before generating a key.")
         payload = enroll(n)
         return {"script": payload, "ip": n["ip"]}
     if action == "pin":
@@ -4969,15 +5044,15 @@ def browser_update_panel(csrf, s):
     state = update.get("state")
     out = ('<section class="update-card"><div class="update-card-head"><div><h3>Application update (signed)</h3>'
            '<small class="muted">Installed: v1.0.9</small></div>')
-    if state == "ready" and not s.get("protection"):
+    if state == "ready":
         out += '</div><p>Version ' + esc(update["version"]) + ' ready to install.</p>'
-        out += '<details class="update-auth"><summary>Update application</summary><p>Install the verified release? Monitoring may restart. Automatic protection stays off; review and re-enable after maintenance.</p>' + form(csrf, "browser_update", hidden("revision", s.get("revision", "")) + hidden("candidate", update["candidate"])
+        out += '<details class="update-auth"><summary>Update application</summary><p>Install the verified release? Monitoring may restart. Enabled protection pauses until all safety checks pass. Disabled protection stays off.</p>' + form(csrf, "browser_update", hidden("revision", s.get("revision", "")) + hidden("candidate", update["candidate"])
                           + field("current", "Current administrator password", "", "password")
                           + hidden("confirm", "yes"), "Confirm and update", "primary") + '</details>'
     else:
         out += '<button disabled type="button">Update application</button></div>'
-        if state == "ready":
-            out += '<p class="warn">Disable automatic protection before updating.</p>'
+        if state == "applied":
+            out += '<p role="status">' + esc(update["outcome"]) + '</p>'
         elif state == "queued":
             out += '<p>Update in progress. Reconnect after maintenance.</p>'
         elif state == "inspect_console":
@@ -5316,6 +5391,10 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             )
             + "</section>"
         )
+    for channel in ("github_update", "browser_update"):
+        outcome = s.get(channel, {}).get("outcome")
+        if outcome and not s.get("protection") and outcome.startswith("Automatic rearm blocked"):
+            out += '<section class="warn" role="status">' + esc(outcome) + ' <a href="#policy">Review protection</a></section>'
     enrollment = (
         result
         if isinstance(result, dict)
@@ -5996,9 +6075,9 @@ function render(d){
   const observed=healthValid?health.nodes?.[ip]:null,pinned=n?n.pinned:el.dataset.enrolled==='yes',stored=n?n.receiver:el.dataset.receiver;
   const ready=pinned&&stored==='live'&&(!healthValid||observed==='live');
   const recovered=pinned&&stored!=='live'&&observed==='live';
-  const label=!pinned?'Not connected':ready?'Ready':recovered?'Verified · needs save':(observed||stored)==='legacy'?'Legacy receiver':'Attention';
+  const label=!pinned?'Not connected':ready?'Ready':recovered?'Verification pending':(observed||stored)==='legacy'?'Legacy receiver':'Attention';
   const tone=!pinned?'muted':ready?'good':'warn';
-  const detail=label+' · Secure receiver verification, not host power'+(healthValid&&observed?' · Checked '+timeText(health.at):' · No current scheduled result')+(recovered?' · Refresh nodes or enable protection after fresh verification.':'');
+  const detail=label+' · Secure receiver verification, not host power'+(healthValid&&observed?' · Checked '+timeText(health.at):' · No current scheduled result')+(recovered?' · Awaiting independent receiver verification.':'');
   if(el.hasAttribute('data-map-node')){el.setAttribute('class',tone);const title=el.querySelector('title');if(title)title.textContent=detail;}
   else{el.textContent=label;el.className='node-status '+tone;el.title=detail;}
  }
@@ -6058,7 +6137,7 @@ function render(d){
  }
  set('online-count',online+' / '+d.ups.length);set('monitor-mode',d.monitor?'Active':'Stopped');const mb=document.getElementById('monitor-button');if(mb){mb.className='status-action '+(d.monitor?'good':'critical');mb.title=d.monitor?'Monitoring active':'Monitoring stopped';}
  refreshMs=fresh&&(batteryCount||criticalCount)?2000:5000;
- note.textContent=d.monitor?'Poll interval '+d.poll+' s · Dashboard refresh '+(refreshMs/1000)+' s · Last poll '+(fresh?timeText(t.at):Number.isFinite(age)?'stale / clock anomaly ('+age.toFixed(1)+' s)':'waiting for valid telemetry'):'Monitoring stopped. Start UPS monitoring to see live data.';
+ note.textContent=d.monitor?'Poll interval '+(t.poll_seconds??d.poll)+' s · Dashboard refresh '+(refreshMs/1000)+' s · Last poll '+(fresh?timeText(t.at):Number.isFinite(age)?'stale / clock anomaly ('+age.toFixed(1)+' s)':'waiting for valid telemetry'):'Monitoring stopped. Start UPS monitoring to see live data.';
 }
 async function refresh(force=false){
  if(refreshPending){
@@ -6169,18 +6248,22 @@ const category=document.getElementById('event-category'),incidents=document.getE
 if(!form||!output||!status||!search||!level||!category)return;
 let lines=[],loaded=false,busy=false,queued=false;
 function node(parent,tag,text,cls){const el=document.createElement(tag);el.textContent=text;if(cls)el.className=cls;parent.appendChild(el);return el;}
-function parse(line){
+function parse(line,index){
  // short-iso has an explicit timestamp and journal prefix. Never infer an
  // error severity from arbitrary words within a message.
  const match=line.match(/^(\d{4}-\d\d-\d\dT\S+)\s+(.*)$/);
  const at=match?Date.parse(match[1]):NaN;
  let body=match?match[2].replace(/^[^\s]+\s+[^:]+:\s*/,''):line;
+ const source=match?match[2].slice(0,match[2].length-body.length):'';
+ // Python logging includes its own local timestamp without a zone. Keep
+ // the offset-aware journal timestamp for display.
+ body=body.replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3}\s+/,'');
  const severity=body.match(/^(DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL)\b\s*:?\s*/);
  const type=severity?severity[1]:'';
  const kind=['ERROR','CRITICAL'].includes(type)?'error':['WARN','WARNING'].includes(type)?'warning':type==='INFO'?'info':'unknown';
  const message=severity?body.slice(severity[0].length):body;
  const routine=kind==='info'&&/^UPS\s+\d{1,3}(?:\.\d{1,3}){3}\s+\{/.test(message)&&message.includes("'battery_status'")&&message.includes("'runtime'")&&message.includes("'source'");
- return {line,at,type,kind,message,routine};
+ return {line,at,type,kind,message,routine,index,source};
 }
 function localTime(at){return Number.isFinite(at)?new Date(at).toLocaleString():'Time not recorded';}
 function localize(){for(const el of document.querySelectorAll('[data-incident-epoch]')){const at=Number(el.dataset.incidentEpoch);if(Number.isFinite(at))el.textContent=localTime(at*1000);}}
@@ -6196,7 +6279,7 @@ function filter(){
  const groups=[];
  for(const r of matches){
   const prior=groups.at(-1);
-  if(prior&&prior.kind===r.kind&&prior.message===r.message&&prior.type===r.type){prior.entries.push(r);continue;}
+  if(prior&&prior.entries.at(-1).index+1===r.index&&prior.source===r.source&&prior.kind===r.kind&&prior.message===r.message&&prior.type===r.type){prior.entries.push(r);continue;}
   groups.push({...r,entries:[r]});
  }
  output.replaceChildren();
@@ -7109,6 +7192,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.render_dashboard(csrf, message, True)
 
 
+def receiver_recovery_loop():
+    # Independent of browser sessions. Only a fixed, parameterless broker RPC.
+    while True:
+        time.sleep(60)
+        try:
+            rpc("recover_receivers", timeout=115)
+        except (OSError, ValueError, RuntimeError):
+            continue
+
+
 def serve():
     s = settings()
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -7116,6 +7209,7 @@ def serve():
     ctx.load_cert_chain(WCFG / "tls.crt", WCFG / "tls.key")
     with Server((s["bind"], PORT), Handler, ctx, s) as server:
         server.live_settings = True
+        threading.Thread(target=receiver_recovery_loop, daemon=True).start()
         server.serve_forever()
 
 
