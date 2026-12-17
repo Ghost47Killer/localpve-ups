@@ -28,7 +28,7 @@ Optional history yields to storage pressure below 256 MiB or 512 free inodes whe
 3. **MS-05** Complete the planned NUT transport and validate the [UPS model and firmware matrix](UPS-RUNTIME-COMPATIBILITY.md) on isolated devices. Keep existing standard SNMP installations independent of NUT.
 4. **Scope decisions** Confirm whether integrated setup, help and localization remain in scope. Use [the reference project](https://github.com/ffind-dev/pve-ups) for comparison while preserving the single-controller design.
 
-Track engineering dispositions in the [remediation register](CODEX-REMEDIATION-V1.0.3.md). Production promotion requires completion of the MS-06 gates and separate owner approval.
+Track engineering dispositions in the [remediation register](../audits/CODEX-REMEDIATION-V1.0.3.md). Production promotion requires completion of the MS-06 gates and separate owner approval.
 
 ### MS-04 historical replay candidate
 

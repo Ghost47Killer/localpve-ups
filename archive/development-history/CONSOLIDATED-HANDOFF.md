@@ -1,6 +1,6 @@
 # Development handoff
 
-Canonical status: [README](../README.md), [production pin](../release-channel.json), [roadmap](PROJECT-ROADMAP.md), [active handoff](../ai/ACTIVE-HANDOFF.md). README baseline v1.0.8; verify production pin before deployment.
+Canonical status: [README](../../README.md), [production pin](../../release-channel.json), [roadmap](../../docs/PROJECT-ROADMAP.md), [active handoff](../../ai/ACTIVE-HANDOFF.md). README baseline v1.0.8; verify production pin before deployment.
 
 ## Outstanding user requirements to reconcile against source
 - Dashboard: matching UPS/node tile sizing, compact equal-width controls, adjacent monitoring/protection controls, no redundant legends.

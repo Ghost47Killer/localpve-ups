@@ -1,10 +1,10 @@
 # MS-06 acceptance checklist for UPS Control v1.0.5
 
-**Pending.** See the [milestones](PROJECT-ROADMAP.md) and [historical remediation register](CODEX-REMEDIATION-V1.0.3.md). Use this checklist for deployment readiness. See [publication requirements](RELEASE.md).
+**Pending.** See the [milestones](PROJECT-ROADMAP.md) and [historical remediation register](../archive/audits/CODEX-REMEDIATION-V1.0.3.md). Use this checklist for deployment readiness. See [publication requirements](RELEASE.md).
 
 ## Independent acceptance procedure
 
-1. Pin a future review commit on main and identify the exact revisions and CI runs that cover it. Review changes since the [third audit](CODEX-AUDIT-3-V1.0.3-7674d338.md). Record provenance, deterministic module assembly, manifest, installer pins and version/channel agreement.
+1. Pin a future review commit on main and identify the exact revisions and CI runs that cover it. Review changes since the [third audit](../archive/audits/CODEX-AUDIT-3-V1.0.3-7674d338.md). Record provenance, deterministic module assembly, manifest, installer pins and version/channel agreement.
 2. Run the existing full workflow from the exact head, including release, history, archive, security, transport, timing and browser tests. Capture both push and PR conclusions and individual failures. Do not suppress a failing test.
 3. Reproduce the audit's original and new P0 scenarios using independent fake transport and clock fixtures. Include partial redundant-feed outage, zero/one-minute runtime, clock skew, positive limit, final readiness tightening, and controller-last order. Review all new code paths for fail-closed handling.
 4. Inspect the storage model and lifecycle: pending marker before reservation, durable results, archived operation references and digest binding, interrupted startup, explicit receiver disposition, full active/retired capacities, restored snapshots, old reader/new ledger incompatibility. No auto-eviction of uncertain evidence. Record resource measurements.

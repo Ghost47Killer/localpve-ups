@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.10 — candidate (publication pending)
+
+- Separate interactive HTTPS sources from SSH, validate multiple IPv4 networks and warn about excluded SSH peers. Streamline operator documentation and archive prior audits.
+
 ## 1.0.9 — candidate (publication pending)
 
 - Replace the UPS inventory table with responsive measurement tiles, 24-hour recorded history previews, configured cluster/node assignments, and grouped UPS details. Retain actual output voltage in a separate rollback-compatible table, with missing legacy samples shown as gaps. Add wide history comparison rows, shared duration/scales and filters.

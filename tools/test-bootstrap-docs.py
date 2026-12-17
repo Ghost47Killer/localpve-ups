@@ -27,3 +27,15 @@ with tempfile.TemporaryDirectory() as td:
     subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", parser],
                    env=dict(os.environ, PVEUPS_DOC_BOOTSTRAP=str(path)), check=True)
 print("PASS: documented PowerShell parser, embedded Bash and fresh installer syntax")
+
+readme = Path("README.md").read_text()
+assert fresh == re.findall("^" + fence + r"bash\n(.*?)^" + fence + "$", readme, re.M | re.S)[0]
+assert "/main/release-channel.json" in fresh and "Installer checksum mismatch" in fresh
+assert 'bash "$WORK/pveups-install.sh" install </dev/tty' in fresh
+for target in re.findall(r"\]\(([^)]+)\)", readme):
+    path, _, anchor = target.partition("#")
+    doc = Path(path)
+    assert doc.is_file(), target
+    if anchor:
+        headings = re.findall("^#+ (.+)$", doc.read_text(), re.M)
+        assert anchor in [re.sub(r"[^\w -]", "", h.lower()).replace(" ", "-") for h in headings], target

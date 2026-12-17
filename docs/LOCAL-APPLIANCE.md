@@ -1,8 +1,8 @@
-# Updating a PVEUPS controller
+# Updating UPS Control
 
 ## Update from GitHub in the dashboard
 
-**Coming from v1.0.7 or earlier?** If the dashboard updater is unavailable or incorrectly requires the v1.0.5 baseline, use the [PowerShell bootstrap](#one-time-launcher-bootstrap-for-v100v104) once after the fixed release is published. Signed-only installations must stay on the signed procedure. Never remove a trust marker or use a standard update to switch modes.
+**Coming from v1.0.7 or earlier?** If the dashboard updater is unavailable or incorrectly requires the v1.0.5 baseline, use the [PowerShell bootstrap](#one-time-verified-launcher-bootstrap) once after the fixed release is published. Signed-only installations must stay on the signed procedure. Never remove a trust marker or use a standard update to switch modes.
 
 For standard installations, choose the dashboard or SSH. Both trust GitHub and the repository maintainers. A compromised GitHub release could install privileged code. Neither accepts file uploads or alternate repositories. Back up first and keep independent console access. Provisioning still requires protection off. Older installed dashboards retain their original rules for the upgrade to v1.0.9.
 
@@ -209,7 +209,7 @@ Signed discovery checks the production pin at the current main revision, verifie
 
 ### Combined signed application safety admission (A-06)
 
-The final maintenance preflight and signed-idle check run after durable recovery backup and boot-gate preparation, before publishing the recovery marker or write fence, stopping services or replacing managed files. Refusal preserves the original installation and leaves an inert backup. Existing disarm, signature, maintenance and incident gates remain. See [A-06 audit record](AUDIT-A06-UPDATE-FINAL-ADMISSION.md). This narrows but cannot eliminate the interval between the last power observation and service stop. Ambiguous application interruptions still require trusted-console recovery; no unsafe automatic re-arm or rollback is introduced.
+The final maintenance preflight and signed-idle check run after durable recovery backup and boot-gate preparation, before publishing the recovery marker or write fence, stopping services or replacing managed files. Refusal preserves the original installation and leaves an inert backup. Existing disarm, signature, maintenance and incident gates remain. See [A-06 audit record](../archive/audits/AUDIT-A06-UPDATE-FINAL-ADMISSION.md). This narrows but cannot eliminate the interval between the last power observation and service stop. Ambiguous application interruptions still require trusted-console recovery; no unsafe automatic re-arm or rollback is introduced.
 
 ### Single-channel transition
 

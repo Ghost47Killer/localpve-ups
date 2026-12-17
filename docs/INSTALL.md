@@ -6,7 +6,7 @@
 
 If you see **No compatible approved production release**, the channel names another version or lacks a valid commit. The command stops before running the UPS Control installer. It may already have installed download prerequisites. Reinstalling Debian will not change this result. Keep the checks in place and retry after [publication](RELEASE.md). If the error persists, report the channel version and commit.
 
-**Already running UPS Control?** Leave the existing installation in place. After publication, use the [one-time launcher replacement](LOCAL-APPLIANCE.md#one-time-launcher-bootstrap-for-v100v104). Keep protection off during maintenance and verify receiver readiness and utility power before considering rearming. A controller configured for signed-only updates requires the signed procedure in that guide.
+**Already running UPS Control?** Leave the existing installation in place. For older blocked launchers see the [one-time launcher replacement](LOCAL-APPLIANCE.md#one-time-verified-launcher-bootstrap). Keep protection off during maintenance and verify receiver readiness and utility power before considering rearming. A controller configured for signed-only updates requires the signed procedure in that guide.
 
 ## Fresh installation — copy and paste
 
@@ -97,7 +97,11 @@ PY
 )
 ```
 
-Select the interface bearing the VM management IPv4. Enter the **browser and SSH client source** addresses or networks, separated by commas. A single IPv4 becomes /32. Enter accepts the displayed subnet. Include every client that must retain access. The installer checks the current SSH client when SSH_CONNECTION is present. Confirm SSH from a second session before closing the first. Keep the VM address stable across reboots.
+Select the stable management IPv4 interface. Keep console access. For SSH, enter trusted source IPv4 addresses or CIDRs separated by commas. Enter accepts the displayed subnet. Verify a second SSH session before closing the first.
+
+On fresh interactive installations, configure HTTPS separately. Enter one IPv4 address or CIDR at a time (up to 16 networks). A host becomes /32. Confirm **y** to add another. Enter finishes. For another entry, Enter accepts the displayed SSH peer if offered. Check it carefully because a jump host may be the peer. Type another address to override it. If the peer is excluded, Enter returns to the list and **y** proceeds without granting web access. Without a valid peer there is no suggestion or warning.
+
+The launcher passes SSH_CONNECTION through sudo as an argument. Existing shared configurations and scripted input keep a single list for both ports. On split configurations the browser editor affects HTTPS only. Review SSH sources under SSH settings and manage them from the console via `ssh_clients` using the recovery procedure below.
 
 Open the printed HTTPS URL on port 8443 and compare the certificate SHA-256 fingerprint against the trusted console **before** entering credentials. Fresh installations use username `admin` and a unique randomly generated password printed on the VM console. Save it securely. Change it in Settings if desired. Updates retain existing credentials. If an earlier development build still requires a first-login password change, complete it or use the reset command below. SSH is enabled on TCP 22 for the management allowlist. Settings → Network → SSH settings controls firewall access without altering Linux authentication. Management address changes require console maintenance.
 
