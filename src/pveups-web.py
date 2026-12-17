@@ -211,8 +211,28 @@ def ui_protection_targets(s):
             or n.get("cluster") in active_groups]
 
 
-def missing(s):
+def observed_receiver_checks(s):
+    """Advisory evidence only. Never use a monitor report as authorization."""
+    if not s.get("monitor",True) or not s.get("revision"):
+        return {}
+    telemetry = s.get("telemetry")
+    health = telemetry.get("health") if isinstance(telemetry,dict) else None
+    if not isinstance(health,dict) or health.get("revision") != s["revision"]:
+        return {}
+    at = health.get("at")
+    interval = s.get("policy",{}).get("health_interval",3600)
+    nodes = health.get("nodes")
+    if (type(at) not in (int,float) or type(interval) is not int or not 900<=interval<=86400
+            or not 0<=time.time()-at<=interval+120 or not isinstance(nodes,dict)
+            or set(nodes)!={n["ip"] for n in s["nodes"]}
+            or any(not isinstance(status,str) or status not in ("live","legacy","unverified") for status in nodes.values())):
+        return {}
+    return nodes
+
+
+def missing(s, *, defer_receiver=False):
     issues = []
+    observed = observed_receiver_checks(s)
     if not s["ups"]:
         issues.append("Add a UPS.")
     if any(u.get("driver")=="nut" for u in s["ups"]):
@@ -225,10 +245,12 @@ def missing(s):
     for n in targets:
         if not n["pinned"]:
             issues.append(n["name"] + " — pin the host key.")
-        elif n.get("receiver") == "legacy":
-            issues.append(n["name"] + " — disconnect the old receiver and re-enroll.")
-        elif n.get("receiver") != "live":
-            issues.append(n["name"] + " — verify restricted SSH and shutdown capability.")
+        elif not defer_receiver:
+            status = observed.get(n["ip"],n.get("receiver","unverified"))
+            if status == "legacy":
+                issues.append(n["name"] + " — disconnect the old receiver and re-enroll.")
+            elif status != "live":
+                issues.append(n["name"] + " — verify restricted SSH and shutdown capability.")
     if not s.get("firewall"):
         issues.append("Restore the managed firewall.")
     if s.get("protection") and not s.get("monitor", True):
@@ -517,6 +539,71 @@ def authorize_protection_enable(d, f):
         fail("Restore the managed firewall first.")
 
 
+def persist_recovered(d):
+    """Broker lock held. Telemetry can trigger a probe but cannot set status."""
+    c = core()
+    if (not d.get("revision") or d.get("protection") is not False or d.get("authorization")
+            or not d.get("generation") or not d.get("health_interval", 3600) or not d.get("monitor_enabled", True)
+            or c.receiver_maintenance_active() or os.path.lexists(c.CFG / ".removal")):
+        return False
+    candidates = [n for n in d["nodes"] if n.get("hostkey") and n.get("receiver") != "live"]
+    if not candidates or not active("pveups.service"):
+        return False
+    def eligible():
+        t = json.loads(monitor_command("web-telemetry", timeout=10))
+        if (not d["ups"] or t.get("generation") != d.get("generation")
+                or not 0 <= time.time()-t["at"] < max(25, d["poll"]*3+10)
+                or not all(c.utility_reading(t["readings"].get(u["ip"])) for u in d["ups"])):
+            return set()
+        observed = observed_receiver_checks(dict(sanitized(d), telemetry=t))
+        return {n["ip"] for n in candidates if observed.get(n["ip"]) == "live"}
+    wanted = eligible()
+    if not wanted:
+        return False
+    started = time.monotonic()
+    verified = json.loads(monitor_command("web-test-all-nodes", timeout=85))
+    if (not isinstance(verified, dict) or set(verified) != {n["ip"] for n in d["nodes"]}
+            or any(status not in ("unverified","live","legacy") for status in verified.values())):
+        return False
+    recovered = {ip for ip in wanted if verified[ip] == "live"} & eligible()
+    current = draft()
+    if not recovered or current != d or time.monotonic()-started > 95 or not active("pveups.service"):
+        return False
+    for node in current["nodes"]:
+        if node["ip"] in recovered:
+            node["receiver"] = "live"
+    current["revision"] = secrets.token_hex(16)
+    validate_draft(current)
+    if c.receiver_maintenance_active() or os.path.lexists(c.CFG / ".removal") or draft() != d:
+        return False
+    # Do not rewrite known_hosts or restart monitoring for verification alone.
+    c.put(c.CFG / "config.json", json.dumps(current, indent=2) + "\n", 0o640, c.group())
+    return True
+
+
+def refresh_receiver_statuses(d):
+    """Reverify existing enrollments. Caller holds the management lock."""
+    if not d["nodes"]:
+        return {}
+    statuses = json.loads(monitor_command("web-test-all-nodes", timeout=85))
+    if (not isinstance(statuses, dict) or set(statuses) != {n["ip"] for n in d["nodes"]}
+            or any(v not in ("live", "legacy", "unverified") for v in statuses.values())
+            or any(not n.get("hostkey") and statuses[n["ip"]] != "unverified" for n in d["nodes"])):
+        fail("Invalid receiver verification results.")
+    current = draft()
+    if current != d:
+        fail("Configuration changed during receiver verification. Refresh and retry.")
+    if d.get("protection") is not False or d.get("authorization"):
+        return statuses
+    if any(n.get("receiver", "unverified") != statuses[n["ip"]] for n in d["nodes"]):
+        for n in current["nodes"]:
+            n["receiver"] = statuses[n["ip"]]
+        current["revision"] = secrets.token_hex(16)
+        validate_draft(current)
+        write_config(current)
+    return statuses
+
+
 def verify_receiver(d, n):
     if not n.get("hostkey"):
         fail("Pin the host key first.")
@@ -526,9 +613,11 @@ def verify_receiver(d, n):
         status = "unverified"
     if status not in ("legacy", "live"):
         status = "unverified"
-    if n.get("receiver") != status:
+    if n.get("receiver") != status and d.get("protection") is False and not d.get("authorization"):
         n["receiver"] = status
-        save_config(d)
+        d["revision"] = secrets.token_hex(16)
+        validate_draft(d)
+        write_config(d)
     if status == "unverified":
         return "Host key pinned. Restricted SSH or receiver verification failed. Shutdown unavailable."
     capability = (
@@ -765,6 +854,7 @@ def local_telemetry(d):
         t = {}
     return {
         "ups": sanitized(d)["ups"],
+        "nodes": [{"ip": n["ip"], "pinned": bool(n.get("hostkey")), "receiver": n.get("receiver", "unverified")} for n in d["nodes"]],
         "telemetry": t,
         "manual_job": manual_job_status() if manual_worker_available() else {"state":"disabled"},
         "monitor": active("pveups.service"),
@@ -1654,6 +1744,8 @@ def gh_status():
         state = data["state"]
         if state == "ready" and 0 <= time.time() - data["at"] < 600:
             return dict(state=state, commit=data["commit"], version=data["version"])
+        if state == "applied" and data.get("outcome"):
+            return dict(state=state, outcome=data["outcome"])
         if state in GH_PENDING | {"applied", "failed", "current"}:
             return dict(state=state)
         return dict(state="idle")
@@ -1779,8 +1871,9 @@ def gh_verify(fetch, installed, old, expected=None):
 
 
 def gh_admit(d):
-    if d.get("protection") is not False or d.get("authorization") or d.get("manual_override"):
-        fail("Disarm protection and clear manual overrides before maintenance.")
+    armed = d.get("protection") is True and bool(d.get("authorization")) and bool(d.get("ups"))
+    if (not armed and (d.get("protection") is not False or d.get("authorization"))) or d.get("manual_override"):
+        fail("Check protection authorization and clear manual overrides before maintenance.")
     job = read_manual_job()
     if job and job["state"] not in ("completed", "expired"):
         fail("Resolve manual requests before maintenance.")
@@ -1796,16 +1889,18 @@ def gh_admit(d):
 
 def request_github_update(d, f):
     apply = f.get("operation") == "install"
-    fields = {"operation", "revision", "current"}
+    fields = {"operation", "revision"}
     if apply:
-        fields.update(("commit", "confirm"))
+        fields.update(("commit", "confirm", "current"))
     if (set(f) != fields or f["operation"] not in ("check", "install")
-            or not d.get("revision") or f["revision"] != d["revision"]
-            or not check_password(f["current"], auth_record())):
-        fail("Refresh Settings and enter the current administrator password.")
+            or not d.get("revision") or f["revision"] != d["revision"]):
+        fail("Refresh Settings and retry.")
+    if apply and not check_password(f["current"], auth_record()):
+        fail("Enter the current administrator password.")
     old = gh_guard()
     gh_unit()
-    gh_admit(d)
+    if apply:
+        gh_admit(d)
     last = gh_receipt()
     if last["state"] in GH_PENDING:
         fail("Update busy. Inspect the service at the console if interrupted.")
@@ -1815,16 +1910,19 @@ def request_github_update(d, f):
                 or last["commit"] != f["commit"] or last["old"] != old or f["confirm"] != "yes"):
             fail("Check GitHub again before installing.")
         expected = last
-    d["revision"] = secrets.token_hex(16)
-    write_config(d)
-    gh_record("queued", expected=expected, revision=d["revision"], old=old,
+    # A release lookup is not a configuration change or a maintenance grant.
+    # Keep the active monitor's revision and authorization entirely intact.
+    if apply:
+        d["revision"] = secrets.token_hex(16)
+        write_config(d)
+    gh_record("queued", armed=apply and d.get("protection") is True, expected=expected, revision=d["revision"], old=old,
               auth=hashlib.sha256(json.dumps(credential_identity(auth_record())).encode()).hexdigest())
     try:
         cmd(["/usr/bin/systemctl", "start", "--no-block", GH_UNIT])
     except Exception:
         gh_record("failed")
         raise
-    return ("Update requested. Reconnect after maintenance. Protection stays off." if apply else
+    return ("Update requested. Reconnect after maintenance. Previously enabled protection requires successful safety checks to resume." if apply else
             "Checking GitHub. Refresh Settings in a few seconds for the result.")
 
 
@@ -1846,10 +1944,12 @@ def gh_apply(files, release, approval):
         spec = importlib.util.spec_from_file_location("verified_upgrade", root / GH_FILES[2])
         upgrade = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(upgrade)
-        upgrade.upgrade(core().VERSION, release["version"], github=(release["commit"], approval))
+        finish = upgrade.upgrade(core().VERSION, release["version"],
+                                 github=(release["commit"], approval, draft().get("protection") is True))
         for name in GH_FILES[:2]:
             if ui_update_read(LIB / Path(name).name, 4*1024*1024) != files[name]:
                 fail("Installed application differs from the verified release.")
+        return finish
 
 
 def run_github_update():
@@ -1871,7 +1971,10 @@ def run_github_update():
                 if (d["revision"] != queued["revision"] or auth != queued["auth"]
                         or gh_guard() != queued["old"] or not 0 <= time.time()-queued["at"] < 300):
                     fail("Update authorization changed or expired.")
-                gh_admit(d)
+                if queued["expected"] is not None:
+                    if (d.get("protection") is True) != queued.get("armed", False):
+                        fail("Protection authorization changed.")
+                    gh_admit(d)
 
             if not 0 <= time.time()-queued["at"] < 90:
                 fail("Expired update request.")
@@ -1894,8 +1997,15 @@ def run_github_update():
                 gh_record("ready", **release)
             else:
                 gh_record("installing")
-                gh_apply(files, release, approval)
+                finish = gh_apply(files, release, approval)
                 gh_record("applied")
+                if finish:
+                    outcome = finish()
+                    print(outcome)
+                    try:
+                        gh_record("applied", outcome=outcome)
+                    except OSError:
+                        print("Unable to persist final protection status.")
         except Exception:
             gh_record("failed")
             raise
@@ -1906,28 +2016,29 @@ def github_update_panel(csrf, s):
     state = data.get("state")
     if state in (None, "signed"):
         return ""
-    out = '<section class="update-card"><h3>GitHub application update</h3>'
+    out = '<section class="update-card" data-gh-state="' + esc(state) + '"><h3>GitHub application update</h3><p class="muted">Installed: v' + esc(core().VERSION) + ' · Production</p>'
     if state == "unavailable":
         out += '<p>Enable standard GitHub updates once from the trusted VM console with protection off.</p><pre>sudo python3 -I /usr/local/libexec/pveups-web.py provision-github-update</pre>'
     elif state in GH_PENDING:
-        out += '<p>Maintenance in progress. Refresh Settings shortly. If interrupted, inspect the console.</p>'
-    elif s.get("protection"):
-        out += '<p>Disable automatic protection before checking for updates.</p>'
+        out += '<p role="status">Checking approved release or installing. If interrupted, inspect the console.</p>'
     else:
         ready = state == "ready"
         if ready:
-            out += '<p>Version ' + esc(data["version"]) + ' · ' + esc(data["commit"]) + '</p>'
+            out += '<p class="good">Update available: v' + esc(data["version"]) + '</p>'
         else:
-            out += '<p>' + {"current":"No newer approved release at last check.",
+            out += '<p>' + {"current":"Latest Version",
                             "failed":"Update failed. Inspect the service journal before retrying.",
-                            "applied":"Installation completed. Review receivers before rearming."}.get(state, "Check the approved release on GitHub.") + '</p>'
-        inputs = hidden("revision", s["revision"]) + hidden("operation", "install" if ready else "check")
-        if ready:
-            inputs += hidden("commit", data["commit"]) + hidden("confirm", "yes")
-            out += '<p>Installation restarts monitoring and leaves protection off.</p>'
+                            "applied":"Installation completed. Review receiver readiness."}.get(state, "Check the approved release on GitHub.") + '</p>'
         out += '<p class="muted">Standard updates trust GitHub and repository maintainers. No independent owner signature.</p>'
-        out += form(csrf, "github_update", inputs + field("current", "Administrator password", "", "password"),
-                    "Confirm and update" if ready else "Check GitHub", "primary")
+        if ready:
+            inputs = hidden("revision", s["revision"]) + hidden("operation", "install")
+            inputs += hidden("commit", data["commit"]) + hidden("confirm", "yes")
+            out += '<p>Installation interrupts monitoring. Enabled protection will pause and resume only after all safety checks pass. Disabled protection stays off.</p>'
+            out += form(csrf, "github_update", inputs + field("current", "Administrator password", "", "password"), "Update", "primary")
+        if state == "applied" and data.get("outcome"):
+            out += '<p role="status">' + esc(data["outcome"]) + '</p>'
+        out += form(csrf, "github_update", hidden("revision", s["revision"]) + hidden("operation", "check"), "Check GitHub", "secondary").replace('<form ', '<form data-gh-check ', 1)
+    out += '<p class="muted" data-gh-message role="status"></p>'
     return out + '</section>'
 # END MODULE github_update.py
 
@@ -1946,6 +2057,8 @@ def browser_update_info():
                 return dict(state="unavailable")
         data = json.loads(cmd(["/usr/bin/python3", "-I", str(paths[0]), "status"], timeout=20))
         state = data.get("state")
+        if state == "applied":
+            return dict(state=state, outcome=str(data.get("outcome", ""))[:300])
         if state != "ready":
             return dict(state=state if state in ("queued", "inspect_console") else "unavailable")
         commit, sequence, version = data["commit"], data["sequence"], data["version"]
@@ -1964,8 +2077,8 @@ def request_browser_update(d, f):
         fail("Confirm the current update from the latest Settings page.")
     if not check_password(f.get("current", ""), auth_record()):
         fail("Current administrator password required for maintenance.")
-    if d.get("protection") or d.get("authorization"):
-        fail("Disable automatic protection before installing updates.")
+    if bool(d.get("authorization")) != d.get("protection"):
+        fail("Check protection authorization before installing updates.")
     if not firewall_ok():
         fail("Restore the managed firewall before maintenance.")
     candidate = browser_update_info()
@@ -1988,7 +2101,7 @@ def request_browser_update(d, f):
     cmd(["/usr/bin/python3", "-I", str(LIB / "pveups-browser-update.py"), "authorize",
          candidate["candidate"], d["revision"]], timeout=30)
     cmd(["systemctl", "start", "--no-block", BROWSER_UPDATE_SERVICE])
-    return "Verified update requested. Management will reconnect after maintenance. Inspect the console if unavailable; protection stays off."
+    return "Verified update requested. Management will reconnect after maintenance. Inspect the console if unavailable. Check protection status after maintenance."
 
 
 def notification_info(d):
@@ -2103,6 +2216,16 @@ def checked_history(data, address):
                 or diag["estimated_days"] is not None and (type(diag["estimated_days"]) not in (int,float) or not 0<=diag["estimated_days"]<=250000)):
             raise ValueError("Invalid history diagnostics.")
         result["diagnostics"]=diag
+    if "output_voltage" in data:
+        voltage = data["output_voltage"]
+        if not isinstance(voltage,list) or len(voltage)!=len(clean):
+            raise ValueError("Invalid output voltage history.")
+        for row,point in zip(clean,voltage):
+            if (not isinstance(point,list) or len(point)!=2 or type(point[0]) is not int
+                    or point[0]!=row[0] or point[1] is not None and
+                    (type(point[1]) is not int or not 0<=point[1]<=1000 or row[1]=="unknown")):
+                raise ValueError("Invalid output voltage sample.")
+        result["output_voltage"]=voltage
     if "power" in data:
         result["power"] = checked_power_history(data["power"],start,end)
     return result
@@ -2476,7 +2599,7 @@ def run_manual_worker():
 # END MODULE manual_jobs.py
 
 
-def perform(action, f):
+def perform(action, f, *, before_arm=None):
     # Only this closed dispatch is callable by the separate web account.
     if action != "password" and setup_required(auth_record()):
         fail("Change the initial password before using management functions.")
@@ -2484,6 +2607,19 @@ def perform(action, f):
     d = draft()
     if c.receiver_maintenance_active() is True and action not in ("status", "telemetry", "history", "history_events", "incident_detail"):
         fail("Receiver maintenance active; configuration and power actions blocked.")
+    if (d.get("protection") or d.get("authorization")) and (
+            action in {"remove_ups", "save_assignments", "save_cluster", "remove_cluster",
+                       "save_node", "pin", "remove_node", "policy"}
+            or action == "save_ups" and f.get("probe") != "yes"):
+        fail("Disable automatic protection with the administrator password before editing inventory or policy.")
+    if action == "recover_receivers":
+        if f:
+            fail("Unexpected recovery parameters.")
+        return persist_recovered(d)
+    if action == "github_update_status":
+        if f:
+            fail("Unexpected update status fields.")
+        return dict(github_update=gh_status(), revision=d["revision"], protection=d.get("protection") is True)
     if action == "status":
         out = sanitized(d)
         out["receiver_maintenance"] = c.receiver_maintenance_active() is True
@@ -2512,6 +2648,11 @@ def perform(action, f):
         except (sp.SubprocessError, OSError, ValueError):
             out["telemetry"] = {}
         return out
+    if action == "incident_summary":
+        if f:
+            fail("Unexpected incident summary fields.")
+        raw = monitor_command("incident-status-internal", timeout=10)
+        return {"incident":raw,"nodes":[{"ip":n["ip"],"name":n["name"]} for n in d["nodes"]]}
     if action == "incident_detail":
         if set(f) != {"id"} or not isinstance(f["id"], str) or not re.fullmatch(r"[0-9a-f]{32}", f["id"]):
             fail("Invalid incident identifier.")
@@ -2523,14 +2664,20 @@ def perform(action, f):
             fail("Invalid incident detail.")
         return data
     if action in ("history","history_events"):
-        if set(f) != {"ip", "hours"} or not d.get("history_days", 0):
+        extra = []
+        if action == "history" and "end" in f:
+            anchor = f["end"]
+            if not re.fullmatch(r"[0-9]{1,12}", anchor) or not 0 <= time.time()-int(anchor) <= 300:
+                fail("Expired history window. Refresh comparison.")
+            extra.append(anchor)
+        if set(f) != ({"ip", "hours", "end"} if extra else {"ip", "hours"}) or not d.get("history_days", 0):
             fail("History is disabled or request is invalid.")
         address = addr(f["ip"])
         if address not in {u["ip"] for u in d["ups"]} or int(f["hours"]) not in HISTORY_WINDOWS:
             fail("Select a configured UPS and supported history window.")
         command = "web-history-events" if action == "history_events" else "web-history"
         check = checked_history_events if action == "history_events" else checked_history
-        return check(json.loads(monitor_command(command, address, str(int(f["hours"])), timeout=5)), address)
+        return check(json.loads(monitor_command(command, address, str(int(f["hours"])), *extra, timeout=5)), address)
     if action == "github_update":
         return request_github_update(d, f)
     if action == "browser_update":
@@ -2554,9 +2701,14 @@ def perform(action, f):
         except (OSError, sp.SubprocessError):
             fail("Delivery unconfirmed. Check the physical console and history before another request.")
     if action == "enable_protection":
+        if d.get("protection") or d.get("authorization"):
+            fail("Protection already authorized. Refresh status.")
         authorize_protection_enable(d, f)
         validate_draft(d)
-        issues = missing(dict(sanitized(d), firewall=True))
+        # A stored unverified receiver may have recovered since upgrade.
+        # Only fresh restricted SSH verification below can admit it, never
+        # an advisory health report or a browser-supplied status.
+        issues = missing(dict(sanitized(d), firewall=True), defer_receiver=True)
         if issues:
             fail(" ".join(issues)[:330])
         targets = c.protection_targets(d)
@@ -2564,18 +2716,34 @@ def perform(action, f):
             fail("Incident storage headroom is insufficient or unknown. Preserve evidence and free space before enabling protection.")
         statuses = json.loads(monitor_command("verify-all", timeout=45))
         if not targets or statuses != ["live"] * len(targets):
-            fail("Receiver verification failed. Recheck nodes in Testing.")
+            fail("Receiver verification failed. Refresh nodes in Proxmox management.")
         if any(c.cluster_mode(d, n.get("cluster", "")) == "coordinated" for n in targets):
             checks = json.loads(monitor_command("verify-clusters", timeout=45))
             if not checks or not all(checks.values()):
                 fail("Coordinated cluster preflight failed. Verify full membership, quorum, receiver upgrade, no HA and controller placement.")
         # Fresh SNMP success is mandatory before automatic protection is authorized.
         monitor_command("web-test-all-ups", timeout=45)
+        if draft() != d:
+            fail("Configuration changed during protection verification. Refresh and review.")
+        if before_arm is not None:
+            before_arm()
+            if draft() != d:
+                fail("Configuration changed during final safety checks.")
+        verified = {n["ip"] for n in (d["nodes"] if before_arm is not None else targets)}
+        for n in d["nodes"]:
+            if n["ip"] in verified:
+                n["receiver"] = "live"
         d.update(protection=True, authorization=secrets.token_hex(16))
         save_config(d, arming=True)
-        if not active("pveups.service"):
-            save_config(d)
-            fail("Monitor startup failed. Check the service journal.")
+        try:
+            if not active("pveups.service"):
+                fail("Monitor startup failed. Check the service journal.")
+        except Exception:
+            disarm(d)
+            d["revision"] = secrets.token_hex(16)
+            write_config(d)
+            reconcile(d)
+            raise
         return "Automatic graceful shutdown enabled."
     if action == "disable_protection":
         if not d.get("revision") or f.get("revision") != d["revision"]:
@@ -2733,6 +2901,8 @@ def perform(action, f):
         return "Node saved. Existing enrollment retained. Automatic protection is off; review and enable it again."
     if action == "enroll":
         n = find(d["nodes"], addr(f["ip"]))
+        if (d.get("protection") or d.get("authorization")) and not c.keypath(n["ip"]).exists():
+            fail("Disable automatic protection with the administrator password before generating a key.")
         payload = enroll(n)
         return {"script": payload, "ip": n["ip"]}
     if action == "pin":
@@ -2779,6 +2949,16 @@ def perform(action, f):
         a = addr(f["ip"])
         find(d["ups"], a)
         return monitor_command("web-test-ups", a, timeout=75)
+    if action == "refresh_nodes":
+        if f:
+            fail("Unexpected receiver refresh fields.")
+        statuses = refresh_receiver_statuses(d)
+        if not statuses:
+            return "No Proxmox nodes configured."
+        return "Receiver verification: %d ready, %d legacy, %d need attention.%s" % (
+            sum(v == "live" for v in statuses.values()), sum(v == "legacy" for v in statuses.values()),
+            sum(v == "unverified" for v in statuses.values()),
+            " Protection unchanged; see live receiver health." if d.get("protection") else "")
     if action == "test_node":
         a = addr(f["ip"])
         n = find(d["nodes"], a)
@@ -3414,6 +3594,23 @@ main{padding:12px}
 .event-log{margin:0;max-height:440px;min-height:100px;overflow:auto;white-space:pre-wrap;font-size:12px;line-height:1.5}
 
 .event-controls{display:flex;gap:8px;align-items:end;flex-wrap:wrap;margin-bottom:8px}
+.event-summary{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;margin:0 0 12px}
+.event-count{background:var(--field);border:1px solid var(--line);border-radius:8px;color:var(--text);text-align:left;min-width:0;padding:9px}
+.event-count small,.event-count strong{display:block}.event-count strong{font-size:22px;font-variant-numeric:tabular-nums}
+.event-count[data-event-level=error] strong{color:var(--red)}.event-count[data-event-level=warning] strong{color:var(--yellow)}
+.event-count[aria-pressed=true]{outline:2px solid var(--accent);outline-offset:-2px}
+.event-list{display:grid;gap:5px;max-height:560px;overflow:auto}
+.event-row{display:grid;grid-template-columns:100px minmax(0,1fr);gap:8px;background:var(--field);padding:9px;border:1px solid var(--line);border-radius:7px;min-width:0}
+.event-row h3{font-size:13px;font-weight:600;margin:0;overflow-wrap:anywhere;white-space:pre-wrap}
+.event-row small{display:block;font-size:11px;color:var(--mut);overflow-wrap:anywhere}
+.event-row details,.event-raw{margin-top:5px}.event-row pre,.event-raw pre,.incident-node pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:250px;overflow:auto}
+.incident-card{padding:12px;border:1px solid var(--line);border-radius:8px;margin:8px 0;background:var(--field)}
+.incident-card h3{font-size:14px;margin:0}.incident-card time{font-size:12px;color:var(--mut)}
+.incident-node-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:8px;margin:9px 0}
+.incident-node{border:1px solid var(--line);border-radius:7px;padding:8px;min-width:0;overflow-wrap:anywhere}
+.incident-node small{display:block;font-size:11px}.incident-node .state{margin:5px 0;display:inline-block}
+.incident-reasons ul{margin:4px 0 8px;padding-left:18px}
+@media(max-width:650px){.event-summary{grid-template-columns:repeat(2,minmax(0,1fr))}.event-row{grid-template-columns:minmax(0,1fr)}}
 
 .event-controls label{margin:0;min-width:140px;flex:1}
 
@@ -3864,6 +4061,69 @@ body:not(.workspace) .login p:last-child{margin:14px 0 0}
 @media(max-width:720px){.workspace>header nav a{font-size:12px;gap:5px;padding:8px 5px}.workspace>header nav a .nav-icon{width:18px;height:18px}.workspace .status-action{padding:8px}.workspace .dependency-row{grid-template-columns:1fr;gap:4px}.workspace .dashboard-primary .ups-card .stats strong,.workspace .dashboard-primary .ups-card:only-child .stats strong{font-size:16px}.workspace #power-topology .power-map{max-height:none}}
 
 
+/* UI-09: operations dashboard alignment and independent node indicators. */
+.workspace #dashboard .toolbar .actions{display:flex;gap:8px;flex-wrap:wrap}
+.workspace #dashboard .status-action{min-width:115px;justify-content:center;padding:7px 10px;box-shadow:inset 0 0 10px color-mix(in srgb,currentColor 12%,transparent)}
+.workspace #dashboard .status-action strong[hidden]{display:none!important}
+.workspace .dashboard-primary{align-items:stretch}
+.workspace .dashboard-primary>div{display:flex;flex-direction:column}
+.workspace .dashboard-primary #local-live-telemetry,.workspace .dashboard-primary #dashboard-nodes{flex:1}
+.workspace .dashboard-primary #dashboard-nodes{display:flex;flex-direction:column}
+.workspace .dashboard-primary #dashboard-nodes .dashboard-group:last-child{flex:1;margin-bottom:0}
+.workspace .dashboard-primary #local-live-telemetry>.ups-card:only-child{height:100%;box-sizing:border-box}
+.workspace .dashboard-sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.workspace .node-mini-actions button:not(.power-icon),.workspace #ups td .actions button:not(.danger){min-width:64px;padding-inline:9px}
+.workspace .power-map [data-map-node].good{color:var(--accent)}
+.workspace .power-map [data-map-node].warn{color:var(--warning)}
+.workspace .power-map [data-map-node].muted{color:var(--mut)}
+.workspace .power-map [data-map-node].critical{color:var(--danger)}
+.workspace .power-map [data-map-node] .map-node{stroke:currentColor;stroke-width:1.8;fill:color-mix(in srgb,var(--field) 88%,currentColor)}
+.workspace .power-map [data-map-node].good .map-node{filter:drop-shadow(0 0 2px currentColor)}
+/* History comparison keeps rows wide and the metric scales shared. */
+.workspace .history-compare-controls{display:flex;gap:8px;align-items:end;flex-wrap:wrap;margin:10px 0}
+.workspace .history-compare-controls label{min-width:110px;max-width:200px;flex:1}
+.workspace .history-compare-grid{display:grid;gap:8px}
+.workspace .history-compare-card{display:grid;grid-template-columns:minmax(140px,1fr) minmax(0,6fr);gap:10px;border:1px solid var(--line);border-radius:8px;padding:9px;background:var(--panel);min-width:0}
+.workspace .history-compare-card[hidden]{display:none}
+.workspace .history-compare-identity{min-width:0;overflow-wrap:anywhere}
+.workspace .history-compare-identity h3{margin:0 0 4px;font-size:15px}
+.workspace .history-compare-identity small{display:block;font-size:11px}
+.workspace .history-compare-identity .history-open{display:inline-block;margin-top:5px;font-size:12px}
+.workspace .history-compare-metrics{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:5px}
+.workspace .history-compare-metrics .ups-management-metric{padding:5px}
+.workspace .history-compare-metrics [data-compare-stats]{font-size:10px;line-height:1.3}
+@media(max-width:1200px){.workspace .history-compare-metrics{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:650px){.workspace .history-compare-card{grid-template-columns:minmax(0,1fr)}.workspace .history-compare-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
+/* UPS management: live values, bounded recorded graphs and configured dependencies. */
+.workspace .ups-management-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,660px),1fr));gap:14px}
+.workspace .ups-management-card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;min-width:0}
+.workspace .ups-management-head{padding-bottom:9px;border-bottom:1px solid var(--line)}
+.workspace .ups-management-head h2{margin:0 0 4px}
+.workspace .ups-management-body{display:grid;grid-template-columns:minmax(0,2fr) minmax(150px,1fr);gap:12px;align-items:start;margin:12px 0}
+.workspace .ups-management-body h3,.workspace .ups-connected h3{font-size:13px;margin:0}
+.workspace .ups-management-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.workspace .ups-management-metric,.workspace .ups-detail-stat{background:var(--field);border:1px solid var(--line);border-radius:7px;padding:8px;min-width:0}
+.workspace .ups-management-metric>small,.workspace .ups-detail-stat>span{display:block;color:var(--mut);font-size:12px}
+.workspace .ups-management-metric>strong,.workspace .ups-detail-stat>strong{display:block;font-size:clamp(16px,1.6vw,22px);font-variant-numeric:tabular-nums}
+.workspace .ups-mini-chart{height:50px;display:flex;flex-direction:column;justify-content:center;min-width:0;gap:2px}
+.workspace .ups-mini-chart svg{display:block;width:100%;height:34px;color:var(--accent);overflow:visible}
+.workspace .ups-mini-chart small{font-size:10px;line-height:1.15}
+.workspace .ups-connected{background:var(--field);border:1px solid var(--line);border-radius:7px;padding:9px;min-width:0}
+.workspace .ups-connected-group{border-top:1px solid var(--line);padding:8px 0;overflow-wrap:anywhere}
+.workspace .ups-connected-group>small{display:block;color:var(--mut)}
+.workspace .ups-connected-node{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px;padding-top:6px;font-size:12px}
+.workspace .ups-connected-node .node-status{font-size:11px}
+.workspace .ups-management-footer{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;border-top:1px solid var(--line);padding-top:9px}
+.workspace .ups-management-footer .actions button:not(.ups-trash){min-width:64px;padding-inline:9px}
+.workspace .ups-detail-panel .panelhead small{display:block}
+.workspace .ups-detail-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:12px 0}
+.workspace .ups-detail-stat progress{width:100%;height:7px}
+.workspace .ups-detail-stat progress[hidden]{display:none}
+.workspace .ups-detail-groups{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.workspace .ups-detail-groups section{min-width:0;padding:9px;margin:0 0 10px}
+.workspace .ups-detail-groups h3{font-size:14px;margin:0 0 8px}
+.workspace .ups-detail-groups strong{overflow-wrap:anywhere}
+@media(max-width:650px){.workspace .ups-management-body,.workspace .ups-detail-groups{grid-template-columns:minmax(0,1fr)}.workspace .ups-management-metrics,.workspace .ups-detail-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
 /* UI-07: responsive infrastructure management, original form contracts. */
 .workspace #protection .toolbar{align-items:center}
 .workspace #protection .protection-page-title{margin:0}
@@ -4177,7 +4437,7 @@ def wrap(body, title="UPS Control", csrf=None):
         + CSS
         + (installed_ui_theme_css() if csrf else "")
         + '</style><script src="/appearance.js"></script></head><body' + (' class="workspace"' if csrf else '') + '><header>'
-        + ('<strong class="brand"><img src="/favicon.svg" alt=""><span>UPS Control <small>v1.0.8 · Workspace</small></span></strong><button type="button" class="secondary sidebar-toggle" id="sidebar-toggle" aria-label="Collapse sidebar" aria-expanded="true">☰</button>' if csrf else '<strong>◈ UPS Control <small>v1.0.8</small></strong>')
+        + ('<strong class="brand"><img src="/favicon.svg" alt=""><span>UPS Control <small>v1.0.9 · Workspace</small></span></strong><button type="button" class="secondary sidebar-toggle" id="sidebar-toggle" aria-label="Collapse sidebar" aria-expanded="true">☰</button>' if csrf else '<strong>◈ UPS Control <small>v1.0.9</small></strong>')
         + nav
         + right
         + "</header><main>"
@@ -4405,6 +4665,7 @@ def ui_action_route(action, requested=""):
         "test_ups_all": ("ups",),
         "test_ups": ("ups",),
         "test_node": ("nodes",),
+        "refresh_nodes": ("nodes",),
         "policy": ("policy", "settings"),
     }
     if action in allowed:
@@ -4604,7 +4865,7 @@ def dashboard_nodes(s):
                     + '</span><div class="node-mini-actions">' + ui_button("Manage", "node-" + n["ip"])
                     + dashboard_shutdown_button(n["ip"], "Shutdown", bool(s.get("firewall") and ready(n))) + "</div></div>")
         out += '</div></div>'
-    return out + '<small class="muted">Status reflects secure receiver verification, not physical power.</small></section>'
+    return out + '</section>'
 
 
 def power_map(s):
@@ -4656,7 +4917,8 @@ def power_map(s):
         label = (node.get("cluster") or "Standalone") + " · " + feed_label
         if node.get("local"):
             label += " · Controller"
-        out += ('<g><title>' + esc(node["name"] + " · " + label) + '</title>'
+        status, tone = node_display_status(node)
+        out += ('<g data-map-node="' + esc(node["ip"]) + '" class="' + tone + '" data-enrolled="' + ("yes" if node.get("pinned") else "no") + '" data-receiver="' + esc(node.get("receiver","unverified")) + '"><title>' + esc(node["name"] + " · " + label + " · " + status + " (receiver verification)") + '</title>'
                 '<rect class="map-node" x="482" y="' + str(center-21) + '" width="262" height="42" rx="6"/>'
                 '<text x="492" y="' + str(center-3) + '">' + short(node["name"]) + '</text>'
                 '<text class="map-caption" x="492" y="' + str(center+13) + '">' + short(label) + '</text></g>')
@@ -4781,16 +5043,16 @@ def browser_update_panel(csrf, s):
     update = s.get("browser_update", {})
     state = update.get("state")
     out = ('<section class="update-card"><div class="update-card-head"><div><h3>Application update (signed)</h3>'
-           '<small class="muted">Installed: v1.0.8</small></div>')
-    if state == "ready" and not s.get("protection"):
+           '<small class="muted">Installed: v1.0.9</small></div>')
+    if state == "ready":
         out += '</div><p>Version ' + esc(update["version"]) + ' ready to install.</p>'
-        out += '<details class="update-auth"><summary>Update application</summary><p>Install the verified release? Monitoring may restart. Automatic protection stays off; review and re-enable after maintenance.</p>' + form(csrf, "browser_update", hidden("revision", s.get("revision", "")) + hidden("candidate", update["candidate"])
+        out += '<details class="update-auth"><summary>Update application</summary><p>Install the verified release? Monitoring may restart. Enabled protection pauses until all safety checks pass. Disabled protection stays off.</p>' + form(csrf, "browser_update", hidden("revision", s.get("revision", "")) + hidden("candidate", update["candidate"])
                           + field("current", "Current administrator password", "", "password")
                           + hidden("confirm", "yes"), "Confirm and update", "primary") + '</details>'
     else:
         out += '<button disabled type="button">Update application</button></div>'
-        if state == "ready":
-            out += '<p class="warn">Disable automatic protection before updating.</p>'
+        if state == "applied":
+            out += '<p role="status">' + esc(update["outcome"]) + '</p>'
         elif state == "queued":
             out += '<p>Update in progress. Reconnect after maintenance.</p>'
         elif state == "inspect_console":
@@ -4897,6 +5159,83 @@ def history_events_page(data,hours,csrf=None,ups=()):
     return history_workspace(out+'</tbody></table></div></section>',"Recorded power timeline",csrf)
 
 
+def incident_time(at):
+    import datetime
+    if type(at) not in (int,float) or not 0<=at<=253402300799:
+        return '<span class="muted">Time unknown</span>'
+    try:
+        label = datetime.datetime.fromtimestamp(at,datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    except (ValueError, OverflowError, OSError):
+        return '<span class="muted">Time unknown</span>'
+    return '<time data-incident-epoch="' + esc(str(at)) + '">' + esc(label) + '</time>'
+
+
+def incident_delivery_cards(record, names=None):
+    names = names or {}
+    states = {
+        "accepted": ("Request accepted", "good"),
+        "readiness_failed": ("Not sent — receiver unavailable", "critical"),
+        "not_sent": ("Not sent", "warn"),
+        "expired": ("Not sent — deadline expired", "warn"),
+        "preflight_failed": ("Not sent — preflight failed", "critical"),
+        "guest_barrier_failed": ("Host poweroff not sent — guest barrier", "critical"),
+        "uncertain": ("Delivery uncertain", "warn"),
+        "dispatching": ("Dispatch recorded — unconfirmed", "warn"),
+    }
+    delivery = record.get("delivery")
+    if not isinstance(delivery,dict) or not delivery:
+        return '<p class="muted">No per-node delivery evidence recorded.</p>'
+    out = '<div class="incident-node-grid">'
+    for address, target in list(delivery.items())[:32]:
+        if not isinstance(target,dict):
+            continue
+        state = target.get("state")
+        label,tone = states.get(state,("Delivery status unknown","muted")) if isinstance(state,str) else ("Delivery status unknown","muted")
+        name = names.get(address,address)
+        out += ('<article class="incident-node"><div><strong>' + esc(name) + '</strong><small>'
+                + esc(address) + '</small></div><span class="state ' + tone + '">' + label + '</span>')
+        if type(target.get("attempt")) is int and 1<=target["attempt"]<=2:
+            out += '<small>Attempt ' + str(target["attempt"]) + '</small>'
+        if state=="accepted":
+            out += '<small class="muted">Physical poweroff unverified</small>'
+        if isinstance(target.get("result"),str):
+            out += '<details><summary>Recorded response</summary><pre>' + esc(target["result"]) + '</pre></details>'
+        out += '</article>'
+    return out + '</div>'
+
+
+def incident_cards(s):
+    raw = s.get("incident")
+    names = {n["ip"]:n["name"] for n in s.get("nodes",[]) if isinstance(n,dict) and "ip" in n and "name" in n}
+    if raw in (None,"null",""):
+        return '<p class="muted">No incident recorded.</p>'
+    try:
+        data = json.loads(raw)
+        if not isinstance(data,dict) or not isinstance(data.get("history"),list):
+            raise ValueError("Invalid incident history.")
+    except (ValueError,TypeError):
+        return '<p class="warn">Recorded incident history unavailable.</p>'
+    recent = [r for r in data["history"][-20:] if isinstance(r,dict)]
+    current = data.get("current")
+    if isinstance(current,dict) and not any(current.get("incident_id") and r.get("incident_id")==current["incident_id"] for r in recent):
+        recent.append(current)
+    out = '<p class="muted">Recent recorded decisions. Acceptance is not confirmation of physical poweroff. Node names reflect current inventory; addresses and delivery results are recorded evidence.</p>'
+    if not recent:
+        out += '<p class="muted">No incident recorded.</p>'
+    for record in reversed(recent):
+        identity = record.get("incident_id")
+        link = isinstance(identity,str) and re.fullmatch(r"[0-9a-f]{32}",identity)
+        out += '<article class="incident-card"><div class="panelhead"><h3>Shutdown decision' + (' · '+identity[:12] if link else '') + '</h3>' + incident_time(record.get("at")) + '</div>'
+        reasons = record.get("reasons")
+        if isinstance(reasons,list) and reasons:
+            out += '<div class="incident-reasons"><strong>Recorded triggers</strong><ul>' + ''.join('<li>'+esc(reason)+'</li>' for reason in reasons[:32] if isinstance(reason,str)) + '</ul></div>'
+        out += incident_delivery_cards(record,names)
+        if link:
+            out += '<a href="/pveups-incident-view?id='+identity+'">Decision evidence</a>'
+        out += '</article>'
+    return out + '<details class="event-raw"><summary>Raw incident JSON</summary><button type="button" class="secondary" data-event-copy="incident-raw">Copy JSON</button><pre id="incident-raw">' + esc(raw) + '</pre></details>'
+
+
 def incident_detail_links(s):
     try:
         recent = json.loads(s.get("incident", ""))["history"][-20:]
@@ -4917,7 +5256,86 @@ def incident_detail_page(data):
               'Offsets are relative to decision time, not a live countdown. Missing readings are unknown.')
     return wrap('<div class="toolbar"><h1>Recorded shutdown decision</h1><a href="/#events">Back to events</a></div><section>'
                 +'<p class="muted">Read-only evidence, not a re-execution or complete reconstruction of the outage. '+esc(notice)
-                +'</p><pre>'+esc(detail)+'</pre></section>', "Recorded shutdown decision")
+                +'</p>'+incident_time(data.get("at"))+incident_delivery_cards(data)
+                +'<details class="event-raw"><summary>Technical evidence (JSON)</summary><pre>'+esc(detail)+'</pre></details></section>', "Recorded shutdown decision")
+
+
+UPS_TILE_METRICS = (("charge", "Battery charge"), ("runtime", "Runtime"),
+                    ("load", "Output load"), ("watts", "Measured output power"),
+                    ("input", "Input voltage"), ("output", "Output voltage"))
+
+
+def ups_connected_infrastructure(s, address):
+    """Configured trigger assignments, not discovered physical cabling."""
+    groups = []
+    for group in topology_groups(s):
+        members = [n for n in group["nodes"]
+                   if address in {u["ip"] for u in topology_feeds(s, n)}]
+        if not members:
+            continue
+        group_name = group["name"] or "Standalone"
+        body = '<div class="ups-connected-group"><strong>' + esc(group_name) + '</strong><small>' + str(len(members)) + (' node' if len(members) == 1 else ' nodes') + '</small>'
+        for n in members:
+            label, tone = node_display_status(n)
+            body += ('<div class="ups-connected-node"><span>' + esc(n["name"]) + '</span>'
+                     '<span class="node-status ' + tone + '" data-node-status="' + esc(n["ip"])
+                     + '" data-enrolled="' + ("yes" if n.get("pinned") else "no")
+                     + '" data-receiver="' + esc(n.get("receiver", "unverified"))
+                     + '" title="Receiver verification, not physical power">' + esc(label) + '</span></div>')
+        groups.append(body + '</div>')
+    return ('<div class="ups-connected"><div class="panelhead"><h3>Connected infrastructure</h3>'
+            '<a href="#nodes">Manage</a></div>'
+            + (''.join(groups) if groups else '<p class="muted">No configured node assignments.</p>')
+            + '<small class="muted">Configured UPS dependencies</small></div>')
+
+
+def ups_management_card(csrf, s, u):
+    address = u["ip"]
+    suffix = esc(address)
+    recorded = bool(s.get("policy", {}).get("history_days"))
+    query = urllib.parse.urlencode(dict(ip=address, hours=24))
+    out = ('<article class="ups-management-card" id="row-' + suffix
+           + '" data-ups-preview="' + suffix + '" data-history-enabled="' + ("yes" if recorded else "no") + '">'
+           '<div class="panelhead ups-management-head"><div><h2>' + esc(u["name"]) + '</h2>'
+           '<small>' + esc(" · ".join(str(x) for x in (u.get("brand"), address, u.get("location")) if x))
+           + '</small></div><span class="state muted" data-reading="state">Waiting for readings</span></div>'
+           '<div class="ups-management-body"><div><div class="panelhead"><h3>Measurements</h3>'
+           '<small>Last 24 hours</small></div><div class="ups-management-metrics">')
+    for key, label in UPS_TILE_METRICS:
+        initial = "Loading recorded samples…" if recorded else "History disabled"
+        out += ('<div class="ups-management-metric"><small>' + label + '</small><strong data-reading="'
+                + key + '">—</strong><div class="ups-mini-chart" data-mini-metric="' + key + '">'
+                '<small class="muted">' + initial + '</small></div></div>')
+    out += '</div></div>' + ups_connected_infrastructure(s, address) + '</div>'
+    out += '<div class="ups-management-footer"><a href="/pveups-history-view?' + esc(query) + '">Full history</a>' if recorded else '<div class="ups-management-footer"><small class="muted">History disabled</small>'
+    out += ('<div class="actions">' + ui_button("Details", "details-" + address)
+            + ui_button("Edit", "edit-" + address)
+            + '<button type="button" class="ups-trash" data-dialog="remove-' + suffix
+            + '" title="Remove UPS" aria-label="Remove UPS"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M5 6l1 15h12l1-15M10 10v7M14 10v7"/></svg></button></div></div></article>')
+    return out
+
+
+def ups_details_panel(u, s):
+    suffix = esc(u["ip"])
+    def value(key, label, metric=False):
+        return ('<div class="' + ("ups-detail-stat" if metric else "settingsrow") + '"><span>'
+                + label + '</span><strong id="detail-' + suffix + '-' + key + '">—</strong>'
+                + ('<progress hidden max="100" id="detail-' + suffix + '-' + key + '-meter" aria-label="' + label + '"></progress>' if metric and key in ("charge","load") else '')
+                + '</div>')
+    out = ('<div class="ups-detail-panel"><div class="panelhead"><div><strong>'
+           + esc(u["name"]) + '</strong><small>' + esc(" · ".join(str(x) for x in (u.get("brand"), u["ip"], u.get("location")) if x))
+           + '</small></div><strong class="state muted" id="detail-' + suffix + '-state">Waiting for readings</strong></div>'
+           '<div class="ups-detail-stats">'
+           + ''.join(value(k, label, True) for k, label in UPS_TILE_METRICS[:4]) + '</div>'
+           '<div class="ups-detail-groups"><section><h3>Electrical and telemetry</h3>'
+           + ''.join(value(k, label) for k, label in (("input","Input voltage"),("output","Output voltage"),("seconds","Seconds on battery"),("query","Last query")))
+           + '</section><section><h3>Device and security</h3>')
+    for label, data in (("IP address", u["ip"]), ("Brand", u.get("brand") or "Not set"), ("Location", u.get("location") or "Not set")):
+        out += '<div class="settingsrow"><span>' + label + '</span><strong>' + esc(data) + '</strong></div>'
+    security = ("NUT · monitoring only" if u.get("driver") == "nut" else
+                "SNMP v" + str(u.get("version","—")) + (" · " + str(u.get("level","authPriv")) if u.get("version") == "3" else "") + " · UDP " + str(u.get("port",161)))
+    out += '<div class="settingsrow"><span>Connection</span><strong>' + esc(security) + '</strong></div></section></div>'
+    return out + ups_connected_infrastructure(s, u["ip"]) + '</div>'
 
 
 def history_panel(s):
@@ -4925,16 +5343,28 @@ def history_panel(s):
     days = s.get("policy", {}).get("history_days", 0)
     if not days:
         return out + '<section class="history-empty"><h2>History recording is disabled</h2><p>Set history retention in Monitoring preferences to begin collecting samples.</p><a href="#settings">Open settings</a></section></div>'
-    out += '<section><div class="panelhead"><h2>Select a UPS</h2><small>Retention: ' + esc(str(days)) + ' days</small></div>'
-    out += '<div class="history-card-grid">'
-    for u in s.get("ups", []):
+    out += '<section class="history-comparison"><div class="panelhead"><h2>Compare UPS devices</h2><small>Retention: ' + esc(str(days)) + ' days</small></div>'
+    clusters = sorted({n.get("cluster") or "Standalone" for n in s.get("nodes",[])})
+    locations = sorted({u.get("location") or "Not set" for u in s.get("ups",[])})
+    out += '<div class="history-compare-controls"><label>Range<select id="history-compare-range">' + ''.join('<option value="' + str(hours) + '"' + (' selected' if hours==24 else '') + '>' + label + '</option>' for hours,label in HISTORY_RANGE_OPTIONS if hours<=336) + '</select></label>'
+    out += '<label>Sort<select id="history-compare-sort"><option value="name">Name</option><option value="location">Location</option><option value="cluster">Cluster</option></select></label>'
+    for ident,label,options in (("location","Location",locations),("cluster","Cluster",clusters)):
+        out += '<label>' + label + '<select id="history-compare-' + ident + '"><option value="">All</option>' + ''.join('<option>' + esc(option) + '</option>' for option in options) + '</select></label>'
+    out += '<button type="button" id="history-compare-refresh" class="secondary">Refresh</button></div><p class="muted small" id="history-compare-status" role="status">Recorded samples · common scales · missing values are gaps.</p><div class="history-compare-grid" id="history-compare-grid">'
+    for u in sorted(s.get("ups",[]),key=lambda x:x["name"].casefold()):
         query = urllib.parse.urlencode(dict(ip=u["ip"],hours=24))
-        out += '<article class="tile history-device-card"><div class="history-device-heading">' + ui_icon("ups") + '<div><h3>' + esc(u["name"]) + '</h3><small>' + esc(u["ip"]) + '</small></div></div>'
-        out += '<a class="history-open" href="/pveups-history-view?' + esc(query) + '">24 hours</a>'
-        out += '<p class="muted small">Open graphs, change the time range, view recorded power events or export CSV.</p></article>'
+        assigned = sorted({n.get("cluster") or "Standalone" for n in s.get("nodes",[]) if u["ip"] in {feed["ip"] for feed in topology_feeds(s,n)}})
+        out += ('<article class="history-compare-card" data-compare-ip="' + esc(u["ip"])
+                + '" data-name="' + esc(u["name"]) + '" data-location="' + esc(u.get("location") or "Not set")
+                + '" data-clusters="' + esc(json.dumps(assigned)) + '"><div class="history-compare-identity"><h3>' + esc(u["name"])
+                + '</h3><small>' + esc(u["ip"]) + '</small><small>' + esc(u.get("location") or "Not set") + '</small><small>'
+                + esc(", ".join(assigned) or "No assigned nodes") + '</small><a class="history-open" href="/pveups-history-view?' + esc(query) + '">24 hours</a></div><div class="history-compare-metrics">')
+        for key,label in UPS_TILE_METRICS:
+            out += '<div class="ups-management-metric"><small>' + label + '</small><div class="ups-mini-chart" data-mini-metric="' + key + '"><small class="muted">Loading recorded samples…</small></div><small data-compare-stats="' + key + '">—</small></div>'
+        out += '</div></article>'
     if not s.get("ups"):
         out += '<p class="muted">No UPS devices configured. <a href="#ups">Add a UPS</a>.</p>'
-    return out + "</div></section></div>"
+    return out + '</div></section></div>'
 
 
 
@@ -4961,6 +5391,10 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             )
             + "</section>"
         )
+    for channel in ("github_update", "browser_update"):
+        outcome = s.get(channel, {}).get("outcome")
+        if outcome and not s.get("protection") and outcome.startswith("Automatic rearm blocked"):
+            out += '<section class="warn" role="status">' + esc(outcome) + ' <a href="#policy">Review protection</a></section>'
     enrollment = (
         result
         if isinstance(result, dict)
@@ -4975,8 +5409,8 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out = ""
     out += (
         '<div data-page="dashboard" id="dashboard"><div class="toolbar"><h1>Dashboard</h1><div class="actions">'
-        + '<button type="button" data-dialog="monitoring-control" id="monitor-button" class="status-action ' + ("good" if s["monitor"] else "warn") + '">' + ui_icon("events") + 'Monitoring <strong id="monitor-mode">' + ("Active" if s["monitor"] else "Stopped") + '</strong></button>'
-        + '<a href="#policy" id="protection-button" class="status-action ' + ("good" if enabled else "warn") + '">' + ui_icon("protection") + 'Protection <strong id="protection-button-state">' + ("Enabled" if enabled else "Off") + '</strong></a>'
+        + '<button type="button" data-dialog="monitoring-control" id="monitor-button" class="status-action ' + ("good" if s["monitor"] else "critical") + '">' + ui_icon("events") + 'Monitoring <strong id="monitor-mode" hidden>' + ("Active" if s["monitor"] else "Stopped") + '</strong></button>'
+        + '<button type="button" id="protection-button" data-protection-toggle class="status-action ' + ("good" if enabled else "critical") + '">' + ui_icon("protection") + 'Protection <strong id="protection-button-state" hidden>' + ("Enabled" if enabled else "Off") + '</strong></button>'
         + "</div></div>"
         + ui_details("monitoring-control", "Monitoring", '<p>Start or stop live UPS monitoring. Stopping monitoring disarms automatic protection.</p>'
             + local_control(csrf, "start_ups", "", "Start UPS monitoring", "", True, not s["ups"] or s["monitor"])
@@ -4996,12 +5430,12 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     out += (
         '<div class="power-alert muted" id="power-alert" role="status"><strong id="power-alert-title">Waiting for power readings</strong><small id="power-alert-detail">No fresh observations yet.</small></div>'
         '<div class="dashboard-primary"><div><div class="panelhead"><h2>UPS devices</h2><div class="section-links">' + ui_button("ADD", "add-ups") + '<span class="separator" aria-hidden="true">|</span><a href="#ups">View All</a></div></div>'
-        '<div class="grid ups-grid" id="local-live-telemetry" aria-live="polite"></div><p class="muted small" id="local-telemetry-note">Loading live readings…</p></div><div>'
+        '<div class="grid ups-grid" id="local-live-telemetry" aria-live="polite"></div><p class="muted small dashboard-sr-only" id="local-telemetry-note" role="status">Loading live readings…</p></div><div>'
     )
     out += dashboard_nodes(s) + '</div></div>'
     out += '<div class="dashboard-secondary">' + power_topology(s)
     out += '<section><h2>Last shutdown activity</h2><div id="operation-progress" aria-live="polite">No recent shutdown activity.</div><details><summary>About shutdown results</summary><small>Accepted means the command was acknowledged, not that a host is physically off. Verify power independently.</small></details></section>'
-    out += '<section><h2>System health</h2><p>Firewall: <strong id="dashboard-firewall" class="' + ("good" if s["firewall"] else "critical") + '">' + ("Active" if s["firewall"] else "Inactive") + '</strong></p><p id="receiver-health">Waiting for receiver checks.</p><p id="incident-storage-health" role="status">Checking storage.</p><p id="disk-capacity-warning" role="status">Checking disk usage.</p><p id="emergency-reserve-status" role="status">Checking emergency reserve.</p><details class="health-detail"><summary>Details</summary><p id="receiver-health-detail" class="muted"></p><p id="storage-health-detail" class="muted"></p><small>Receiver checks are read-only and scheduled when utility is stable.</small></details></section>'
+    out += '<section><h2>System health</h2><p>Firewall: <strong id="dashboard-firewall" class="' + ("good" if s["firewall"] else "critical") + '">' + ("Active" if s["firewall"] else "Inactive") + '</strong></p><p id="receiver-health">Waiting for receiver checks.</p><p id="incident-storage-health" role="status">Checking storage.</p><p id="disk-capacity-warning" role="status">Checking disk usage.</p><p id="emergency-reserve-status" role="status">Checking emergency reserve.</p><details class="health-detail"><summary>Details</summary><p id="receiver-health-detail" class="muted"></p><p id="storage-health-detail" class="muted"></p><small>Receiver checks are read-only and scheduled when utility is stable. Failed checks retry once. A recovered receiver is verified again and saved when protection is explicitly enabled, or when Refresh all nodes is used.</small></details></section>'
     out += '<section class="timing-detail"><h2>Protection timing</h2><p>Shutdown follows your battery and runtime settings.</p><details><summary>Timing details</summary><div id="deadline-diagnostics" aria-live="polite">Waiting for timing information.</div><small class="muted">Estimates only; readiness and new readings may change dispatch time.</small><p id="startup-reconciliation" class="muted small"></p></details></section>'
     out += '</div>'
     out += '<section><div class="panelhead"><h2>Protection coverage</h2><span id="dashboard-protection" class="badge">' + ("Enabled" if enabled else "Off") + '</span></div><div class="coverage-list">'
@@ -5017,72 +5451,13 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         '<div data-page="ups" id="ups"><div class="toolbar"><h1>UPS management</h1><div class="actions">'
         + '<span id="ups-refresh-status" role="status" aria-live="polite"></span><button type="button" class="secondary" id="ups-refresh">Refresh</button>'
         + ui_button("+ Add UPS", "add-ups", True)
-        + '</div></div><section><div class="tablewrap"><table><thead><tr><th>Device</th><th>Brand</th><th>Location</th><th>Status</th><th>Battery</th><th>Runtime</th><th>Load</th><th>Output power</th><th>Input voltage</th><th>Output voltage</th><th>Actions</th></tr></thead><tbody>'
+        + '</div></div><div class="ups-management-grid">'
     )
     dialogs = ""
     for u in s["ups"]:
         a = u["ip"]
-        suffix = esc(a)
-        out += (
-            '<tr id="row-'
-            + suffix
-            + '"><td><strong>'
-            + esc(u["name"])
-            + "</strong><br><small>"
-            + suffix
-            + (" · NUT (monitoring only)" if u.get("driver")=="nut" else " · SNMP v"+esc(u.get("version","—")))
-            + "</small></td><td>"
-            + esc(u.get("brand") or "—")
-            + "</td><td>"
-            + esc(u.get("location") or "—")
-            + '</td><td data-reading="state">—</td><td data-reading="charge">—</td><td data-reading="runtime">—</td><td data-reading="load">—</td><td data-reading="watts">—</td><td data-reading="input">—</td><td data-reading="output">—</td><td><div class="actions">'
-            + ui_button("Details", "details-" + a)
-            + ui_button("Edit", "edit-" + a)
-            + '<button type="button" class="ups-trash" data-dialog="remove-' + suffix
-            + '" title="Remove UPS" aria-label="Remove UPS"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M5 6l1 15h12l1-15M10 10v7M14 10v7"/></svg></button>'
-            + "</div></td></tr>"
-        )
-        details = (
-            '<div class="settingsrow"><span>IP address</span><strong>'
-            + suffix
-            + "</strong></div>"
-            + "".join(
-                '<div class="settingsrow"><span>'
-                + title
-                + "</span><strong>"
-                + esc(u.get(k) or "Not set")
-                + "</strong></div>"
-                for k, title in [("brand", "Brand"), ("location", "Location")]
-            )
-        )
-        for k, label in [
-            ("state", "Power / battery status"),
-            ("charge", "Battery charge"),
-            ("runtime", "Remaining runtime"),
-            ("input", "Input voltage"),
-            ("output", "Output voltage"),
-            ("load", "Output load"),
-            ("watts", "Measured output power"),
-            ("seconds", "Seconds on battery"),
-            ("query", "Last query"),
-        ]:
-            details += (
-                '<div class="settingsrow"><span>'
-                + label
-                + '</span><strong id="detail-'
-                + suffix
-                + "-"
-                + k
-                + '">—</strong></div>'
-            )
-        if u.get("version") == "3":
-            details += (
-                '<div class="settingsrow"><span>SNMP security</span><strong>v3 · '
-                + esc(u.get("level", "authPriv"))
-                + " · UDP "
-                + esc(u.get("port", 161))
-                + "</strong></div>"
-            )
+        out += ups_management_card(csrf, s, u)
+        details = ups_details_panel(u, s)
         dialogs += (
             ui_details("details-" + a, u["name"] + " — UPS details", details)
             + ui_details("edit-" + a, "Edit " + u["name"], ups_form(csrf, u))
@@ -5099,10 +5474,8 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
             )
         )
     out += (
-        "</tbody></table></div>"
-        + ("" if s["ups"] else '<p class="empty">No UPS devices configured.</p>')
-        + "</section>"
-        + ui_legend()
+        ("" if s["ups"] else '<p class="empty">No UPS devices configured.</p>')
+        + "</div>"
         + dialogs
         + ui_details("add-ups", "Add UPS", ups_form(csrf))
         + "</div>"
@@ -5115,7 +5488,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     )
     out += (
         '<div data-subpage="nodes" id="nodes"><div class="inventory-layout"><section class="node-inventory"><div class="panelhead inventory-toolbar"><div><h2>Proxmox management</h2><small>Manage secure connections and UPS assignments.</small></div>'
-        + '<div class="actions">' + ui_button("Add cluster ID", "add-cluster") + ui_button("Add node", "add-node", True) + '</div>'
+        + '<div class="actions">' + local_control(csrf, "refresh_nodes", "", "Refresh all nodes", "secondary", True, not s["nodes"]) + ui_button("Add cluster ID", "add-cluster") + ui_button("Add node", "add-node", True) + '</div>'
         + '</div><datalist id="cluster-suggestions">' + "".join('<option value="' + esc(k) + '"></option>' for k in cluster_order(s)) + '</datalist>'
         + '<div id="assignment-table">'
     )
@@ -5204,8 +5577,8 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
         out += ui_button("Disable protection", "protection-review")
         review = '<p class="warn">Disabling protection leaves servers without automatic UPS shutdown.</p>' + form(csrf, "disable_protection", hidden("revision", s.get("revision", "")) + field("current", "Current administrator password", "", "password"), "Disable protection", "danger")
     else:
-        out += ui_button("Enable protection", "protection-review", True)
         if issues:
+            out += ui_button("Enable protection", "protection-review", True)
             review = '<p class="warn">Protection cannot be enabled until these requirements are resolved.</p><div class="readiness-list">'
             for issue in issues:
                 target = next((n for n in ui_protection_targets(s) if issue.startswith(n["name"] + " — ")), None)
@@ -5222,15 +5595,18 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
                 review += '<div class="settingsrow"><span>' + esc(issue) + '</span>' + action + '</div>'
             review += '</div><p class="muted">Refresh after resolving the listed items. The server independently checks readiness before enabling.</p>'
         else:
-            review = form(csrf, "enable_protection", protection_confirmation(s, "I authorize real graceful shutdown according to the configured node and cluster policies."), "Confirm enable protection", "danger")
+            out += form(csrf, "enable_protection", hidden("revision", s.get("revision", "")) + hidden("confirm", "yes"), "Enable protection", "primary", True)
+            review = '<p>Click Enable protection to authorize real graceful shutdown according to the configured policy.</p>'
     out += '</section>' + ui_details("protection-review", "Review automatic protection", review)
     out += '<section><h2>Shutdown policy</h2><p>Charge or runtime at or below threshold requires consecutive samples. Low or depleted battery alarms act immediately on battery. A nonzero loss timeout applies after two battery samples. Individual UPS dependencies and cluster policies also apply.</p>' + ui_policy(csrf, s) + '<p class="muted">Saving inventory, UPS assignments or shutdown policy resets automatic protection to off. Review and enable protection again.</p></section></div></div>'
     out += (
-        '<div data-page="events" id="events"><div class="toolbar"><h1>Events &amp; incidents</h1></div><section><div class="panelhead"><h2>System logs</h2>'
-        + form(csrf, "logs", "", "Refresh logs", "secondary", True)
-        + '</div><div class="event-controls"><label>Category<select id="event-category"><option value="monitor">UPS monitoring</option><option value="shutdown">Shutdown &amp; protection</option><option value="web">Website &amp; management</option><option value="firewall">Firewall</option><option value="all">All application logs</option></select></label><label>Level<select id="event-level"><option value="all">All levels</option><option value="warning">Warnings</option><option value="error">Errors / critical</option><option value="info">Information</option></select></label><label>Search<input id="event-search" placeholder="Filter log lines" autocomplete="off"></label></div><label class="event-technical"><input type="checkbox" id="event-routine"> Include routine telemetry</label><p id="event-log-status" class="event-log-status" role="status">Load recent monitoring logs.</p><pre id="event-log" class="event-log" tabindex="0">No logs loaded.</pre></section><section><h2>Shutdown delivery and incident history</h2> <pre>'
-        + esc("No incident recorded" if s.get("incident") in (None, "null", "") else s.get("incident"))
-        + "</pre>" + incident_detail_links(s) + "</section></div>"
+        '<div data-page="events" id="events"><div class="toolbar"><h1>Events &amp; incidents</h1>'
+        + form(csrf, "logs", "", "Refresh", "secondary", True)
+        + '</div><div class="event-summary" aria-label="Selected log severity counts">'
+        + ''.join('<button type="button" class="event-count" data-event-level="'+key+'"><small>'+label+'</small><strong id="event-count-'+key+'">—</strong></button>' for key,label in (("all","Events"),("error","Errors / critical"),("warning","Warnings"),("info","Information"),("unknown","Unclassified")))
+        + '</div><section><div class="panelhead"><h2>Recent events</h2><small>Newest first</small></div><div class="event-controls"><label>Category<select id="event-category"><option value="monitor">UPS monitoring</option><option value="shutdown">Shutdown &amp; protection</option><option value="web">Website &amp; management</option><option value="firewall">Firewall</option><option value="all">All application logs</option></select></label><label>Severity<select id="event-level"><option value="all">All levels</option><option value="warning">Warnings</option><option value="error">Errors / critical</option><option value="info">Information</option><option value="unknown">Unclassified</option></select></label><label>Search<input id="event-search" placeholder="Filter events" autocomplete="off"></label></div><label class="event-technical"><input type="checkbox" id="event-routine"> Include routine telemetry</label><p id="event-log-status" class="event-log-status" role="status">Load recent monitoring logs.</p><div id="event-log" class="event-list">No logs loaded.</div><details class="event-raw"><summary>Technical logs</summary><button type="button" class="secondary" data-event-copy="event-raw">Copy logs</button><pre id="event-raw" class="event-log" tabindex="0">No logs loaded.</pre></details></section><section><div class="panelhead"><h2>Shutdown decisions and incidents</h2><small id="incident-refresh-status" role="status"></small></div><div id="incident-cards">'
+        + incident_cards(s)
+        + "</div></section></div>"
     )
     out += history_panel(s)
     out += '<div data-page="settings" id="settings"><div class="toolbar"><h1>Settings</h1></div>'
@@ -5319,7 +5695,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     )
     out += notification_panel(csrf, s)
     out += (
-        '<div data-settings-tile="updates" id="updates"><section><h2>Updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.8</strong></div>'
+        '<div data-settings-tile="updates" id="updates"><section><h2>Updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.9</strong></div>'
         + '<details id="software-update" open><summary>Update UPS Control</summary>' + (github_update_panel(csrf, s) or browser_update_panel(csrf, s)) + '</details></section></div>'
         + '<div data-settings-tile="backups" id="backups"><section><h2>Backups</h2>'
         + '<div class="maintenance-block" id="local-backups"><h3>Private local backups</h3><p class="settings-note">Root-only backups contain private configuration. Export and reviewed policy restore require the trusted VM console. Never restore power authorization from a backup.</p>'
@@ -5435,6 +5811,9 @@ class Server(http.server.ThreadingHTTPServer):
         self.context = context
         self.config = config
         self.sessions = Sessions()
+        # Independent bounded budget for authenticated, CSRF-protected
+        # release lookups. Never spend the power/authentication budget here.
+        self.release_checks = Sessions()
         self.slots = threading.BoundedSemaphore(8)
         self.api_lock = threading.Lock()
         self.api_next = 0.0
@@ -5475,7 +5854,7 @@ class Server(http.server.ThreadingHTTPServer):
 LOCAL_DASHBOARD_JS = r"""(function(){
 'use strict';
 const live=document.getElementById('local-live-telemetry'),note=document.getElementById('local-telemetry-note');
-let last,expiry,refreshTimer;let probeBusy=false,refreshPending=null;
+let last,expiry,refreshTimer,refreshMs=5000;let probeBusy=false,refreshPending=null;
 function add(parent,tag,value,cls){const x=document.createElement(tag);x.textContent=value;if(cls)x.className=cls;parent.appendChild(x);return x;}
 function set(id,value){const x=document.getElementById(id);if(x)x.textContent=value}
 function status(r,fresh,running,known){
@@ -5490,6 +5869,124 @@ function status(r,fresh,running,known){
 }
 function value(v,unit=''){return v==null?'—':String(v)+unit}
 function timeText(t){return t?new Date(t*1000).toLocaleTimeString():'—'}
+let historyPreviewBusy=false;
+const historyPreviewCache=new Map();
+function miniGraph(host, points, start, end, gap, label, unit, bounds=null){
+ host.replaceChildren();
+ const valid=points.filter(p=>Number.isFinite(p[1]));
+ if(!valid.length){add(host,'small','No recorded samples','muted');return;}
+ const low=bounds?bounds[0]:0,high=Math.max(low+1,bounds?bounds[1]:0,...valid.map(p=>p[1]));
+ const x=t=>2+96*(t-start)/Math.max(1,end-start),y=v=>30-27*(v-low)/(high-low);
+ const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg');
+ svg.setAttribute('viewBox','0 0 100 32');svg.setAttribute('role','img');svg.setAttribute('aria-label',label+' recorded samples');
+ const segments=[];let line=[],prior=null;
+ for(const [at,v,connect] of points){
+  if(!Number.isFinite(v)||prior!==null&&(at-prior>gap||connect===false)){if(line.length)segments.push(line);line=[];}
+  if(Number.isFinite(v)){line.push([at,v]);prior=at;if(connect===false){segments.push(line);line=[];prior=null;}}else prior=null;
+ }
+ if(line.length)segments.push(line);
+ for(const part of segments){
+  const el=document.createElementNS(ns,part.length===1?'circle':'polyline');
+  if(part.length===1){el.setAttribute('cx',x(part[0][0]));el.setAttribute('cy',y(part[0][1]));el.setAttribute('r','1.5');el.setAttribute('fill','currentColor');}
+  else{el.setAttribute('points',part.map(p=>x(p[0]).toFixed(2)+','+y(p[1]).toFixed(2)).join(' '));el.setAttribute('stroke','currentColor');el.setAttribute('fill','none');el.setAttribute('stroke-width','1.5');el.setAttribute('vector-effect','non-scaling-stroke');}
+  svg.appendChild(el);
+ }
+ host.appendChild(svg);
+ const values=valid.map(p=>p[1]),fmt=n=>Number(n.toFixed(1))+unit;
+ add(host,'small',fmt(Math.min(...values))+' – '+fmt(Math.max(...values)),'muted');
+}
+function previewSeries(data){
+ return {
+  charge:[data.rows.map(r=>[r[0],r[2],true]),'Battery charge','%'],
+  runtime:[data.rows.map(r=>[r[0],r[3],true]),'Runtime',' min'],
+  load:[data.rows.map(r=>[r[0],r[4],true]),'Load','%'],
+  input:[data.rows.map(r=>[r[0],r[5],true]),'Input voltage',' V'],
+  output:[(data.output_voltage||[]).map(r=>[r[0],r[1],true]),'Output voltage',' V'],
+  watts:[(data.power?.points||[]).map(r=>[(r[0]+r[1])/2,r[3],r[9]===true]),'Measured average output power',' W']
+ };
+}
+function paintHistoryPreview(card,data,scales=null){
+ for(const [key,[points,label,unit]] of Object.entries(previewSeries(data))){
+  const host=card.querySelector('[data-mini-metric="'+key+'"]');
+  const bounds=scales?[0,scales[key]]:key==='charge'||key==='load'?[0,100]:null;
+  if(host)miniGraph(host,points,data.start,data.end,Math.max(120,2*data.bucket_seconds),label,unit,bounds);
+  const stats=card.querySelector('[data-compare-stats="'+key+'"]');
+  if(stats){
+   const values=points.filter(p=>Number.isFinite(p[1])).map(p=>p[1]);
+   const fmt=n=>Number(n.toFixed(1))+unit;
+   stats.textContent=values.length?'Last '+fmt(values.at(-1))+' · Min '+fmt(Math.min(...values))+' · Avg '+fmt(values.reduce((a,b)=>a+b,0)/values.length)+' · Max '+fmt(Math.max(...values)):'No recorded samples';
+  }
+ }
+}
+let compareBusy=false,comparePending=false;
+function compareCards(){
+ const grid=document.getElementById('history-compare-grid');if(!grid)return [];
+ const sort=document.getElementById('history-compare-sort').value,loc=document.getElementById('history-compare-location').value,cluster=document.getElementById('history-compare-cluster').value;
+ const cards=Array.from(grid.querySelectorAll('[data-compare-ip]'));
+ const key=c=>sort==='cluster'?JSON.parse(c.dataset.clusters).join(', '):c.dataset[sort];
+ cards.sort((a,b)=>key(a).localeCompare(key(b))||a.dataset.name.localeCompare(b.dataset.name));
+ for(const card of cards){grid.appendChild(card);card.hidden=!!(loc&&card.dataset.location!==loc||cluster&&!JSON.parse(card.dataset.clusters).includes(cluster));}
+ return cards.filter(c=>!c.hidden);
+}
+async function loadComparison(force=false){
+ const area=document.getElementById('history'),range=document.getElementById('history-compare-range');
+ if(!area||area.hidden||!range||document.hidden)return;
+ if(compareBusy){comparePending=true;return;}
+ compareBusy=true;
+ const hours=range.value,status=document.getElementById('history-compare-status'),cards=compareCards(),loaded=[];
+ const scales={charge:100,runtime:1,load:100,input:1,output:1,watts:1};
+ try{
+  status.textContent='Loading recorded samples…';
+  let anchor=null;
+  for(const card of cards){
+   if(area.hidden||range.value!==hours||comparePending||document.hidden)break;
+   const ip=card.dataset.compareIp,key=ip+'|'+hours,cached=historyPreviewCache.get(key);
+   const link=card.querySelector('.history-open');link.href='/pveups-history-view?'+new URLSearchParams({ip,hours});link.textContent=range.selectedOptions[0].textContent;
+   try{
+    let data;
+    if(!force&&cached&&performance.now()-cached.at<60000&&(anchor===null||cached.data.end===anchor))data=cached.data;
+    else{
+     const response=await fetch('/pveups-history-preview?'+new URLSearchParams(anchor===null?{ip,hours}:{ip,hours,end:anchor}),{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(12000)});
+     if(response.redirected||response.status===401){window.location.replace('/login');return;}
+     if(!response.ok)throw Error('History unavailable');
+     data=await response.json();historyPreviewCache.set(key,{at:performance.now(),data});
+    }
+    if(anchor===null)anchor=data.end;
+    if(data.end!==anchor||data.start!==loaded[0]?.[1].start&&loaded.length)throw Error('History window changed');
+    loaded.push([card,data]);
+    for(const [metric,[points]] of Object.entries(previewSeries(data)))for(const point of points)if(Number.isFinite(point[1]))scales[metric]=Math.max(scales[metric],point[1]);
+   }catch{for(const host of card.querySelectorAll('[data-mini-metric]')){host.replaceChildren();add(host,'small','History unavailable · retry','muted');}for(const stat of card.querySelectorAll('[data-compare-stats]'))stat.textContent='—';}
+  }
+  if(!comparePending&&range.value===hours&&!area.hidden){
+   for(const [card,data] of loaded)paintHistoryPreview(card,data,scales);
+   status.textContent=loaded.length+' / '+cards.length+' devices loaded · common scales · last/min/average/max of plotted samples (power: bucket averages).';
+  }
+ }finally{compareBusy=false;if(comparePending){comparePending=false;loadComparison();}}
+}
+for(const id of ['history-compare-range','history-compare-sort','history-compare-location','history-compare-cluster'])document.getElementById(id)?.addEventListener('change',()=>loadComparison());
+document.getElementById('history-compare-refresh')?.addEventListener('click',()=>loadComparison(true));
+document.addEventListener('ups-control-history-open',()=>loadComparison());
+
+async function loadHistoryPreviews(force=false){
+ const area=document.getElementById('ups');
+ if(!area||area.hidden||historyPreviewBusy||document.hidden)return;
+ historyPreviewBusy=true;
+ try{
+  // One bounded authenticated request at a time, never on the dashboard.
+  for(const card of Array.from(area.querySelectorAll('[data-ups-preview][data-history-enabled="yes"]')).slice(0,20)){
+   if(area.hidden||document.hidden)break;
+   const ip=card.dataset.upsPreview,cached=historyPreviewCache.get(ip);
+   if(!force&&cached&&performance.now()-cached.at<60000){paintHistoryPreview(card,cached.data);continue;}
+   try{
+    const response=await fetch('/pveups-history-preview?'+new URLSearchParams({ip,hours:'24'}),{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(12000)});
+    if(response.redirected||response.status===401){window.location.replace('/login');return;}
+    if(!response.ok)throw Error('History unavailable');
+    const data=await response.json();
+    historyPreviewCache.set(ip,{at:performance.now(),data});paintHistoryPreview(card,data);
+   }catch{for(const host of card.querySelectorAll('[data-mini-metric]')){host.replaceChildren();add(host,'small','History unavailable · retry','muted');}}
+  }
+ }finally{historyPreviewBusy=false;}
+}
 function render(d){
  last=d;
  clearTimeout(expiry);
@@ -5521,7 +6018,9 @@ function render(d){
   const b=add(foot,'button','Details','secondary');b.type='button';b.dataset.dialog='details-'+u.ip;
   const row=document.getElementById('row-'+u.ip);
   if(row){for(const [key,v] of [['state',st[0]],['charge',value(r?.charge,'%')],['runtime',value(r?.runtime,' min')],['load',value(m.load,'%')],['watts',Number.isFinite(m.output_watts)&&m.output_watts>=0?value(m.output_watts,' W'):'—'],['input',value(m.input_voltage,' V')],['output',value(m.output_voltage,' V')]]){const cell=row.querySelector('[data-reading="'+key+'"]');if(cell){cell.textContent=v;if(key==='state')cell.className='state '+st[1]}}}
-  for(const [k,v] of Object.entries({state:st[0],charge:value(r?.charge,'%'),runtime:value(r?.runtime,' min'),input:value(m.input_voltage,' V'),output:value(m.output_voltage,' V'),load:value(m.load,'%'),watts:Number.isFinite(m.output_watts)&&m.output_watts>=0?value(m.output_watts,' W'):'—',seconds:value(r?.seconds,' s'),query:fresh?timeText(t.at):'—'}))set('detail-'+u.ip+'-'+k,v);
+  for(const [k,v] of Object.entries({state:st[0],charge:value(r?.charge,'%'),runtime:value(r?.runtime,' min'),input:value(m.input_voltage,' V'),output:value(m.output_voltage,' V'),load:value(m.load,'%'),watts:Number.isFinite(m.output_watts)&&m.output_watts>=0?value(m.output_watts,' W'):'—',seconds:value(r?.seconds,' s'),query:r?timeText(t.at):'—'}))set('detail-'+u.ip+'-'+k,v);
+  const detailState=document.getElementById('detail-'+u.ip+'-state');if(detailState)detailState.className='state '+st[1];
+  for(const [key,v] of [['charge',r?.charge],['load',m.load]]){const meter=document.getElementById('detail-'+u.ip+'-'+key+'-meter');if(meter){meter.hidden=!(Number.isFinite(v)&&v>=0&&v<=100);if(!meter.hidden)meter.value=v;}}
  }
  const alert=document.getElementById('power-alert');
  if(alert){
@@ -5542,7 +6041,7 @@ function render(d){
   set('dashboard-firewall',d.firewall?'Active':'Inactive');
   document.getElementById('dashboard-firewall').className='metric '+(d.firewall?'good':'critical');
   set('dashboard-protection',d.protection?(d.monitor&&d.firewall?(t.incident_storage?.status==='critical'||t.incident_storage?.status==='unknown'?'Storage blocked':!t.incident_storage?'Status unknown':'Enabled'):'Unavailable'):'Off');
-  const protectionText=document.getElementById('dashboard-protection').textContent;set('dashboard-protection-summary',protectionText);set('protection-button-state',protectionText);const pb=document.getElementById('protection-button');if(pb)pb.className='status-action '+(protectionText==='Enabled'?'good':protectionText==='Off'||protectionText==='Status unknown'?'warn':'critical');
+  const protectionText=document.getElementById('dashboard-protection').textContent;set('dashboard-protection-summary',protectionText);set('protection-button-state',protectionText);const pb=document.getElementById('protection-button');if(pb){pb.className='status-action '+(protectionText==='Enabled'?'good':protectionText==='Off'?'critical':'warn');pb.title='Protection: '+protectionText;}
  }
  const storage=t.incident_storage,storageEl=document.getElementById('incident-storage-health');
  if(storageEl){
@@ -5570,7 +6069,18 @@ function render(d){
  const healthValid=d.monitor&&health&&Number.isFinite(healthAge)&&healthAge>=0;
  set('receiver-health',!healthValid?'Receiver checks: awaiting verification':health.ok?'Receiver checks: ready':'Receiver checks: attention');
  set('receiver-health-detail',healthValid?Object.entries(health.nodes||{}).map(([a,v])=>a+': '+v).join(', ')+' · '+timeText(health.at):'No current scheduled verification result.');
- for(const el of document.querySelectorAll('[data-node-status]')){const observed=healthValid?health.nodes?.[el.dataset.nodeStatus]:null;const pinned=el.dataset.enrolled==='yes';const ready=pinned&&el.dataset.receiver==='live'&&(!healthValid||observed==='live');const label=!pinned?'Not connected':ready?'Ready':'Attention';el.textContent=label;el.className='node-status '+(!pinned?'critical':ready?'good':'warn');}
+ const nodeData=new Map((Array.isArray(d.nodes)?d.nodes:[]).map(n=>[n.ip,n]));
+ for(const el of document.querySelectorAll('[data-node-status],[data-map-node]')){
+  const ip=el.dataset.nodeStatus||el.dataset.mapNode,n=nodeData.get(ip);
+  const observed=healthValid?health.nodes?.[ip]:null,pinned=n?n.pinned:el.dataset.enrolled==='yes',stored=n?n.receiver:el.dataset.receiver;
+  const ready=pinned&&stored==='live'&&(!healthValid||observed==='live');
+  const recovered=pinned&&stored!=='live'&&observed==='live';
+  const label=!pinned?'Not connected':ready?'Ready':recovered?'Verification pending':(observed||stored)==='legacy'?'Legacy receiver':'Attention';
+  const tone=!pinned?'muted':ready?'good':'warn';
+  const detail=label+' · Secure receiver verification, not host power'+(healthValid&&observed?' · Checked '+timeText(health.at):' · No current scheduled result')+(recovered?' · Awaiting independent receiver verification.':'');
+  if(el.hasAttribute('data-map-node')){el.setAttribute('class',tone);const title=el.querySelector('title');if(title)title.textContent=detail;}
+  else{el.textContent=label;el.className='node-status '+tone;el.title=detail;}
+ }
  const timing=document.getElementById('deadline-diagnostics');
  if(timing){
   timing.replaceChildren();const info=t.deadline_diagnostics;
@@ -5625,8 +6135,9 @@ function render(d){
   }
   if(!ops.children.length)add(ops,'p','No recent shutdown activity.','muted');
  }
- set('online-count',online+' / '+d.ups.length);set('monitor-mode',d.monitor?'Active':'Stopped');const mb=document.getElementById('monitor-button');if(mb)mb.className='status-action '+(d.monitor?'good':'warn');
- note.textContent=d.monitor?'Poll interval '+d.poll+' s · Dashboard refresh 5 s · Last poll '+(fresh?timeText(t.at):Number.isFinite(age)?'stale / clock anomaly ('+age.toFixed(1)+' s)':'waiting for valid telemetry'):'Monitoring stopped. Start UPS monitoring to see live data.';
+ set('online-count',online+' / '+d.ups.length);set('monitor-mode',d.monitor?'Active':'Stopped');const mb=document.getElementById('monitor-button');if(mb){mb.className='status-action '+(d.monitor?'good':'critical');mb.title=d.monitor?'Monitoring active':'Monitoring stopped';}
+ refreshMs=fresh&&(batteryCount||criticalCount)?2000:5000;
+ note.textContent=d.monitor?'Poll interval '+(t.poll_seconds??d.poll)+' s · Dashboard refresh '+(refreshMs/1000)+' s · Last poll '+(fresh?timeText(t.at):Number.isFinite(age)?'stale / clock anomaly ('+age.toFixed(1)+' s)':'waiting for valid telemetry'):'Monitoring stopped. Start UPS monitoring to see live data.';
 }
 async function refresh(force=false){
  if(refreshPending){
@@ -5646,8 +6157,8 @@ async function refresh(force=false){
   refreshPending=fetch('/pveups-local-telemetry',{signal:AbortSignal.timeout(10000),cache:'no-store',credentials:'same-origin'}).then(async response=>{if(response.status===401){window.location.replace('/login');throw Error('Session expired')}if(!response.ok)throw Error('HTTP '+response.status);return response.json()});
   render(await refreshPending);
   if(force&&refreshStatus)refreshStatus.textContent='Latest monitor readings loaded';
- }catch{if(force&&refreshStatus)refreshStatus.textContent='Refresh failed';if(last)render({...last,telemetry:{}});for(const id of ['dashboard-firewall','dashboard-protection','dashboard-protection-summary','protection-button-state','monitor-mode'])set(id,'Unknown');for(const id of ['monitor-button','protection-button']){const el=document.getElementById(id);if(el)el.className='status-action warn'}for(const el of document.querySelectorAll('[data-node-status]')){if(el.dataset.enrolled==='yes'){el.textContent='Attention';el.className='node-status warn'}}if(note)note.textContent='Live refresh unavailable; retrying. Readings hidden.';set('online-count','—');if(live)for(const card of live.querySelectorAll('.ups-card')){card.className='tile ups-card muted';const state=card.querySelector('.state');if(state)state.textContent='Refresh unavailable — stale';}for(const cell of document.querySelectorAll('[data-reading="state"]')){cell.textContent='Refresh unavailable — stale';cell.className='state muted';}for(const cell of document.querySelectorAll('[id^="detail-"][id$="-state"]'))cell.textContent='Refresh unavailable — stale';}
- finally{refreshPending=null;if(refreshButton)refreshButton.disabled=false;if(live)refreshTimer=setTimeout(refresh,5000);}
+ }catch{if(force&&refreshStatus)refreshStatus.textContent='Refresh failed';if(last)render({...last,telemetry:{}});for(const id of ['dashboard-firewall','dashboard-protection','dashboard-protection-summary','protection-button-state','monitor-mode'])set(id,'Unknown');for(const id of ['monitor-button','protection-button']){const el=document.getElementById(id);if(el)el.className='status-action warn'}for(const el of document.querySelectorAll('[data-node-status],[data-map-node]')){if(el.hasAttribute('data-map-node')){el.setAttribute('class','warn');const title=el.querySelector('title');if(title)title.textContent='Receiver status unavailable';}else if(el.dataset.enrolled==='yes'){el.textContent='Attention';el.className='node-status warn'}}if(note)note.textContent='Live refresh unavailable; retrying. Readings hidden.';set('online-count','—');if(live)for(const card of live.querySelectorAll('.ups-card')){card.className='tile ups-card muted';const state=card.querySelector('.state');if(state)state.textContent='Refresh unavailable — stale';}for(const cell of document.querySelectorAll('[data-reading="state"]')){cell.textContent='Refresh unavailable — stale';cell.className='state muted';}for(const cell of document.querySelectorAll('[id^="detail-"][id$="-state"]'))cell.textContent='Refresh unavailable — stale';}
+ finally{refreshPending=null;if(refreshButton)refreshButton.disabled=false;if(live)refreshTimer=setTimeout(refresh,refreshMs);}
 }
 document.addEventListener('click',e=>{
  const jump=e.target.closest('[data-settings-jump]');
@@ -5659,10 +6170,14 @@ document.addEventListener('click',e=>{
  }
  const b=e.target.closest('#ups-refresh,[data-dialog^="details-"]');
  if(b)refresh(true);
+ if(b?.id==='ups-refresh')loadHistoryPreviews(true);
 });
 const settingsDefault=document.querySelector('[data-settings-jump=network]');if(settingsDefault){for(const tile of document.querySelectorAll('[data-settings-tile]'))tile.hidden=tile.dataset.settingsTile!=='network';settingsDefault.setAttribute('aria-pressed','true');}
 if(live)refresh();
-window.addEventListener('hashchange',()=>{if(!location.hash||['#dashboard','#ups'].includes(location.hash))refresh()});
+document.addEventListener('ups-control-ups-open',()=>loadHistoryPreviews());
+window.addEventListener('hashchange',()=>{if(!location.hash||['#dashboard','#ups'].includes(location.hash))refresh();if(location.hash==='#ups')setTimeout(()=>loadHistoryPreviews(),0)});
+if(document.getElementById('ups')&&!document.getElementById('ups').hidden&&location.hash==='#ups')setTimeout(()=>loadHistoryPreviews(),0);
+if(location.hash==='#history')setTimeout(()=>loadComparison(),0);
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&last)render({...last,telemetry:{}});else if(!document.hidden)refresh()});
 for(const button of document.querySelectorAll('button[data-local-probe]')){
  const form=button.form;if(!form)continue;
@@ -5728,44 +6243,97 @@ controls.hidden=false;render();
 UI_LOG_JS = r"""(function(){
 'use strict';
 const form=document.querySelector('#events form input[name="action"][value="logs"]')?.form;
-const output=document.getElementById('event-log'),status=document.getElementById('event-log-status'),search=document.getElementById('event-search'),level=document.getElementById('event-level');
-const category=document.getElementById('event-category');
+const output=document.getElementById('event-log'),status=document.getElementById('event-log-status'),search=document.getElementById('event-search'),level=document.getElementById('event-level'),raw=document.getElementById('event-raw');
+const category=document.getElementById('event-category'),incidents=document.getElementById('incident-cards'),incidentStatus=document.getElementById('incident-refresh-status');
 if(!form||!output||!status||!search||!level||!category)return;
 let lines=[],loaded=false,busy=false,queued=false;
+function node(parent,tag,text,cls){const el=document.createElement(tag);el.textContent=text;if(cls)el.className=cls;parent.appendChild(el);return el;}
+function parse(line,index){
+ // short-iso has an explicit timestamp and journal prefix. Never infer an
+ // error severity from arbitrary words within a message.
+ const match=line.match(/^(\d{4}-\d\d-\d\dT\S+)\s+(.*)$/);
+ const at=match?Date.parse(match[1]):NaN;
+ let body=match?match[2].replace(/^[^\s]+\s+[^:]+:\s*/,''):line;
+ const source=match?match[2].slice(0,match[2].length-body.length):'';
+ // Python logging includes its own local timestamp without a zone. Keep
+ // the offset-aware journal timestamp for display.
+ body=body.replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3}\s+/,'');
+ const severity=body.match(/^(DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL)\b\s*:?\s*/);
+ const type=severity?severity[1]:'';
+ const kind=['ERROR','CRITICAL'].includes(type)?'error':['WARN','WARNING'].includes(type)?'warning':type==='INFO'?'info':'unknown';
+ const message=severity?body.slice(severity[0].length):body;
+ const routine=kind==='info'&&/^UPS\s+\d{1,3}(?:\.\d{1,3}){3}\s+\{/.test(message)&&message.includes("'battery_status'")&&message.includes("'runtime'")&&message.includes("'source'");
+ return {line,at,type,kind,message,routine,index,source};
+}
+function localTime(at){return Number.isFinite(at)?new Date(at).toLocaleString():'Time not recorded';}
+function localize(){for(const el of document.querySelectorAll('[data-incident-epoch]')){const at=Number(el.dataset.incidentEpoch);if(Number.isFinite(at))el.textContent=localTime(at*1000);}}
 function filter(){
  if(!loaded)return;
- const q=search.value.toLowerCase(),l=level.value;
- const matches=lines.filter(line=>{
-  const match=line.match(/\b(DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL)\b/);
-  const type=match?match[1]:'';
-  if(!document.getElementById('event-routine')?.checked&&type==='INFO'&&/\bINFO\s+UPS\s+\d{1,3}(?:\.\d{1,3}){3}\s+\{/.test(line)&&line.includes("'battery_status'")&&line.includes("'runtime'")&&line.includes("'source'"))return false;
-  return line.toLowerCase().includes(q)&&(l==='all'||(l==='warning'&&['WARN','WARNING'].includes(type))||(l==='error'&&['ERROR','CRITICAL'].includes(type))||(l==='info'&&type==='INFO'));
- });
- output.textContent=matches.join('\n')||'No matching log lines.';
- status.textContent=matches.length+' / '+lines.length+' log lines · newest first · routine readings hidden unless selected';
+ const q=search.value.toLowerCase(),l=level.value,showRoutine=document.getElementById('event-routine')?.checked;
+ const visible=lines.map(parse).filter(r=>(showRoutine||!r.routine)&&r.line.toLowerCase().includes(q));
+ for(const kind of ['all','error','warning','info','unknown']){
+  const el=document.getElementById('event-count-'+kind);if(el)el.textContent=String(kind==='all'?visible.length:visible.filter(r=>r.kind===kind).length);
+ }
+ for(const b of document.querySelectorAll('[data-event-level]'))b.setAttribute('aria-pressed',String(b.dataset.eventLevel===l));
+ const matches=visible.filter(r=>l==='all'||r.kind===l);
+ const groups=[];
+ for(const r of matches){
+  const prior=groups.at(-1);
+  if(prior&&prior.entries.at(-1).index+1===r.index&&prior.source===r.source&&prior.kind===r.kind&&prior.message===r.message&&prior.type===r.type){prior.entries.push(r);continue;}
+  groups.push({...r,entries:[r]});
+ }
+ output.replaceChildren();
+ for(const group of groups){
+  const row=node(output,'article','','event-row'),meta=node(row,'div',''),main=node(row,'div','');
+  node(meta,'span',group.type||'Unclassified','state '+({error:'critical',warning:'warn',info:'good',unknown:'muted'}[group.kind]));
+  node(meta,'small',localTime(group.at));
+  node(main,'h3',group.message||'(Empty message)');
+  if(group.entries.length>1)node(main,'small',group.entries.length+' matching entries · oldest '+localTime(group.entries.at(-1).at));
+  const detail=node(main,'details','');node(detail,'summary','Recorded log '+(group.entries.length>1?'entries':'entry'));node(detail,'pre',group.entries.map(r=>r.line).join('\n'));
+ }
+ if(!groups.length)node(output,'p','No matching events.','muted');
+ status.textContent=matches.length+' / '+lines.length+' log lines · '+groups.length+' displayed groups · newest first · routine readings hidden unless selected';
+}
+async function refreshIncidents(){
+ if(!incidents)return;
+ if(incidentStatus)incidentStatus.textContent='Refreshing…';
+ try{
+  const res=await fetch('/pveups-incident-summary',{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(15000)});
+  if(res.redirected||res.status===401){window.location.replace('/login');return;}
+  if(!res.ok)throw Error('unavailable');
+  const incoming=new DOMParser().parseFromString(await res.text(),'text/html');
+  incidents.replaceChildren(...Array.from(incoming.body.childNodes));localize();
+  if(incidentStatus)incidentStatus.textContent='Latest recorded evidence';
+ }catch{if(incidentStatus)incidentStatus.textContent='Refresh unavailable · showing previous evidence';}
 }
 search.addEventListener('input',filter);level.addEventListener('change',filter);document.getElementById('event-routine')?.addEventListener('change',filter);
-async function load(){
+for(const b of document.querySelectorAll('[data-event-level]'))b.addEventListener('click',()=>{level.value=b.dataset.eventLevel;filter();});
+document.addEventListener('click',async e=>{
+ const b=e.target.closest('[data-event-copy]');if(!b)return;
+ const el=document.getElementById(b.dataset.eventCopy);if(!el)return;
+ try{await navigator.clipboard.writeText(el.textContent);b.textContent='Copied';}catch{b.textContent='Copy unavailable — select text';}
+});
+async function load(refresh=false){
  if(busy){queued=true;return;}
  const selected=category.value;
  const button=form.querySelector('button');busy=true;button.disabled=true;status.textContent='Loading logs…';
- output.textContent='Loading '+category.options[category.selectedIndex].text+'…';
  try{
   const body=new URLSearchParams(new FormData(form));body.set('category',selected);
-  const res=await fetch('/logs',{method:'POST',body,credentials:'same-origin',cache:'no-store'});
+  const res=await fetch('/logs',{method:'POST',body,credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(15000)});
   if(res.status===401){window.location.replace('/login');return;}
   const text=await res.text();
   if(!res.ok){status.textContent='Log request failed (HTTP '+res.status+'). '+text;return;}
   if(category.value!==selected)return;
-  lines=text.trim()?text.trimEnd().split('\n').reverse():[];loaded=true;filter();output.scrollTop=0;
+  lines=text.trim()?text.trimEnd().split('\n').reverse():[];loaded=true;if(raw)raw.textContent=text||'No logs recorded.';filter();output.scrollTop=0;
+  if(refresh)await refreshIncidents();
  }catch{status.textContent='Could not load logs. Retry.';}
  finally{busy=false;button.disabled=false;if(queued){queued=false;load();}}
 }
-form.addEventListener('submit',e=>{e.preventDefault();load();});
+form.addEventListener('submit',e=>{e.preventDefault();load(true);});
 category.addEventListener('change',()=>{loaded=false;lines=[];load();});
-document.addEventListener('ups-control-events-open',load);
-document.addEventListener('click',e=>{if(e.target.closest('nav a[data-nav="events"]')&&location.hash==='#events')load();});
-if(!document.getElementById('events').hidden)load();
+document.addEventListener('ups-control-events-open',()=>{localize();load(true);});
+localize();
+if(!document.getElementById('events').hidden)load(true);
 })();"""
 UI_LAYOUT_JS = r"""(function(){
 'use strict';
@@ -5824,11 +6392,51 @@ function route(){
  window.scrollTo(0,0);
  try{sessionStorage.setItem('pveups-page',target)}catch{}
  if(page==='events')document.dispatchEvent(new Event('ups-control-events-open'));
+ if(page==='ups')document.dispatchEvent(new Event('ups-control-ups-open'));
+ if(page==='history')document.dispatchEvent(new Event('ups-control-history-open'));
 }
 window.addEventListener('hashchange',route);route();
 const dismiss=document.getElementById('ui-dismiss-result');if(dismiss)dismiss.addEventListener('click',()=>{const result=document.getElementById('ui-action-result');if(result)result.remove();});
 const modal=document.getElementById('ui-dialog'),slot=document.getElementById('ui-dialog-slot'),title=document.getElementById('ui-dialog-title');
+document.querySelector('[data-protection-toggle]')?.addEventListener('click',()=>{
+ const review=document.querySelector('#policy [data-dialog=protection-review]');
+ if(review){review.click();return;}
+ const enable=document.querySelector('#policy input[name=action][value=enable_protection]')?.form;
+ if(enable)enable.requestSubmit();
+});
 let moved=null,placeholder=null,trigger=null;
+let ghChecking=false;
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function refreshGithub(form=null){
+ if(ghChecking)return;
+ ghChecking=true;
+ let card=document.querySelector('#software-update [data-gh-state]');
+ try{
+  if(form){
+   if(!card)return;
+   for(const button of card.querySelectorAll('button'))button.disabled=true;
+   const message=card.querySelector('[data-gh-message]');if(message)message.textContent='Checking approved release…';
+   const response=await fetch('/action',{method:'POST',credentials:'same-origin',headers:{'Accept':'text/plain'},body:new URLSearchParams(new FormData(form)),signal:AbortSignal.timeout(15000)});
+   if(!response.ok)throw Error(await response.text());
+  }
+  for(let i=0;i<60;i++){
+   if(!modal?.open||moved?.id!=='software-update')return;
+   const response=await fetch('/pveups-update-status',{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(5000)});
+   if(response.redirected){window.location.replace('/login');return;}
+   if(response.ok){
+    const incoming=new DOMParser().parseFromString(await response.text(),'text/html').querySelector('[data-gh-state]');
+    card=document.querySelector('#software-update [data-gh-state]');
+    if(!incoming||!card)throw Error('Update status unavailable');
+    card.replaceWith(incoming);card=incoming;
+    if(!['queued','checking','installing'].includes(card.dataset.ghState))return;
+   }
+   await pause(2000);
+  }
+  throw Error('Check still pending. Reopen Update to review its status.');
+ }catch(error){card=document.querySelector('#software-update [data-gh-state]');if(card){const message=card.querySelector('[data-gh-message]');if(message)message.textContent=error.message||'Update check unavailable';}}
+ finally{ghChecking=false;if(card)for(const button of card.querySelectorAll('button'))button.disabled=false;}
+}
+document.addEventListener('submit',e=>{if(e.target.matches('form[data-gh-check]')&&modal?.open){e.preventDefault();refreshGithub(e.target);}});
 function close(){if(!modal)return;if(modal.open)modal.close();restore();}
 function restore(){if(moved&&placeholder){placeholder.replaceWith(moved);moved.open=false;for(const input of moved.querySelectorAll('input[type=password]'))input.value='';for(const result of moved.querySelectorAll('.local-probe-result')){result.textContent='';result.hidden=true;}}moved=null;placeholder=null;slot.replaceChildren();if(trigger&&trigger.isConnected)trigger.focus();trigger=null}
 if(modal){modal.addEventListener('close',restore);document.getElementById('ui-dialog-close').addEventListener('click',close);}
@@ -5847,6 +6455,7 @@ document.addEventListener('click',e=>{
  e.preventDefault();
  if(modal.open)return;
  placeholder=document.createComment('dialog position');d.before(placeholder);moved=d;trigger=b;title.textContent=d.querySelector('summary').textContent;slot.appendChild(d);d.open=true;modal.showModal();
+ if(d.id==='software-update'){const card=d.querySelector('[data-gh-state]');if(card){const form=card.querySelector('form[data-gh-check]');if(form)refreshGithub(form);else if(['queued','checking','installing'].includes(card.dataset.ghState))refreshGithub();}}
 });
 // Reopen the same dialog after a successful update POST/refresh. The
 // marker is only a presentation preference and never authorizes an action.
@@ -6373,6 +6982,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send("Password change required", 403)
         if path == "/ui-theme-update-status" and self.path == path:
             return self.send(json.dumps(ui_update_status()), json_body=True)
+        if path == "/pveups-update-status" and self.path == path:
+            try:
+                state = ui_rpc("github_update_status", {})
+                return self.send(github_update_panel(csrf, state))
+            except (ValueError, OSError, KeyError):
+                return self.send("Update status temporarily unavailable", 503, plain=True)
+        if path == "/pveups-history-preview":
+            try:
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=3, strict_parsing=True, keep_blank_values=True)
+                if set(query) not in ({"ip","hours"},{"ip","hours","end"}) or len(query.get("end",[""]))!=1 or len(query["hours"]) != 1 or query["hours"][0] not in {"1","6","24","168","336"} or len(query["ip"]) != 1:
+                    return self.send("Invalid history preview", 400, plain=True)
+                address = addr(query["ip"][0])
+                data = checked_history(ui_rpc("history", {k:v[0] for k,v in query.items()}), address)
+                return self.send(json.dumps(data, allow_nan=False), json_body=True)
+            except (ValueError, OSError, KeyError, TypeError):
+                return self.send("History preview unavailable", 503, plain=True)
         if path in ("/pveups-history", "/pveups-history-view", "/pveups-history-events"):
             try:
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=3, strict_parsing=True)
@@ -6399,6 +7024,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if path == "/pveups-history":
                     return self.send("History unavailable or request invalid", 503, plain=True)
                 return self.send(history_workspace('<div class="toolbar"><h1>UPS history</h1><a href="/#history">Back to history</a></div><section class="history-empty"><h2>History temporarily unavailable</h2><p>The selected history could not be loaded. Check that the UPS is configured and history recording is enabled, then retry from History.</p><a href="/#history">Choose a UPS or time range</a></section>',"UPS history",csrf),503)
+        if path == "/pveups-incident-summary" and self.path == path:
+            try:
+                return self.send(incident_cards(ui_rpc("incident_summary", {})))
+            except (ValueError, OSError, KeyError, TypeError):
+                return self.send("Incident summary unavailable", 503, plain=True)
         if path == "/pveups-incident-view":
             try:
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=1, strict_parsing=True)
@@ -6506,7 +7136,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     str(e) if isinstance(e, ValueError) else "Local maintenance service unavailable."
                 )
                 return self.send(message, 422, plain=True)
-        if action in (
+        release_lookup = action == "github_update" and f.get("operation") == "check"
+        if release_lookup:
+            # Match only the check-only contract. Reject malformed requests
+            # before the worker can receive them; never classify install as check.
+            if set(f) != {"operation", "revision"}:
+                return self.send("Invalid update check fields.", 400, plain=True)
+            if not self.server.release_checks.attempt(self.client_address[0]):
+                return self.send("Update checks rate limited. Retry in one minute.", 429, plain=True)
+        elif action in (
             "manual_shutdown",
             "enable_protection",
             "disable_protection",
@@ -6528,6 +7166,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 name = "pveups-enroll-" + str(ipaddress.IPv4Address(result["ip"])) + ".sh"
                 return self.send(result["script"], attachment=name)
             result = ui_rpc(action, f)
+            if action == "github_update" and f.get("operation") == "check" and self.headers.get("Accept") == "text/plain":
+                return self.send(str(result), plain=True)
             if action == "password":
                 self.server.sessions.clear()
                 return self.send(login_page("Password updated. Sign in again."), cookie=self.cookie(""))
@@ -6543,11 +7183,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             )
             if initial:
                 return self.send(initial_password_page(csrf, message), 422)
+            if action == "github_update" and f.get("operation") == "check" and self.headers.get("Accept") == "text/plain":
+                return self.send(message, 422, plain=True)
             if action == "manual_shutdown":
                 message += " Check the host independently before sending another request."
                 key=self.server.sessions.remember_manual_result(token,self.ui_result_page,message,True)
                 return self.send("",303,location="/manual-result?id="+key)
             return self.render_dashboard(csrf, message, True)
+
+
+def receiver_recovery_loop():
+    # Independent of browser sessions. Only a fixed, parameterless broker RPC.
+    while True:
+        time.sleep(60)
+        try:
+            rpc("recover_receivers", timeout=115)
+        except (OSError, ValueError, RuntimeError):
+            continue
 
 
 def serve():
@@ -6557,6 +7209,7 @@ def serve():
     ctx.load_cert_chain(WCFG / "tls.crt", WCFG / "tls.key")
     with Server((s["bind"], PORT), Handler, ctx, s) as server:
         server.live_settings = True
+        threading.Thread(target=receiver_recovery_loop, daemon=True).start()
         server.serve_forever()
 
 

@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.9 — candidate (publication pending)
+
+- Replace the UPS inventory table with responsive measurement tiles, 24-hour recorded history previews, configured cluster/node assignments, and grouped UPS details. Retain actual output voltage in a separate rollback-compatible table, with missing legacy samples shown as gaps. Add wide history comparison rows, shared duration/scales and filters.
+- Redesign events and recorded incidents with severity counters, duplicate grouping, local timestamp display, per-node delivery evidence and collapsed technical records.
+- Persist recovered verification automatically through a fresh restricted probe and a revision check under the broker lock. Keep SSH identities, assignments and protection unchanged.
+- Check the production channel on dialog open. Require administrator installation authorization and restore prior protection only after a successful upgrade and fresh controller, power, incident, policy and receiver checks. Rollback remains disarmed.
+- Require the administrator password for disarming. Keep one-click protection enable subject to CSRF, revision and readiness checks.
+- Accelerate polling on battery and retain the configured policy clock. Align comparison graphs to a common endpoint. Parse journal timestamps without guessing severity or grouping nonconsecutive messages.
+- Restore post-update receiver verification with the restricted monitor account; add batch refresh and current node evidence in the dashboard.
+- Illuminate dependency nodes independently; align dashboard tiles and simplify status controls.
+
 ## 1.0.8 — candidate (publication pending)
 
 - Separate the full application update guard from the v1.0.5 theme-only guard; retain all maintenance and firewall checks.

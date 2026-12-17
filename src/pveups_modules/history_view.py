@@ -43,6 +43,16 @@ def checked_history(data, address):
                 or diag["estimated_days"] is not None and (type(diag["estimated_days"]) not in (int,float) or not 0<=diag["estimated_days"]<=250000)):
             raise ValueError("Invalid history diagnostics.")
         result["diagnostics"]=diag
+    if "output_voltage" in data:
+        voltage = data["output_voltage"]
+        if not isinstance(voltage,list) or len(voltage)!=len(clean):
+            raise ValueError("Invalid output voltage history.")
+        for row,point in zip(clean,voltage):
+            if (not isinstance(point,list) or len(point)!=2 or type(point[0]) is not int
+                    or point[0]!=row[0] or point[1] is not None and
+                    (type(point[1]) is not int or not 0<=point[1]<=1000 or row[1]=="unknown")):
+                raise ValueError("Invalid output voltage sample.")
+        result["output_voltage"]=voltage
     if "power" in data:
         result["power"] = checked_power_history(data["power"],start,end)
     return result

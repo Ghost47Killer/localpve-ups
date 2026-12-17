@@ -59,7 +59,7 @@ def runtime_sleep(seconds):
 # END MODULE runtime_clock.py
 
 
-VERSION = "1.0.8"
+VERSION = "1.0.9"
 APP = Path("/usr/local/libexec/pveups.py")
 CFG = Path("/etc/pveups")
 STATE = Path("/var/lib/pveups")
@@ -5889,9 +5889,18 @@ def health_snapshot(config, verify, cluster_check, targets, parallel, now):
 # END MODULE health.py
 
 
+def verify_scheduled_receiver(n):
+    status = verify_node(n)
+    if n.get("hostkey") and status == "unverified":
+        # Bounded retry on the maintenance executor, never the shutdown loop.
+        runtime_sleep(2)
+        status = verify_node(n)
+    return status
+
+
 def scheduled_health(config):
     try:
-        data = health_snapshot(config, verify_node, cluster_preflight, protection_targets(config), parallel, runtime_wall)
+        data = health_snapshot(config, verify_scheduled_receiver, cluster_preflight, protection_targets(config), parallel, runtime_wall)
         save_state(data, "health.json")
     except Exception:
         LOG.warning("Scheduled receiver health check failed")
@@ -6187,6 +6196,19 @@ def history_power_fields(row, metrics, context):
     return watts, observed, session
 
 
+def history_voltage_fields(row, metrics, context):
+    # Only fresh independently observed electrical telemetry is retained.
+    if row[2] == "unknown" or not isinstance(metrics, dict) or context is None:
+        return (None, None, None)
+    observed, session = context
+    voltage = metrics.get("output_voltage")
+    if (type(voltage) is not int or not 0 <= voltage <= 1000
+            or type(observed) is not int or not 0 <= row[0] - observed <= 90
+            or not isinstance(session, str) or not re.fullmatch(r"[0-9a-f]{32}", session)):
+        return (None, None, None)
+    return voltage, observed, session
+
+
 def history_power_stream(rows, start, end, deadline):
     """Deduplicate reused metric snapshots; break missing/session intervals."""
     last, prior_value, prior_session = -1, None, None
@@ -6272,6 +6294,15 @@ class HistoryStore:
                 BEGIN DELETE FROM power_samples WHERE address=OLD.address AND at=OLD.at; END""")
             self.db.execute("""CREATE TRIGGER IF NOT EXISTS power_samples_update AFTER UPDATE ON samples
                 BEGIN DELETE FROM power_samples WHERE address=OLD.address AND at=OLD.at; END""")
+            self.db.execute("""CREATE TABLE IF NOT EXISTS voltage_samples (
+                address TEXT NOT NULL, at INTEGER NOT NULL, voltage INTEGER NOT NULL
+                CHECK(voltage>=0 AND voltage<=1000), observed INTEGER NOT NULL,
+                session TEXT NOT NULL, PRIMARY KEY(address,at)) WITHOUT ROWID""")
+            # Separate triggers survive rollback to the old seven-column writer.
+            self.db.execute("""CREATE TRIGGER IF NOT EXISTS voltage_samples_delete AFTER DELETE ON samples
+                BEGIN DELETE FROM voltage_samples WHERE address=OLD.address AND at=OLD.at; END""")
+            self.db.execute("""CREATE TRIGGER IF NOT EXISTS voltage_samples_update AFTER UPDATE ON samples
+                BEGIN DELETE FROM voltage_samples WHERE address=OLD.address AND at=OLD.at; END""")
             self.db.execute("""CREATE TABLE IF NOT EXISTS history_count (
                 id INTEGER PRIMARY KEY CHECK(id=1),
                 rows INTEGER NOT NULL CHECK(rows>=0))""")
@@ -6301,19 +6332,29 @@ class HistoryStore:
                     load=excluded.load,voltage=excluded.voltage""", (row[:7] for row in batch))
                 # Last entry wins within a batch, including a missing value.
                 electrical={}
+                voltage={}
                 for row in batch:
-                    if len(row) not in (7,10):
+                    if len(row) not in (7,10,13):
                         raise ValueError("Invalid history sample.")
                     key=(row[1],row[0])
-                    if len(row)==10 and row[7] is not None:
-                        electrical[key]=(*key,*row[7:])
+                    if len(row)>=10 and row[7] is not None:
+                        electrical[key]=(*key,*row[7:10])
                     else:
                         electrical.pop(key,None)
+                    if len(row)==13 and row[10] is not None:
+                        reading, observed, session = row[10:13]
+                        if history_voltage_fields(row, {"output_voltage":reading}, (observed,session)) != (reading,observed,session):
+                            raise ValueError("Invalid output voltage sample.")
+                        voltage[key]=(*key,reading,observed,session)
+                    else:
+                        voltage.pop(key,None)
                 self.db.executemany("INSERT INTO power_samples VALUES (?,?,?,?,?)",
                                     electrical.values())
+                self.db.executemany("INSERT INTO voltage_samples VALUES (?,?,?,?,?)",
+                                    voltage.values())
             self.db.execute("DELETE FROM samples WHERE at < ?", (int(now)-retention*86400,))
-            # At 20 UPS and the minimum five-second poll, even a transition on
-            # every poll fits a 14-day window (4,838,420 inclusive samples).
+            # At 20 UPS and the 4.25-second battery poll, even a transition on
+            # every poll fits a 14-day window (under 5.7 million samples).
             # The database and row bounds remain independent safety limits.
             count = self.db.execute("SELECT rows FROM history_count WHERE id=1").fetchone()
             if count is None or type(count[0]) is not int or count[0] < 0:
@@ -6380,6 +6421,21 @@ def history_read(path, address, hours, now, retention=None, dropped=None):
             total_rows=total,max_rows=HISTORY_MAX_ROWS,oldest=oldest,newest=newest,
             address_oldest=first,address_newest=last,estimated_days=estimate,
             configured_days=retention,dropped_session=dropped))
+        # Aligned with selected actual samples; old/unavailable values remain
+        # null. Avoid modifying the legacy CSV or six-column history contract.
+        try:
+            if rows and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='voltage_samples'").fetchone():
+                stamps = [row[0] for row in rows]
+                placeholders = ",".join("?" for _ in stamps)
+                records = db.execute("SELECT at,voltage,observed,session FROM voltage_samples WHERE address=? AND at IN (" + placeholders + ")", (address,*stamps)).fetchall()
+                values = {at: voltage for at,voltage,observed,session in records
+                          if type(voltage) is int and 0<=voltage<=1000
+                          and type(observed) is int and 0<=at-observed<=90
+                          and isinstance(session,str) and re.fullmatch(r"[0-9a-f]{32}",session)}
+                if values:
+                    result["output_voltage"] = [[row[0],values.get(row[0]) if row[1]!="unknown" else None] for row in rows]
+        except (sqlite3.Error, ValueError):
+            pass
         # Optional electrical work is isolated from ordinary retained history.
         try:
             power = history_power_read(db,address,start,end)
@@ -6448,7 +6504,8 @@ class HistoryWriter:
             row = history_sample(address, reading, stamp, self.validate, metrics.get(address))
             previous = self.last.get(address)
             if not previous or row[0]-previous[0] >= HISTORY_INTERVAL or row[2] != previous[1] or row[0] < previous[0]:
-                rows.append(row + history_power_fields(row,metrics.get(address),power_context))
+                rows.append(row + history_power_fields(row,metrics.get(address),power_context)
+                            + history_voltage_fields(row,metrics.get(address),power_context))
                 pending[address] = (row[0], row[2])
         if not rows:
             return
@@ -6498,6 +6555,29 @@ class HistoryWriter:
 # END MODULE history.py
 
 
+def polling_period(normal, readings, accelerated):
+    # A lost feed cannot establish utility recovery. Keep the configured
+    # policy clock and deadline inputs unchanged, including on mixed feeds.
+    if any(r and r.get("source") == 5 for _, r in readings):
+        accelerated = True
+    elif readings and all(utility_reading(r) for _, r in readings):
+        accelerated = False
+    return (min(4.25, normal) if accelerated else normal), accelerated
+
+
+def update_incidents_clear(config):
+    state = read_state()
+    if state["sent"] is not None or state.get("battery_cutoffs"):
+        return False
+    for scope in [state, *state.get("node_scopes", {}).values(), *state.get("cluster_scopes", {}).values()]:
+        if scope.get("sent") or any(h.get("confirmed") or h.get("last_battery") is not None
+                                    for h in scope.get("history", {}).values()):
+            return False
+    return (not coordinator_busy_scopes(config)
+            and not any(coordinator_blocked(n) for n in config["nodes"])
+            and not any(pending_ids(mode) for mode in ("manual", "automatic")))
+
+
 def monitor_loop(c, armed):
     import secrets
     epoch = secrets.token_hex(16)
@@ -6515,6 +6595,7 @@ def monitor_loop(c, armed):
     health_executor = cf.ThreadPoolExecutor(max_workers=1)
     health_future = None
     health_due = 0
+    accelerated = False
     health_revision = None
     reserve_future = None
     reserve_due = 0
@@ -6548,8 +6629,9 @@ def monitor_loop(c, armed):
             sample_completed = runtime_monotonic()
             now = runtime_wall()
             release_incident_reserve(c["nodes"])
+            period, accelerated = polling_period(c["poll"], readings, accelerated)
             save_state(
-                {"generation": c.get("generation"), "at": now, "readings": dict(readings),
+                {"generation": c.get("generation"), "at": now, "readings": dict(readings), "poll_seconds": period,
                  "sample_started": sample_started, "sample_completed": sample_completed, "boot_id": coordinator_boot()}, "telemetry.json"
             )
             for address, r in readings:
@@ -6629,7 +6711,7 @@ def monitor_loop(c, armed):
                     health_due = runtime_monotonic() + interval
             except (OSError, ValueError, KeyError, TypeError):
                 LOG.warning("Scheduled health configuration unavailable")
-            runtime_sleep(max(0, c["poll"] - (runtime_monotonic() - start)))
+            runtime_sleep(max(0, period - (runtime_monotonic() - start)))
     finally:
         if history_writer is not None and not history_writer.close():
             LOG.warning("Optional history writer did not drain before monitor exit.")
@@ -7586,6 +7668,17 @@ def main():
         say(json.dumps(parallel(protection_targets(d), verify_node)))
     elif cmd == "web-test-ups":
         web_test_ups(args[0])
+    elif cmd == "web-update-safety":
+        if args or os.getuid() != pwd.getpwnam(MON).pw_uid:
+            fail("Run update diagnostics as the isolated monitor account.")
+        config = load()
+        samples = parallel(config["ups"], read_ups)
+        if not all(utility_reading(r) and r["battery_status"] == 2 for r in samples):
+            say("power")
+        elif not update_incidents_clear(config):
+            say("incident")
+        else:
+            say("ready")
     elif cmd == "web-test-all-ups":
         local_test_all_ups()
     elif cmd == "discover-ups-drivers":
@@ -7603,6 +7696,17 @@ def main():
         if len(raw) > 8192:
             fail("UPS probe too large.")
         local_probe_ups(json.loads(raw))
+    elif cmd == "web-test-all-nodes":
+        if args or os.getuid() != pwd.getpwnam(MON).pw_uid:
+            fail("Run receiver diagnostics as the isolated monitor account.")
+        nodes = load()["nodes"]
+        statuses = parallel(nodes, verify_node)
+        retry = [i for i, n in enumerate(nodes) if n.get("hostkey") and statuses[i] == "unverified"]
+        if retry:
+            runtime_sleep(2)
+            for i, status in zip(retry, parallel([nodes[i] for i in retry], verify_node)):
+                statuses[i] = status
+        say(json.dumps({n["ip"]: status for n, status in zip(nodes, statuses)}))
     elif cmd == "web-test-node":
         web_test_node(args[0])
     elif cmd in ("web-history","web-history-events"):
@@ -7623,7 +7727,11 @@ def main():
                         dropped=status["dropped_session"]
                 except (OSError,ValueError,TypeError,KeyError):
                     pass
-                result=history_read(STATE / "history.sqlite3", address, int(args[1]), runtime_wall(),
+                now = runtime_wall()
+                end = int(args[2]) if len(args) == 3 else int(now)
+                if len(args) not in (2,3) or not 0 <= now-end <= 300:
+                    fail("Invalid history anchor.")
+                result=history_read(STATE / "history.sqlite3", address, int(args[1]), end,
                                     retention=d["history_days"],dropped=dropped)
             say(json.dumps(result))
         except sqlite3.Error:

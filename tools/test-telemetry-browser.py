@@ -27,9 +27,25 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
             ns['CORE']=SimpleNamespace(**runpy.run_path('src/pveups.py'))
         mode={'age':2,'failure':False,'running':True,'missing':False}
         calls=[]
+        anchors=[]
         def rpc(action,fields=None):
             calls.append(action)
             if action=='status': return status
+            if production and action=='github_update':
+                assert fields==dict(operation='check',revision='revision'),fields
+                status['github_update']=dict(state='current')
+                return 'Checked approved release'
+            if production and action=='github_update_status':
+                assert not fields,fields
+                return dict(github_update=status['github_update'],revision='revision',protection=status.get('protection',False))
+            if production and action=='enable_protection':
+                assert fields==dict(revision='revision',confirm='yes'),fields
+                status['protection']=True
+                return 'SYNTHETIC — enabled'
+            if production and action=='disable_protection':
+                assert fields==dict(revision='revision',current='test password 12345'),fields
+                status['protection']=False
+                return 'SYNTHETIC — disabled'
             if production and action=='save_assignments':
                 assert fields['revision']=='revision',fields
                 assert json.loads(fields['assignments'])==[['192.0.2.20','','selected',[address]]],fields
@@ -43,18 +59,27 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                 assert fields in (dict(ip='192.0.2.20',revision='revision',review='yes',confirm='yes'),dict(ip='cluster:fixture',revision='revision',review='yes',confirm='yes'))
                 return 'SYNTHETIC — ACCEPTED'
             if production and action=='history':
-                assert fields==dict(ip=address,hours='24'),fields
-                return dict(address=address,start=0,end=360,bucket_seconds=60,rows=[
+                assert fields['ip'] in {u['ip'] for u in status['ups']} and fields['hours'] in ('24','6'),fields
+                anchors.append(fields.get('end'))
+                return dict(address=fields['ip'],start=0,end=360,bucket_seconds=60,rows=[
                     [1,'utility',100,55,11,119],[60,'battery',80,40,11,0],
-                    [120,'unknown',None,None,None,None],[180,'battery',40,20,11,0]])
+                    [120,'unknown',None,None,None,None],[180,'battery',40,20,11,0]],
+                    output_voltage=[[1,119],[60,118],[120,None],[180,117]])
             if production and action=='topology_simulation':
                 assert fields['feed0_'+address]=='utility',fields
                 assert fields['feed1_'+address]=='battery',fields
                 assert fields['feed2_'+address]=='utility',fields
                 return 'SYNTHETIC — planned shutdown only'
+            if production and action=='incident_summary':
+                assert not fields,fields
+                return dict(incident=json.dumps(dict(current=None,history=[dict(incident_id='a'*32,at=1700000000,reasons=['192.0.2.20 via 192.0.2.10 low battery'],delivery={'192.0.2.20':dict(state='accepted',attempt=1,result='SENT — ACCEPTED')})])),nodes=status['nodes'])
             if production and action=='logs':
                 assert fields['category'] in ('monitor','shutdown','web','firewall','all')
-                return 'INFO Fixture '+fields['category']+' log'
+                prefix='2026-12-16T10:00:00+0000 controller python3[21]: 2026-12-16 10:00:00,123 '
+                return '\n'.join(prefix+line for line in [
+                    'INFO Fixture '+fields['category']+' log','WARNING Fixture repeated','WARNING Fixture repeated',
+                    "INFO UPS 192.0.2.10 {'battery_status': 2, 'runtime': 60, 'source': 3}",
+                    'Unclassified error text','INFO Fixture '+fields['category']+' log'])
             if production and action=='save_ups':
                 assert fields['probe']=='yes' and fields['port']=='161'
                 return 'Read-only probe complete'
@@ -93,6 +118,8 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                     if production:
                         assert page.request.get(origin+'/pveups-history?ip='+address+'&hours=24',max_redirects=0).status==303
                         assert 'history' not in calls
+                        assert page.request.get(origin+'/pveups-history-preview?ip='+address+'&hours=24',max_redirects=0).status==303
+                        assert 'history' not in calls
                         assert page.request.get(origin+'/history.js').status==401
                     page.locator('input[name=username]').fill('admin')
                     page.locator('input[name=password]').fill('test password 12345')
@@ -107,6 +134,14 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(page.locator('header')).not_to_contain_text('LAB')
                         page.locator('nav a[data-nav=ups]').click()
                         expect(page.locator('#ups-refresh')).to_be_visible()
+                        ups_card=page.locator('#ups .ups-management-card')
+                        expect(ups_card).to_have_count(1)
+                        expect(ups_card).to_contain_text('Fixture PVE')
+                        expect(ups_card).to_contain_text('Configured UPS dependencies')
+                        expect(ups_card.locator('[data-mini-metric="charge"] svg')).to_be_visible(timeout=15000)
+                        expect(ups_card.locator('[data-mini-metric="charge"] svg polyline')).to_have_count(1)
+                        expect(ups_card.locator('[data-mini-metric="watts"]')).to_contain_text('No recorded samples')
+                        expect(ups_card.locator('[data-mini-metric="output"] svg polyline')).to_have_count(1)
                         before=calls.count('telemetry')
                         page.locator('#ups-refresh').click()
                         expect(page.locator('#ups-refresh-status')).to_contain_text('Latest monitor readings loaded')
@@ -114,14 +149,49 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         with page.expect_response(lambda res: '/pveups-local-telemetry' in res.url):
                             page.locator('#ups').get_by_role('button',name='Details').click()
                         expect(page.locator('#ui-dialog')).to_be_visible()
+                        expect(page.locator('#ui-dialog .ups-detail-stats')).to_be_visible()
+                        expect(page.locator('#ui-dialog .ups-detail-stat')).to_have_count(4)
+                        expect(page.locator('#ui-dialog')).to_contain_text('Electrical and telemetry')
+                        expect(page.locator('#ui-dialog')).to_contain_text('Device and security')
                         page.locator('#ui-dialog-close').click()
                         expect(page.locator('#ups').get_by_role('button',name='Remove UPS')).to_be_visible()
                         page.locator('nav a[data-nav=events]').click()
                         expect(page.locator('#event-log')).to_contain_text('Fixture monitor log')
+                        expect(page.locator('#event-count-warning')).to_have_text('2')
+                        expect(page.locator('#event-log')).to_contain_text('2 matching entries')
+                        expect(page.locator('#incident-cards')).to_contain_text('Physical poweroff unverified')
+                        expect(page.locator('#incident-cards')).to_contain_text('Request accepted')
+                        expect(page.locator('#event-raw')).not_to_be_visible()
+                        expect(page.locator('#event-count-unknown')).to_have_text('1')
+                        expect(page.locator('#event-count-info')).to_have_text('2')
+                        page.locator('#event-routine').check()
+                        expect(page.locator('#event-count-info')).to_have_text('3')
+                        page.locator('#event-routine').uncheck()
+                        page.locator('#event-search').fill('monitor log')
+                        expect(page.locator('#event-log article')).to_have_count(2)
+                        expect(page.locator('#event-log')).not_to_contain_text('Time not recorded')
+                        page.locator('#event-search').fill('')
+                        page.evaluate("Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>window.testCopy=text}})")
+                        page.get_by_text('Technical logs',exact=True).click()
+                        page.locator('[data-event-copy=event-raw]').click()
+                        expect(page.locator('[data-event-copy=event-raw]')).to_have_text('Copied')
+                        assert 'Fixture repeated' in page.evaluate('window.testCopy')
+                        page.locator('[data-event-level=warning]').click()
+                        expect(page.locator('#event-log')).not_to_contain_text('Fixture monitor log')
+                        page.locator('[data-event-level=all]').click()
                         page.locator('#event-category').select_option('firewall')
                         expect(page.locator('#event-log')).to_contain_text('Fixture firewall log')
                         page.locator('nav a[data-nav=history]').click()
                         expect(page.locator('#history')).to_be_visible()
+                        compare=page.locator('#history .history-compare-card')
+                        expect(compare).to_have_count(1)
+                        expect(compare.locator('[data-compare-stats="charge"]')).to_contain_text('Last 40%')
+                        expect(compare.locator('[data-compare-stats="charge"]')).to_contain_text('Avg 73.3%')
+                        page.locator('#history-compare-range').select_option('6')
+                        expect(compare.get_by_role('link',name='6 hours',exact=True)).to_be_visible()
+                        page.locator('#history-compare-range').select_option('24')
+                        expect(compare.get_by_role('link',name='24 hours',exact=True)).to_be_visible()
+                        expect(page.locator('#history-compare-status')).to_contain_text('1 / 1 devices loaded')
                         page.locator('#history').get_by_role('link',name='24 hours',exact=True).click()
                         expect(page.get_by_role('heading',name='Battery charge (%)')).to_be_visible()
                         expect(page.locator('nav a[data-nav=history]')).to_have_attribute('aria-current','page')
@@ -190,7 +260,15 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(page.locator('#ui-dialog')).to_contain_text('Standard updates trust GitHub')
                         expect(page.locator('#ui-dialog #software-update > summary')).not_to_be_visible()
                         expect(page.locator('#ui-dialog .update-card')).to_have_count(1)
-                        expect(page.locator('#ui-dialog')).to_contain_text('Check GitHub')
+                        expect(page.locator('#ui-dialog')).to_contain_text('Latest Version')
+                        assert 'github_update' in calls
+                        # This automatic read-only request must consume only
+                        # the dedicated lookup budget, not the power/auth budget.
+                        with server.sessions.lock:
+                            assert sum(map(len, server.sessions.failures.values())) == 1
+                        with server.release_checks.lock:
+                            assert sum(map(len, server.release_checks.failures.values())) == 1
+                        expect(page.locator('#ui-dialog input[type=password]')).to_have_count(0)
                         expect(page.locator('#ui-dialog').get_by_text('Interface update',exact=True)).to_have_count(0)
                         expect(page.locator('#ui-dialog [data-update-backups]')).to_have_count(0)
                         page.locator('#ui-dialog-close').click()
@@ -244,7 +322,7 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         expect(page.locator('#dashboard .legend')).to_have_count(0)
                         page.locator('#dashboard .summary-link[href="#ups"]').click()
                         expect(page.locator('#ups')).to_be_visible()
-                        expect(page.locator('#ups .legend')).to_be_visible()
+                        expect(page.locator('#ups .legend')).to_have_count(0)
                         page.locator('nav a[data-nav=dashboard]').click()
                         for tile_name in ('Proxmox nodes','Clusters'):
                             page.locator('#dashboard .summary-link[href="#nodes"]').filter(has_text=tile_name).click()
@@ -322,10 +400,14 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         page.locator('[data-subnav=policy]').click()
                         expect(page.get_by_role('button',name='Enable protection',exact=True)).to_be_visible()
                         page.get_by_role('button',name='Enable protection',exact=True).click()
-                        expect(page.locator('#ui-dialog')).to_be_visible()
-                        expect(page.locator('#ui-dialog').get_by_role('button',name='Confirm enable protection')).to_be_visible()
-                        page.locator('#ui-dialog-close').click()
-                        assert 'enable_protection' not in calls
+                        expect(page.get_by_role('button',name='Disable protection',exact=True)).to_be_visible()
+                        assert calls.count('enable_protection')==1
+                        page.get_by_role('button',name='Disable protection',exact=True).click()
+                        expect(page.locator('#ui-dialog input[type=password]')).to_be_visible()
+                        page.locator('#ui-dialog input[name=current]').fill('test password 12345')
+                        page.locator('#ui-dialog').get_by_role('button',name='Disable protection',exact=True).click()
+                        expect(page.get_by_role('button',name='Enable protection',exact=True)).to_be_visible()
+                        assert calls.count('disable_protection')==1
                     if production:
                         page.locator('nav a[data-nav=nodes]').click()
                         page.set_viewport_size({'width':390,'height':844})
@@ -467,10 +549,44 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                     expect(card).to_contain_text('Monitoring stopped',timeout=12000)
                     mode['running']=True
                     expect(card).to_contain_text('100%',timeout=12000)
+                    if production:
+                        status['ups']=[dict(ip='192.0.2.'+str(10+i),name=name,version='3',location=loc)
+                                       for i,(name,loc) in enumerate(zip('DCBA',['East','West','East','West']))]
+                        status['clusters']={k:dict(mode='independent') for k in ('Alpha','Beta')}
+                        status['nodes']=[dict(ip='192.0.2.'+str(20+i),name='PVE '+str(i),pinned=True,
+                                              local=False,receiver='live',cluster=k,ups_ips=[u['ip'] for u in status['ups'][2*i:2*i+2]])
+                                         for i,k in enumerate(status['clusters'])]
+                        anchors.clear()
+                        page.set_viewport_size({'width':1366,'height':768})
+                        page.reload()
+                        page.locator('nav a[data-nav=history]').click()
+                        summary=page.locator('#history-compare-status')
+                        expect(summary).to_contain_text('4 / 4 devices loaded')
+                        assert anchors[:4]==[None,'360','360','360'],anchors
+                        cards=page.locator('#history .history-compare-card:visible')
+                        expect(cards).to_have_count(4)
+                        expect(cards.locator('[data-mini-metric]')).to_have_count(24)
+                        for i in range(4):
+                            expect(cards.nth(i).locator('[data-compare-stats=charge]')).to_have_text('Last 40% · Min 40% · Avg 73.3% · Max 100%')
+                        for order,names in [('location','BDAC'),('cluster','CDAB'),('name','ABCD')]:
+                            page.locator('#history-compare-sort').select_option(order)
+                            expect(cards.locator('h3')).to_have_text(list(names))
+                        page.locator('#history-compare-location').select_option('East')
+                        expect(cards.locator('h3')).to_have_text(['B','D'])
+                        page.locator('#history-compare-cluster').select_option('Alpha')
+                        expect(cards.locator('h3')).to_have_text(['D'])
+                        page.locator('#history-compare-location').select_option('')
+                        page.locator('#history-compare-cluster').select_option('')
+                        expect(summary).to_contain_text('4 / 4 devices loaded')
+                        for width in (1280,1440,1920):
+                            page.set_viewport_size({'width':width,'height':900})
+                            page.locator('#theme-toggle').click()
+                            assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+                        page.locator('nav a[data-nav=dashboard]').click()
                     server.sessions.clear()
                     expect(page.locator('form[action="/login"]')).to_be_visible(timeout=12000)
                     assert not errors,errors
-                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry','manual_shutdown','save_ups','save_assignments','remove_node','logs','history'} if production else {'status','telemetry'}),calls
+                    assert set(calls)==({'status','telemetry','testing_run'} if delivery else {'status','telemetry','manual_shutdown','save_ups','save_assignments','remove_node','logs','history','github_update','github_update_status','enable_protection','disable_protection','incident_summary'} if production else {'status','telemetry'}),calls
                     browser.close()
             finally: server.shutdown();worker.join(5)
     print('PASS: actual authenticated HTTPS + browser DOM, clock skew, genuine staleness, missing reading, broker failure/recovery, stopped monitoring, session expiry; no physical transport.')

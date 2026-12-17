@@ -93,6 +93,33 @@ class IntegratedPower(unittest.TestCase):
         unknown=(100,ADDR,"unknown",None,None,None,None)
         self.assertEqual(h.history_power_fields(unknown,{"output_watts":20},(99,A)),(None,None,None))
 
+    def test_output_voltage_migration_and_rollback_cleanup(self):
+        store=h.HistoryStore(self.path)
+        store.append([row(100),row(160)+(119,155,A),row(220)+(0,215,A)],220,14)
+        data=h.history_read(self.path,ADDR,1,250)
+        self.assertEqual(data["output_voltage"],[[100,None],[160,119],[220,0]])
+        self.assertEqual(w.checked_history(data,ADDR)["output_voltage"],data["output_voltage"])
+        store.close()
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE samples SET voltage=120 WHERE at=160")
+            db.execute("DELETE FROM samples WHERE at=220")
+            self.assertEqual(db.execute("SELECT count(*) FROM voltage_samples").fetchone()[0],0)
+        self.assertNotIn("output_voltage",h.history_read(self.path,ADDR,1,250))
+
+    def test_output_voltage_validation_and_retention(self):
+        original=row(100)[:7]
+        self.assertEqual(h.history_voltage_fields(original,{"output_voltage":119},(99,A)),(119,99,A))
+        for metrics,context in (({"output_voltage":True},(99,A)),({"output_voltage":1001},(99,A)),({"output_voltage":119},(101,A)),({"output_voltage":119},(0,A)),({"output_voltage":119},None)):
+            self.assertEqual(h.history_voltage_fields(original,metrics,context),(None,None,None))
+        store=h.HistoryStore(self.path)
+        self.addCleanup(store.close)
+        store.append([row(100)+(119,99,A),row(160)+(118,159,A)],160,14,max_rows=1)
+        self.assertEqual(store.db.execute("SELECT at FROM voltage_samples").fetchall(),[(160,)])
+        data=h.history_read(self.path,ADDR,1,200)
+        data["output_voltage"][0][1]=1001
+        with self.assertRaises(ValueError):
+            w.checked_history(data,ADDR)
+
     def test_validation_refuses_inconsistent_energy(self):
         store=h.HistoryStore(self.path)
         self.addCleanup(store.close)
