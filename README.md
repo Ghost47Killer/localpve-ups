@@ -1,4 +1,4 @@
-# UPS Control v1.0.10
+# UPS Control v1.0.11
 
 UPS Control monitors up to 20 network UPS devices and coordinates graceful shutdown for up to 32 standalone or clustered Proxmox VE nodes. Track power history and events, assign redundant feeds with ANY/ALL policies, and set global or per-device thresholds. Manual shutdown requires two confirmations.
 

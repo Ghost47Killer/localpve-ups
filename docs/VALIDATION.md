@@ -1,4 +1,19 @@
-# Physical acceptance for v1.0.5
+# Physical and deployment acceptance — current v1.0.10 / candidate v1.0.11
+
+**Current production:** v1.0.10 (approved application commit `6688e0792adae44712003d833ba98af1c1c26517`); the v1.0.11 maintenance candidate does not change the production pin or authorize an upgrade.
+
+| Exact-version gate | Status |
+| --- | --- |
+| v1.0.10 exact-main regression and security | PASS (GitHub runs 50143107428 and 50143107341) |
+| v1.0.11 independent local regression / performance | [See candidate review evidence](V1.0.11-ACCEPTANCE.md); no production claim |
+| v1.0.11 exact-head CI and publication | NOT RUN / not approved |
+| Disposable Debian 13 fresh install and v1.0.10 → v1.0.11 update, rollback, reboot | NOT RUN |
+| Installed effective service/receiver security and real physical shutdown | NOT RUN for these exact revisions |
+| Sustained 20 UPS / 10 nodes, 14-day wall-clock soak and separate 32-node stress | NOT RUN |
+
+The current controller may continue its existing approved operation unchanged. Follow the procedures below only on isolated equipment with explicit authorization. The historical v1.0.5 checklist remains useful as a procedure, not evidence of acceptance for a later revision.
+
+## Historical v1.0.5 procedure
 
 **Open.** The administrator performs these checks. Automated tests use inert transports. Prior operator evidence covers Eaton 5PX polling (including MD5/DES), SSH pinning, restricted checks, old receiver receipt and a previous fresh install. Those results do not establish graceful poweroff or v1.0.5 installation.
 

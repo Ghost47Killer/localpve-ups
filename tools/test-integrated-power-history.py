@@ -120,6 +120,47 @@ class IntegratedPower(unittest.TestCase):
         with self.assertRaises(ValueError):
             w.checked_history(data,ADDR)
 
+    def test_fast_battery_poll_full_electrical_window(self):
+        # Existing 4.25s accelerated poll retains every source transition.
+        # Model the separately sampled 30s metrics, with reused observations.
+        end=1800000000
+        start=end-14*86400
+        count=(end-start)*4//17+1
+        self.assertEqual(h.polling_period(5,[(ADDR,{"source":5})],False),(4.25,True))
+        self.assertEqual(h.history_power_max_rows(start,end),h.ELECTRICAL_GRAPH_MAX_ROWS)
+        store=h.HistoryStore(self.path)
+        self.addCleanup(store.close)
+        def samples():
+            for i in range(count):
+                stamp=start+i*17//4
+                source="battery" if i%2 else "utility"
+                observed=stamp-stamp%30
+                yield (stamp,ADDR,source,98,55,10,119,300,observed,A,120,observed,A)
+        store.append(samples(),end,14)
+        self.assertEqual(store.db.execute("SELECT rows FROM history_count").fetchone()[0],count)
+        self.assertGreater(count,14*86400//5+16)
+        data=h.history_read(self.path,ADDR,336,end,retention=14)
+        covered=(start+(count-1)*17//4)//30*30-start
+        self.assertEqual(data["power"]["covered_seconds"],covered)
+        self.assertAlmostEqual(data["power"]["output_kwh"],300*covered/3600000)
+        self.assertEqual(data["diagnostics"]["address_oldest"],start)
+        self.assertEqual(w.checked_history(data,ADDR)["power"],data["power"])
+
+    def test_stream_reuse_still_breaks_stale_and_invalid_observations(self):
+        from time import monotonic
+        samples=[(100,100,95,A),(105,100,95,A),(185,100,95,A),
+                 (186,100,95,A),(200,150,195,B),(205,True,195,B)]
+        self.assertEqual(list(h.history_power_stream(samples,0,250,monotonic()+5)),
+                         [(95,100,A),(186,None,None),(195,150,B),(205,None,None)])
+        # The row limit is tied to the requested window, not an unbounded
+        # database scan. Excess or stalled work still fails closed.
+        limit=h.history_power_max_rows(0,250)
+        with self.assertRaises(ValueError):
+            list(h.history_power_stream([(i,100,i,A) for i in range(limit+1)],
+                                        0,250,monotonic()+5))
+        with self.assertRaises(ValueError):
+            list(h.history_power_stream(samples,0,250,monotonic()-1))
+
     def test_validation_refuses_inconsistent_energy(self):
         store=h.HistoryStore(self.path)
         self.addCleanup(store.close)
