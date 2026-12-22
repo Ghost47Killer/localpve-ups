@@ -56,6 +56,10 @@ Signature verification is mandatory for every signed installation. Follow [signe
 
 [Independent and installed acceptance](NEXT-AUDIT-CHECKPOINT.md), recovery exercises, effective security checks, extended scale and soak measurements and [physical validation](VALIDATION.md) remain required before operational reliance on automatic protection. Track incomplete tests separately from standard publication. Never report an unperformed test as passed. Keep protection disabled until the applicable checks pass and the operator explicitly reviews and enables it. Publication does not authorize a shutdown test.
 
+## v1.0.11 maintenance candidate
+
+This isolated maintenance candidate addresses two findings from the independent v1.0.10 review: failed unauthenticated logins cannot consume an existing authenticated administrator's power-control quota, and 14-day electrical history recognizes the current accelerated 4.25-second sampling period. The shutdown state machine, transport, polling cadence, history writer and production channel remain unchanged. Optional history continues to have bounded row and time limits and does not run on the monitor's polling or shutdown path. See [candidate review and performance evidence](V1.0.11-ACCEPTANCE.md). Publication requires review, exact-head CI and explicit deployment acceptance; no automatic controller update or physical test is authorized.
+
 ## v1.0.7 candidate
 
 PR #43 consolidates electrical history, shutdown documentation and security hardening. The application advances to v1.0.7 with v1.0.6 upgrade and v1.0.7 repair coverage. Keep the existing production pin unchanged until exact PR/main regression, UI and security receipts and the standard publication checks succeed. Independent and installed acceptance remain separate; no physical shutdown is authorized by this release.

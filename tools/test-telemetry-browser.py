@@ -264,8 +264,17 @@ def verify(source, status, low_battery=False, redesign=False, delivery=False, pr
                         assert 'github_update' in calls
                         # This automatic read-only request must consume only
                         # the dedicated lookup budget, not the power/auth budget.
-                        with server.sessions.lock:
-                            assert sum(map(len, server.sessions.failures.values())) == 1
+                        # Historical browser migrations used the shared
+                        # Sessions limiter. The maintenance candidate splits
+                        # login, power and administrator operations.
+                        login_budget = getattr(server, 'login_attempts', server.sessions)
+                        with login_budget.lock:
+                            assert sum(map(len, login_budget.failures.values())) == 1
+                        for attr in ('power_attempts','admin_attempts'):
+                            budget=getattr(server,attr,None)
+                            if budget is not None:
+                                with budget.lock:
+                                    assert not budget.failures
                         with server.release_checks.lock:
                             assert sum(map(len, server.release_checks.failures.values())) == 1
                         expect(page.locator('#ui-dialog input[type=password]')).to_have_count(0)

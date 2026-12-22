@@ -59,7 +59,7 @@ def runtime_sleep(seconds):
 # END MODULE runtime_clock.py
 
 
-VERSION = "1.0.10"
+VERSION = "1.0.11"
 APP = Path("/usr/local/libexec/pveups.py")
 CFG = Path("/etc/pveups")
 STATE = Path("/var/lib/pveups")
@@ -6040,7 +6040,7 @@ ELECTRICAL_RETENTION = 14 * 86400
 ELECTRICAL_SLOT_SECONDS = 30
 
 ELECTRICAL_GRAPH_MAX_POINTS=720
-ELECTRICAL_GRAPH_MAX_ROWS=ELECTRICAL_RETENTION//5+16
+ELECTRICAL_GRAPH_MAX_ROWS=ELECTRICAL_RETENTION*4//17+17
 
 
 def validate_graph_window(start,end,bucket_seconds,max_gap):
@@ -6095,9 +6095,17 @@ def power_graph(samples,start,end,*,bucket_seconds=None,max_gap=90,session_bound
                 while lo<hi:
                     row=bins[(lo-start)//width]
                     stop=min(hi,row["end"])
-                    w0=Fraction(old)+Fraction((watts-old)*(lo-before),delta)
-                    w1=Fraction(old)+Fraction((watts-old)*(stop-before),delta)
-                    row["energy"]+=(w0+w1)*Fraction(stop-lo,2)
+                    # Preserve exact trapezoidal arithmetic while avoiding
+                    # unnecessary Fraction allocations for complete segments
+                    # and flat power (the normal repeated-measurement case).
+                    if old == watts:
+                        row["energy"] += old*(stop-lo)
+                    elif lo == before and stop == at:
+                        row["energy"] += Fraction((old+watts)*delta,2)
+                    else:
+                        w0=Fraction(old)+Fraction((watts-old)*(lo-before),delta)
+                        w1=Fraction(old)+Fraction((watts-old)*(stop-before),delta)
+                        row["energy"]+=(w0+w1)*Fraction(stop-lo,2)
                     row["covered"]+=stop-lo
                     lo=stop
         previous=at,watts,session
@@ -6164,6 +6172,10 @@ HISTORY_MIN_FREE_INODES = 512
 HISTORY_INTERVAL = 60
 HISTORY_WINDOWS = (1, 6, 24, 168, 336, 720, 2160)
 HISTORY_POINTS = 720
+HISTORY_ELECTRICAL_SECONDS = 14 * 86400
+# Fastest existing battery period is 4.25 seconds (17/4). Integer
+# timestamps can round down and a small boundary allowance is intentional.
+HISTORY_ELECTRICAL_BUDGET_SECONDS = 1.5
 
 
 def history_sample(address, reading, stamp, validate, metrics=None):
@@ -6209,12 +6221,25 @@ def history_voltage_fields(row, metrics, context):
     return voltage, observed, session
 
 
+def history_power_max_rows(start, end):
+    return (end-start)*4//17+17
+
+
 def history_power_stream(rows, start, end, deadline):
     """Deduplicate reused metric snapshots; break missing/session intervals."""
     last, prior_value, prior_session = -1, None, None
+    max_rows = history_power_max_rows(start,end)
     for index, (at, watts, observed, session) in enumerate(rows):
-        if index >= 14*86400//5+16 or index % 256 == 0 and time.monotonic() >= deadline:
+        if index >= max_rows or index % 256 == 0 and time.monotonic() >= deadline:
             raise ValueError("Electrical history budget exceeded.")
+        # The metrics worker publishes at most once per 30 seconds; the
+        # fast battery poll often reuses the same already-validated observation.
+        # Recheck its timestamp bounds (a stale reuse still breaks coverage).
+        if (prior_value is not None and type(watts) is int and watts == prior_value
+                and type(observed) is int and observed == last
+                and isinstance(session, str) and session == prior_session
+                and 0 <= at-observed <= 90):
+            continue
         valid = (type(watts) is int and 0 <= watts <= 10000000
                  and type(observed) is int and start <= observed <= min(at, end)
                  and at-observed <= 90 and isinstance(session, str)
@@ -6229,19 +6254,20 @@ def history_power_stream(rows, start, end, deadline):
             yield at, None, None
 
 
-def history_power_read(db, address, start, end):
-    if not 0 < end-start <= 14*86400:
+def history_power_read(db, address, start, end, *, deadline=None):
+    if not 0 < end-start <= HISTORY_ELECTRICAL_SECONDS:
         return None
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='power_samples'").fetchone():
         return None  # Read before the writer migration; legacy rows stay readable.
     if not db.execute("""SELECT 1 FROM power_samples WHERE address=? AND at>=? AND at<=?
                           LIMIT 1""", (address,start,end)).fetchone():
         return None
+    deadline = time.monotonic()+HISTORY_ELECTRICAL_BUDGET_SECONDS if deadline is None else deadline
     raw = db.execute("""SELECT s.at,p.watts,p.observed,p.session FROM samples s
                          LEFT JOIN power_samples p ON p.address=s.address AND p.at=s.at
                          WHERE s.address=? AND s.at>=? AND s.at<=? ORDER BY s.at
-                         LIMIT ?""", (address,start,end,14*86400//5+17))
-    graph = power_graph(history_power_stream(raw,start,end,time.monotonic()+1.5),
+                         LIMIT ?""", (address,start,end,history_power_max_rows(start,end)+1))
+    graph = power_graph(history_power_stream(raw,start,end,deadline),
                         start,end,max_gap=180,session_boundaries=True)
     points = [[r[k] for k in ("start","end","covered_seconds","average_watts","output_kwh",
                               "minimum_sample_watts","maximum_sample_watts","valid_samples",
@@ -6438,7 +6464,12 @@ def history_read(path, address, hours, now, retention=None, dropped=None):
             pass
         # Optional electrical work is isolated from ordinary retained history.
         try:
-            power = history_power_read(db,address,start,end)
+            # The ordinary query retains its own one-second SQLite budget.
+            # Optional power history has one shared SQL + streaming time
+            # budget, independent of how long ordinary diagnostics took.
+            electrical_deadline = time.monotonic()+HISTORY_ELECTRICAL_BUDGET_SECONDS
+            db.set_progress_handler(lambda: int(time.monotonic() >= electrical_deadline), 1000)
+            power = history_power_read(db,address,start,end,deadline=electrical_deadline)
             if power is not None:
                 result["power"] = power
         except (sqlite3.Error, ValueError):

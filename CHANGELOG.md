@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.11 — candidate (publication pending)
+
+- Isolate login throttling from authenticated power/administrative controls; restore full fast-poll electrical history within bounded read-only budgets.
+
 ## 1.0.10 — candidate (publication pending)
 
 - Separate interactive HTTPS sources from SSH, validate multiple IPv4 networks and warn about excluded SSH peers. Streamline operator documentation and archive prior audits.

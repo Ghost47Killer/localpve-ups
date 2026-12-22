@@ -131,7 +131,7 @@ ELECTRICAL_RETENTION = 14 * 86400
 ELECTRICAL_SLOT_SECONDS = 30
 
 ELECTRICAL_GRAPH_MAX_POINTS=720
-ELECTRICAL_GRAPH_MAX_ROWS=ELECTRICAL_RETENTION//5+16
+ELECTRICAL_GRAPH_MAX_ROWS=ELECTRICAL_RETENTION*4//17+17
 
 
 def validate_graph_window(start,end,bucket_seconds,max_gap):
@@ -186,9 +186,17 @@ def power_graph(samples,start,end,*,bucket_seconds=None,max_gap=90,session_bound
                 while lo<hi:
                     row=bins[(lo-start)//width]
                     stop=min(hi,row["end"])
-                    w0=Fraction(old)+Fraction((watts-old)*(lo-before),delta)
-                    w1=Fraction(old)+Fraction((watts-old)*(stop-before),delta)
-                    row["energy"]+=(w0+w1)*Fraction(stop-lo,2)
+                    # Preserve exact trapezoidal arithmetic while avoiding
+                    # unnecessary Fraction allocations for complete segments
+                    # and flat power (the normal repeated-measurement case).
+                    if old == watts:
+                        row["energy"] += old*(stop-lo)
+                    elif lo == before and stop == at:
+                        row["energy"] += Fraction((old+watts)*delta,2)
+                    else:
+                        w0=Fraction(old)+Fraction((watts-old)*(lo-before),delta)
+                        w1=Fraction(old)+Fraction((watts-old)*(stop-before),delta)
+                        row["energy"]+=(w0+w1)*Fraction(stop-lo,2)
                     row["covered"]+=stop-lo
                     lo=stop
         previous=at,watts,session

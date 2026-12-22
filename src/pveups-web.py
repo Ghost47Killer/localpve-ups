@@ -4519,7 +4519,7 @@ def wrap(body, title="UPS Control", csrf=None):
         + CSS
         + (installed_ui_theme_css() if csrf else "")
         + '</style><script src="/appearance.js"></script></head><body' + (' class="workspace"' if csrf else '') + '><header>'
-        + ('<strong class="brand"><img src="/favicon.svg" alt=""><span>UPS Control <small>v1.0.10 · Workspace</small></span></strong><button type="button" class="secondary sidebar-toggle" id="sidebar-toggle" aria-label="Collapse sidebar" aria-expanded="true">☰</button>' if csrf else '<strong>◈ UPS Control <small>v1.0.10</small></strong>')
+        + ('<strong class="brand"><img src="/favicon.svg" alt=""><span>UPS Control <small>v1.0.11 · Workspace</small></span></strong><button type="button" class="secondary sidebar-toggle" id="sidebar-toggle" aria-label="Collapse sidebar" aria-expanded="true">☰</button>' if csrf else '<strong>◈ UPS Control <small>v1.0.11</small></strong>')
         + nav
         + right
         + "</header><main>"
@@ -5125,7 +5125,7 @@ def browser_update_panel(csrf, s):
     update = s.get("browser_update", {})
     state = update.get("state")
     out = ('<section class="update-card"><div class="update-card-head"><div><h3>Application update (signed)</h3>'
-           '<small class="muted">Installed: v1.0.10</small></div>')
+           '<small class="muted">Installed: v1.0.11</small></div>')
     if state == "ready":
         out += '</div><p>Version ' + esc(update["version"]) + ' ready to install.</p>'
         out += '<details class="update-auth"><summary>Update application</summary><p>Install the verified release? Monitoring may restart. Enabled protection pauses until all safety checks pass. Disabled protection stays off.</p>' + form(csrf, "browser_update", hidden("revision", s.get("revision", "")) + hidden("candidate", update["candidate"])
@@ -5779,7 +5779,7 @@ def dashboard(csrf, s, msg="", error=False, result=None, page="dashboard"):
     )
     out += notification_panel(csrf, s)
     out += (
-        '<div data-settings-tile="updates" id="updates"><section><h2>Updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.10</strong></div>'
+        '<div data-settings-tile="updates" id="updates"><section><h2>Updates</h2><div class="settingsrow"><span>Version</span><strong>1.0.11</strong></div>'
         + '<details id="software-update" open><summary>Update UPS Control</summary>' + (github_update_panel(csrf, s) or browser_update_panel(csrf, s)) + '</details></section></div>'
         + '<div data-settings-tile="backups" id="backups"><section><h2>Backups</h2>'
         + '<div class="maintenance-block" id="local-backups"><h3>Private local backups</h3><p class="settings-note">Root-only backups contain private configuration. Export and reviewed policy restore require the trusted VM console. Never restore power authorization from a backup.</p>'
@@ -5895,8 +5895,13 @@ class Server(http.server.ThreadingHTTPServer):
         self.context = context
         self.config = config
         self.sessions = Sessions()
-        # Independent bounded budget for authenticated, CSRF-protected
-        # release lookups. Never spend the power/authentication budget here.
+        # Independent 5/address and 20/global per-minute budgets. Failed
+        # unauthenticated logins cannot consume an existing administrator's
+        # emergency controls. Protected actions still require session/CSRF
+        # and the existing broker password/confirmation/revision checks.
+        self.login_attempts = Sessions()
+        self.power_attempts = Sessions()
+        self.admin_attempts = Sessions()
         self.release_checks = Sessions()
         self.slots = threading.BoundedSemaphore(8)
         self.api_lock = threading.Lock()
@@ -7165,7 +7170,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (ValueError, UnicodeError):
             return self.send("Invalid form", 400)
         if self.path == "/login":
-            if not self.server.sessions.attempt(self.client_address[0]):
+            if not self.server.login_attempts.attempt(self.client_address[0]):
                 return self.send(login_page("Too many attempts. Try again in one minute."), 429)
             record = auth_record()
             valid = check_password(f.get("password", ""), record)
@@ -7228,17 +7233,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send("Invalid update check fields.", 400, plain=True)
             if not self.server.release_checks.attempt(self.client_address[0]):
                 return self.send("Update checks rate limited. Retry in one minute.", 429, plain=True)
-        elif action in (
-            "manual_shutdown",
-            "enable_protection",
-            "disable_protection",
-            "password",
-            "save_ssh",
-            "github_update",
-            "browser_update",
-            "ui_theme_update",
-        ) and not self.server.sessions.attempt(self.client_address[0]):
-            return self.send("Authorization rate limited. Wait one minute.", 429)
+        elif action in ("manual_shutdown", "enable_protection", "disable_protection"):
+            if not self.server.power_attempts.attempt(self.client_address[0]):
+                return self.send("Power operation rate limited. Wait one minute.", 429)
+        elif action in ("password", "save_ssh", "github_update", "browser_update", "ui_theme_update"):
+            if not self.server.admin_attempts.attempt(self.client_address[0]):
+                return self.send("Authorization rate limited. Wait one minute.", 429)
         if action == "logout":
             self.server.sessions.remove(token)
             return self.send(login_page(), cookie=self.cookie(""))
@@ -7598,6 +7598,27 @@ def selftest():
                                 request("POST", "/action", {"action": "start", "csrf": csrf}, cookie)[1],
                             )
                             self.assertIn("start", calls)
+                            # Exhaust the unauthenticated global login budget
+                            # across allowlisted source fixtures, including the
+                            # current browser's address. The existing session
+                            # must retain its own power and administrator limits.
+                            server.login_attempts.failures.clear()
+                            for address in ("127.0.0.1", "192.0.2.1", "192.0.2.2", "192.0.2.3"):
+                                self.assertTrue(all(server.login_attempts.attempt(address) for _ in range(5)))
+                            self.assertEqual(request("POST", "/login", {"username":"admin","password":"test password 12345"})[0], 429)
+                            self.assertEqual(request("POST", "/action", {"action":"enable_protection","csrf":"bad"}, cookie)[0], 403)
+                            self.assertEqual(request("POST", "/action", {"action":"enable_protection","csrf":csrf}, cookie)[0], 200)
+                            self.assertIn("enable_protection", calls)
+                            self.assertEqual(request("POST", "/action", {"action":"save_ssh","csrf":csrf}, cookie)[0], 200)
+                            for _ in range(4):
+                                self.assertTrue(server.admin_attempts.attempt("127.0.0.1"))
+                            self.assertEqual(request("POST", "/action", {"action":"save_ssh","csrf":csrf}, cookie)[0], 429)
+                            self.assertEqual(request("POST", "/action", {"action":"disable_protection","csrf":csrf}, cookie)[0], 200)
+                            self.assertIn("disable_protection", calls)
+                            for _ in range(3):
+                                self.assertTrue(server.power_attempts.attempt("127.0.0.1"))
+                            self.assertEqual(request("POST", "/action", {"action":"enable_protection","csrf":csrf}, cookie)[0], 429)
+                            server.admin_attempts.failures.clear()
                             self.assertEqual(
                                 request("POST", "/action", {"action": "logout", "csrf": csrf}, cookie)[
                                     0
@@ -7615,7 +7636,7 @@ def selftest():
                             record.clear()
                             record.update(password_record(INITIAL_PASSWORD, initial=True))
                             calls.clear()
-                            server.sessions.failures.clear()
+                            server.login_attempts.failures.clear()
                             code, body, cookie = request("POST", "/login", {"username":"admin","password":INITIAL_PASSWORD})
                             self.assertEqual(code, 200)
                             self.assertIn("Set your administrator password", body)

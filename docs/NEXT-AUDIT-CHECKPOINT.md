@@ -1,6 +1,6 @@
-# MS-06 acceptance checklist for UPS Control v1.0.5
+# MS-06 acceptance checklist — v1.0.10 production and v1.0.11 candidate
 
-**Pending.** See the [milestones](PROJECT-ROADMAP.md) and [historical remediation register](../archive/audits/CODEX-REMEDIATION-V1.0.3.md). Use this checklist for deployment readiness. See [publication requirements](RELEASE.md).
+**Installed/physical acceptance pending.** See the [milestones](PROJECT-ROADMAP.md) and [historical remediation register](../archive/audits/CODEX-REMEDIATION-V1.0.3.md). Use this checklist for deployment readiness. See [publication requirements](RELEASE.md).
 
 ## Independent acceptance procedure
 
@@ -34,7 +34,7 @@ This checklist does not authorize production changes, live power commands or pro
 
 ### Automated capacity evidence and remaining measurements
 
-- `python3 tools/test-history.py` exercises real synthetic SQLite datasets of 403,220 nominal samples and 4,838,420 five-second transition samples (20 UPS / 14 days), including retention boundaries and pruning. This is not a 14-day wall-clock soak.
+- `python3 tools/test-history.py` exercises real synthetic SQLite datasets of 403,220 nominal samples and 4,838,420 five-second transition samples (20 UPS / 14 days), including retention boundaries and pruning. This is not a 14-day wall-clock soak. The v1.0.11 candidate extends electrical coverage to the existing 4.25-second accelerated battery cadence using streaming bounded reads, and adds a dedicated integration fixture and opt-in `tools/benchmark-electrical-history.py` for 20-device full 14-day electrical measurements. No new polling, write path or retention schema is introduced.
 - `python3 tools/test-pending-operation-index.py` exercises bounded restart and negative-cache invalidation. The opt-in unprivileged Linux benchmark `python3 tools/benchmark-incident-evidence.py` measures 1k/10k/50k definite journals across 1/16/32 targets, cold/warm/invalidation read counts, wall duration and cumulative process peak RSS. Smoke: `python3 tools/benchmark-incident-evidence.py --journals 100 --targets 1 10 32`. Run `--dense` separately only with sufficient lab memory and disk; every journal then covers every selected inventory member. Outputs use synthetic addresses, no real host transport or state; fail if uncertain evidence is lost or warm read count is nonzero. No benchmark result is claimed until run. Record hardware, OS, filesystem, revision, measurements and limits; include real installed startup, disk/inode pressure and 20 UPS / 10 nodes plus separate 32-node software scenarios.
 - Review the group-wide nonrenewable final cutoff with independent sequential and concurrent fixtures, including rebound and missing telemetry, and preserve hold/native fallback semantics. Review reserve provisioning/release under pressure, errors and restart; never delete durable incident evidence. Review receiver ledger deletion, expired requests, restart, reenrollment and older snapshot ambiguity. Verify exact signed recovery behavior on disposable VMs only.
 
